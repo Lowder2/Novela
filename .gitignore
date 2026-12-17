@@ -235,4 +235,5 @@ node_modules/
 /novel-workspaces/
 /workspaces/
 /runs/
+**/runs/
 /local-settings.json

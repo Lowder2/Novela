@@ -6,7 +6,7 @@ Novela is an open-source writing workspace being built for authors who want to c
 
 The author directs the plot and owns the canon. The model drafts prose. Novela assembles context and manages documents.
 
-> **Status: design stage.** This repository currently contains the technical design and project documentation. The backend, frontend, sample workspace, and automated tests have not been implemented. The capabilities below describe the planned MVP; there is no runnable application yet.
+> **Status: Phase A context foundation implemented.** The Python backend can validate Markdown workspaces and print a complete, deterministic draft-context preview. A fictional sample and unit tests are included. Generation, provider integration, editing APIs, and the frontend remain planned; the tables below describe the broader MVP.
 
 ## Why Novela?
 
@@ -83,20 +83,55 @@ Keep private novel folders outside this public repository. Git will be optional 
 
 ## Getting started
 
-For now, clone the repository and read the design:
+Requires Python 3.11 or newer. No Node.js setup, API key, or provider account is needed for this milestone. From the repository root on Windows PowerShell:
 
-```sh
-git clone https://github.com/Lowder2/Novela.git
-cd Novela
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e './backend[dev]'
+.\.venv\Scripts\novela.exe preview examples/sample-novel lantern
 ```
 
-See [TechDoc.md](TechDoc.md) for the proposed workspace schema, context rules, API routes, streaming behavior, and acceptance criteria. Installation and run commands will be added when an executable implementation is available.
+On Linux or macOS:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e './backend[dev]'
+.venv/bin/novela preview examples/sample-novel lantern
+```
+
+The `dev` extra installs pytest; the only runtime dependency for the CLI is PyYAML. The optional `server` extra declares FastAPI and Uvicorn for the later HTTP milestone; no server routes are implemented yet. `python -m app preview ...` is an alternative entry point when using the installed environment.
+
+The JSON output contains all assembled messages, an ordered file manifest, source hashes, approximate sizes, and warnings. Files are never modified. To display an author-chosen model ID and check an author-supplied capacity, add `--model YOUR_MODEL_ID --context-capacity 32768 --max-completion-tokens 2048`. The ID and capacity are not queried or verified. There is no default model or price. Select optional preferences explicitly with `--model-profile memory/model-profiles/plain-prose.md`.
+
+Exit codes: `0` means a valid preview was produced (review warnings), `1` means the estimated budget exceeds capacity (the complete preview is still printed), and `2` means validation or argument failure. Unknown capacity is prominently warned about. Token estimates use UTF-8 bytes divided by four and are not a model-specific guarantee. No text is silently truncated.
+
+Run tests from `backend/`:
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m pytest
+```
+
+On Linux/macOS use `../.venv/bin/python -m pytest` from the same directory. The tests use temporary copies of the fictional sample. Symlink tests skip explicitly if the host does not allow symlink creation; Windows junction tests also cover redirected directory boundaries.
+
+See [TechDoc.md](docs/TechDoc.md) for the v0.2 architecture and the Phase A schema decisions, and [Progress.md](docs/Progress.md) for actual test results and remaining work.
 
 The repository currently contains:
 
 ```text
-README.md       # Project overview and contribution workflow
-TechDoc.md      # MVP technical design and implementation plan
+backend/
+  app/          # Metadata parsing, safe workspace loading, context builder, CLI
+  tests/        # Fictional, offline unit and CLI tests
+  pyproject.toml
+docs/
+  TechDoc.md    # v0.2 baseline and Phase A schema decisions
+  Progress.md   # Implementation status and verification evidence
+examples/
+  sample-novel/ # Fictional Markdown/YAML workspace
+frontend/       # Empty placeholder; no frontend implementation
+.env.example    # No keys or configuration needed for offline preview
+AGENTS.md       # Repository contributor instructions
+README.md
 LICENSE         # MIT license
 .gitignore      # Development artifacts and local data exclusions
 ```
@@ -107,7 +142,7 @@ LICENSE         # MIT license
 2. **Usable editor:** build workspace selection, chapter editing, context preview, streaming generation, candidate review, locking, and local revisions.
 3. **Release preparation:** evaluate a private writing pilot, document installation and backup/restore, verify provider compatibility, and review dependencies and public sample data.
 
-The detailed implementation checklist and definition of done are in [TechDoc.md](TechDoc.md).
+The detailed implementation checklist and definition of done are in [TechDoc.md](docs/TechDoc.md). The current authorized milestone stops at context preview; provider and frontend work require a separate task.
 
 ## Privacy and API costs
 

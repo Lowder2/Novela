@@ -10,7 +10,7 @@
 | Frontend | React + TypeScript + Vite (Node.js tooling) |
 | Storage | Markdown collections with YAML front matter |
 | Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
-| Status | MVP implementation baseline; no live API calls or implementation yet |
+| Status | v0.2 architecture baseline; Phase A file/context foundation implemented; no live API calls |
 | Distribution | Public open-source repository; MIT license selected |
 
 ## 1. Objective
@@ -418,3 +418,33 @@ Architecture and file formats in this document are proposed application decision
 | --- | --- |
 | 0.1 | Original Estrusal Studio MVP, Venice research and filesystem architecture |
 | 0.2 | Renamed to Novela; generalized workspaces and provider interface; added public/private separation, open-source release gates and implementation checklist; retained the no-database, no-agent constraints |
+
+## Phase A implementation contract (17 December 2026)
+
+This addendum records the concrete schema choices for the first implementation under v0.2. The author's current milestone is limited to repository setup, Markdown parsing, deterministic context assembly, tests and a CLI. Provider discovery, generation, persistence, HTTP routes and frontend implementation from the broader Phase A remain deferred.
+
+### Implemented file contract
+
+- `project.md`: required integer `schema_version: 1`, nonempty `id` and `title`, and a nonempty `chapter_order` list of unique stable IDs. Optional `shared_directives` is a list of paths under `directives/`. IDs use letters, digits, underscores and hyphens and begin with a letter or digit.
+- Every chapter in `chapter_order` has `chapters/<id>/manuscript.md` and `outline.md`. Manuscript metadata requires matching `id`, nonempty `title` and editing `status`, `canon_status: canonical | noncanonical`, and a `context` list (possibly empty). Reading a locked manuscript for context is allowed; this slice has no save or acceptance operation.
+- The selected target's outline must have `status: approved`, a nonempty body, nonempty `scene_outcome`, and a `fixed_facts` list of strings (possibly empty). These fields make the final assignment explicit. Other chapter outlines may remain planned. Target notes require a textual `status`, which is shown in the preview.
+- Selected directives and an optional explicitly supplied `memory/model-profiles/<name>.md` require `status: approved`. No model preferences or shared memory files are discovered automatically. `memory/shared.md` can be selected as reference data in the target's `context` list.
+- Every loaded Markdown file begins with YAML front matter bounded by standalone `---` lines. The parser uses a safe loader, requires a mapping with string keys, and rejects duplicate keys, aliases and unsafe YAML tags. UTF-8, BOM and CRLF input are supported. Unknown metadata fields and the Markdown body remain available in the parsed document; no metadata writing is implemented.
+
+### Selection, ordering and eligibility
+
+The output order is shared directives, optional model profile, selected Bible/shared-memory references, selected earlier manuscripts/originals and target notes, then the target's approved outline and final assignment. Each group preserves the author's list order, with exact duplicate paths included once. The builder never follows another chapter's `context` list or recursively discovers additional files.
+
+The timeline boundary defaults to the chapter immediately before the target in `chapter_order`. Optional `timeline_after` can restrict it to any earlier listed chapter. For a selected reference, `available_after` must resolve to a chapter at or before that boundary. Thus a discovery during the target chapter is not prior knowledge for that chapter. The first chapter has no earlier boundary. IDs and filename numbering do not imply chronology.
+
+Selected earlier manuscripts require their chapter's `canon_status: canonical`. Bible/shared-memory references with an explicit status require `status: canon`; an explicit noncanonical `canon_status` blocks them too. Untagged references are retained with an author-review warning. Planned, historical, uncertain and other non-canon reference statuses fail visibly. Target-local notes and the approved outline are assignment material and can describe planned events. Original drafts are never automatic: selecting an earlier `original.md` also requires explicit `status: canon` and a canonical parent chapter. Future references, self-manuscript context, other chapters' notes and candidate/run files are rejected. These strict defaults also apply when previewing a noncanonical target; eligibility overrides and their audit records are deferred.
+
+All document paths must be canonical workspace-relative POSIX paths ending in `.md`. Absolute paths, Windows drives/UNC paths, backslashes, traversal, alternate streams, ambiguous segments and missing files fail validation. Resolved paths must stay under the approved root. Redirected paths inside the root are also rejected so symlink/junction aliases cannot hide the true chapter identity. The root itself is resolved once when explicitly opened. Workspace loading validates project metadata and each listed chapter's required files; context-specific eligibility is checked for the selected target.
+
+### Preview and dependency boundary
+
+`novela preview <workspace> <chapter-id>` is a read-only draft-context command. Its JSON contains the full proposed messages and visible parameters, ordered source manifest, per-source body character/byte/token estimates, source SHA-256 hashes, and warnings. Hashes also cover the project and chapter metadata used for selection and eligibility. Messages separate writing instructions, story data, approved outline and final assignment; all source bodies are included without summarization or truncation.
+
+Token estimates use `ceil(UTF-8 bytes / 4)`. The total estimate includes the serialized messages, reserved completion budget and configurable safety margin. Unknown capacity warns; exceeding an author-supplied capacity warns and returns exit code 1 while preserving the complete output. Invalid workspaces return code 2 without a partial preview. Successful previews return code 0, which is not generation approval. Model ID/capacity remain author-supplied and unverified; no model ID or pricing is hardcoded. This is a context preview, not a complete provider transport payload: streaming flags, provider-specific validation, confirmation, fresh-hash verification and exact preview-to-request matching belong to the future provider milestone.
+
+Python 3.11+ is required. PyYAML is the only runtime dependency for this slice; pytest is the development extra. FastAPI/Uvicorn are declared in an optional `server` extra, without implementing HTTP routes. The frontend contains only a directory placeholder. No OpenAI SDK, database, embeddings, agents, worker service or network client is installed as part of this slice.
