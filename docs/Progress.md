@@ -1,21 +1,23 @@
 # Novela — development progress
 
-Date: 2026-12-17
+Date: 2026-12-18
 
 ## Current state
-Architecture baseline: TechDoc v0.2, with concrete Phase A schema choices recorded in its implementation addendum. The file/context foundation and offline preview CLI are implemented and tested. Provider integration, HTTP routes, generation, draft persistence and the frontend are not implemented. No live or billable API request has been made.
+TechDoc v0.2 records the Phase A schema decisions and the Venice request policy. The file/context foundation, offline CLI, and shared chat provider client are implemented and tested. The Python client supports text model discovery and streaming. The CLI can preview the complete Venice request body without credentials or network access. The author verified a live reply in an earlier temporary test. This provider milestone used mocked responses only. Generation runs, draft persistence, workspace routes, and the writing frontend remain planned.
 
 ## Decisions
 - Python/FastAPI backend; React/TypeScript/Vite frontend.
 - Markdown workspaces with YAML front matter, explicit chapter context, and JSON run records; no database.
 - Venice first; provider-agnostic boundary; author-controlled prompts and draft acceptance.
+- Explicitly disable Venice's default system prompt in every Venice chat completion request. Show `venice_parameters.include_venice_system_prompt: false` in the preview.
+- The shared client keeps requested and returned model IDs separate. Preserve provider-reported prompt, completion, total, reasoning, and cache counts. Missing counts remain unknown. Keep actual streaming and file writes outside the offline preview code.
 - Private author workspaces outside the public repository. MIT is selected in TechDoc v0.2 and the existing LICENSE; the initial progress note describing licensing as pending was stale.
-- Python 3.11+; PyYAML runtime dependency, pytest development extra, FastAPI/Uvicorn optional server extra for the deferred HTTP milestone. No provider SDK dependency yet.
+- Python 3.11+ with PyYAML for the offline CLI and pytest for development. The optional server extra declares FastAPI and Uvicorn for future HTTP routes.
 - Draft-only context preview, canonical POSIX relative paths, strict canon/timeline checks with no override mechanism yet. Explicit outline approval, scene outcome and fixed facts are required for the selected target.
 - Preserve selection order within defined sections, deduplicate exact paths, retain complete source text, and expose file hashes and approximate UTF-8 byte-based token estimates. Unknown or oversized capacity is surfaced; no silent truncation.
 
 ## Next milestone
-Review the fictional sample's preview and the documented schema/timeline semantics. Run the symlink cases on a host with symlink permission (or Linux/macOS) before treating all platform boundary tests as verified. After that review, choose a separately authorized milestone; the broader architecture's next slice is a thin provider boundary tested with mocked responses. Do not begin provider or frontend work under the current task. Live inference always requires separate explicit approval.
+Wire the provider boundary into a generation run that validates the catalog selection and context budget, checks approval and source hashes, and saves an isolated candidate with usage and terminal status. Continue with mocked streams until the author approves live verification. Run the two skipped symlink cases on a host with symlink permission.
 
 ## Session log
 - Initial handoff: architecture documented; awaiting repository initialization and first implementation report.
@@ -25,10 +27,16 @@ Review the fictional sample's preview and the documented schema/timeline semanti
 - Preview JSON contains complete messages, source ordering, SHA-256 hashes, size estimates, target/action details, scene outcome, fixed facts and budget warnings. The CLI has no file writes or provider calls. Tests verify sample files remain byte-for-byte unchanged.
 - The normal execution sandbox failed before launching commands (`helper_unknown_error: setup refresh had errors`). Authorized repository commands and tests succeeded using elevated execution.
 - Added a blank `VENICE_API_KEY` entry to `.env.example` for the future provider milestone. The offline preview requires no key.
+- 2026-12-17, Venice key diagnostic. Added `backend/app/main.py` for the loopback dashboard and `backend/app/venice.py` for the authenticated, free `GET /api_keys/rate_limits` check triggered by the button. The page distinguishes a missing or malformed key, rejected credentials, account access restrictions, connection errors, and successful authentication with or without inference access. The request uses no model, prompt, or workspace data. The dashboard does not display the key or provider response body. Added mocked tests, a local `.env` launch path, and setup instructions in `README.md`.
+- Added temporary VS Code launch entries for ports 8000 and 8001. The author used 8001 because `docservice` already listened on port 8000.
+- After the author confirmed the key check, stopped the identified Uvicorn process on port 8001 and removed the temporary dashboard code, tests, and VS Code launch entries. Restored the dashboard-only edits in `.env.example`, `README.md`, `backend/pyproject.toml`, and `docs/TechDoc.md`. Preserved the existing Current File launch entry and the ignored `.env` file.
+- Added the single-turn Venice chat test in `backend/app/chat.py`, `backend/app/chat_page.py`, and `backend/app/venice.py`. The author supplies a model ID and prompt, previews the full request, and explicitly sends it once. The **Novela: Venice Chat Test** entry opens the server on port 8001 and uses the existing local `.env`. The chat test remains available for the author's live check.
+- After the author finished testing, removed the temporary chat app, transport, tests, VS Code launch entry, and local setup documentation. Restored the original server dependency declarations and removed packages installed for the temporary Venice servers from the local virtual environment. The ignored `.env` and original VS Code launch entry were preserved. TechDoc retains the Venice system-prompt requirement.
+- 2026-12-18, provider integration. Added the dependency-free OpenAI-compatible transport and Venice text catalog adapter. The client serializes the full request once, reads the configured key when explicitly called, and streams text plus terminal metadata. The Venice adapter keeps the default system prompt disabled and supports an explicit `strip_thinking_response` option. Added the offline `novela preview --provider venice` path and mocked coverage for catalog, authentication, streaming, usage, cache details, and sanitized errors. The provider layer performs no workspace writes.
 
 ## Verification (actual commands and results)
 
-Environment: Windows, Python 3.11.3 in repository-local `.venv`; PyYAML 6.0.5 and pytest 9.2.0. The optional server dependencies were not installed or exercised.
+Environment: Windows, Python 3.11.3 in repository-local `.venv`, PyYAML 6.0.5, and pytest 9.2.0.
 
 - From repository root: `python -m venv .venv` — succeeded.
 - From repository root: `.\.venv\Scripts\python.exe -m pip install -e './backend[dev]'` — succeeded; editable package and console script installed.
@@ -40,12 +48,26 @@ Environment: Windows, Python 3.11.3 in repository-local `.venv`; PyYAML 6.0.5 an
 - `git diff --check` — passed (Git emitted only its existing Windows LF/CRLF normalization notices). Working-tree inventory and README documentation links were checked. `git check-ignore .venv examples/sample-novel/runs/test/request.json .env .env.example` confirmed the environment, nested run records and local secrets are ignored while `.env.example` remains trackable.
 - Environment template follow-up: `rg -n '^VENICE_API_KEY=$' .env.example` confirmed the blank entry. `git check-ignore -q` confirmed `.env` is ignored and `.env.example` is trackable. Application tests were not rerun for this configuration example change.
 - Pull request preparation: `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` passed with **91 passed, 2 skipped** in 4.23 seconds. The same Windows privilege restriction prevented the two real symlink tests from running.
+- Venice diagnostic setup from the repository root using `.\.venv\Scripts\python.exe -m pip install -e './backend[dev,server]'` passed. Installed FastAPI 0.168.1, Uvicorn 0.58.0, and python-dotenv 1.2.4.
+- Venice diagnostic suite using `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` passed with **107 passed, 2 skipped** in 5.21 seconds. Both skips were the existing Windows symlink privilege cases.
+- A local HTTP smoke test started Uvicorn on an ephemeral loopback port using a mocked Venice connection. It exercised the idle page, local missing-key handling, successful same-origin submission, key redaction, and Host/Origin restrictions. The server was stopped after the test.
+- A Python smoke test parsed both VS Code launch entries and ran the 8001 command with the blank `.env.example`. `GET /` on loopback returned HTTP 200 and the expected dashboard heading. The 8000 command failed to bind with WinError 10013, and `Get-NetTCPConnection` and `Get-Process` identified the existing `docservice` listener.
+- `.\.venv\Scripts\python.exe -m pip check` and `git diff --check` passed. Git reported the existing LF/CRLF normalization notices.
+- The author's screenshot showed **Key accepted** and confirmed that Venice reported inference access for the configured key. The dashboard used the account diagnostic endpoint. Model availability and text generation were outside this check.
+- After cleanup, `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` passed with **91 passed, 2 skipped** in 5.14 seconds. The same Windows symlink privilege limit caused both skips. `pip check` passed. A configuration and filesystem check confirmed the original VS Code launch entry, the absent dashboard files, the closed listener on port 8001, and the presence of the ignored `.env` file.
+- Chat setup using `.\.venv\Scripts\python.exe -m pip install -e './backend[dev,server]'` succeeded and installed python-multipart 0.0.36. The full test suite using `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` had **97 passed, 2 skipped** in 4.40 seconds. The two skips were the existing Windows symlink tests. `pip check` and `git diff --check` passed.
+- A local HTTP smoke test on port 8001 used a fictional key and mocked the Venice HTTPS connection. It verified form validation, same-origin submission, exact UTF-8 bytes from the preview, editing before approval, one-use submission, escaped reply text, and a sanitized HTTP 402 result. The test server was stopped. No live Venice request was made during implementation.
+- The author's live chat test requested `venice-uncensored`. The Novela page showed a text reply and reported `venice-uncensored-1-2` as the model returned by Venice. Usage and cost were not visible in the screenshot. The author is checking them in Venice. This was a documentation-only update, so application tests were not rerun.
+- The author's Venice dashboard screenshots verified model-level usage and billing, including input and output breakdowns and cache reads for DeepSeek V4.1 Flash Uncensored. The temporary client did not capture per-request usage or cache statistics. The exact account figures are retained in the local memory note.
+- Added `venice_parameters.include_venice_system_prompt: false` to the chat request and documented it in TechDoc for future Venice chat completions. The backend rejects the same setting in a model suffix to keep the request body authoritative. `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` passed with **99 passed, 2 skipped** in 6.22 seconds. Both skips were the existing Windows symlink tests. A separate loopback smoke test confirmed that the approved preview's exact UTF-8 bytes reached the mocked Venice transport with the flag set to `false`. No live request was sent to measure the change.
+- After removing the temporary chat test, `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` passed with **91 passed, 2 skipped** in 4.51 seconds. Both skips were the existing Windows symlink tests. The offline sample preview and `pip check` passed. Port 8001 had no listener, the temporary modules were absent, and the original launch entry and ignored `.env` were present.
+- Provider integration verification using `..\.venv\Scripts\python.exe -m pytest -q` from `backend/` passed with **119 passed, 2 skipped** in 4.68 seconds. The existing real symlink cases still skipped because Windows denied symlink creation. A loopback mock HTTP server verified the actual wire transport for model listing and streaming, including exact preview bytes, authentication headers, both model IDs, and usage. A sample CLI smoke test ran without `VENICE_API_KEY` and verified all sample Markdown hashes were unchanged. `pip check` and `git diff --check` passed. No live or billable provider calls were made during the milestone.
 
 Coverage includes safe/malformed YAML, unknown metadata preservation, required field types, exact body retention, explicit selection and ordering, deduplication, missing references, Windows/POSIX traversal and drive/UNC/alternate-stream paths, junction escapes, canon/timeline eligibility, first-chapter and reordered-ID boundaries, original/candidate handling, outline approval, missing directives, model-profile opt-in, size warnings without truncation, changed hashes, read-only behavior, and CLI JSON/error/exit-code behavior.
 
 ## Blockers / open decisions
-- Authenticated Venice model availability, pricing and direct generation behavior remain unverified.
+- The earlier live chat test verified a text reply for `venice-uncensored`. Live model discovery, streamed generation, per-request usage, and the effect of disabling Venice's system prompt on billed tokens remain unverified.
 - Public project name availability and third-party release review remain open; MIT is already selected.
 - Two real symlink tests remain unverified on this Windows host; Windows junction equivalents passed. Linux/macOS setup instructions have not been executed here.
-- Token estimates are approximate; model catalog capacity validation, exact outbound transport payload, confirmation and source-hash revalidation remain deferred with provider work.
-- Editing, metadata serialization, continue/revise actions, eligibility overrides, run records, generation streaming, candidate acceptance, lock/stale-write protection and HTTP/frontend flows are outside this milestone.
+- The preview estimates tokens approximately. Automatic catalog capacity validation, confirmation, and source-hash revalidation belong to the generation run service.
+- Editing, metadata serialization, continue/revise actions, eligibility overrides, persisted run records, workspace streaming routes, candidate acceptance, lock/stale-write protection, and the writing frontend remain planned.

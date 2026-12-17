@@ -10,7 +10,7 @@
 | Frontend | React + TypeScript + Vite (Node.js tooling) |
 | Storage | Markdown collections with YAML front matter |
 | Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
-| Status | v0.2 architecture baseline; Phase A file/context foundation implemented; no live API calls |
+| Status | v0.2 architecture baseline. Phase A file/context foundation and mocked provider boundary implemented. |
 | Distribution | Public open-source repository; MIT license selected |
 
 ## 1. Objective
@@ -66,6 +66,7 @@ Base URL: `https://api.venice.ai/api/v1`. Authenticate using a Bearer API key in
 | --- | --- |
 | `model` | Exact catalog ID, explicitly chosen; do not silently switch |
 | `messages` | App-defined writing instructions plus selected reference material and assignment |
+| `venice_parameters.include_venice_system_prompt` | Send `false` in every Venice chat completion request to omit Venice's default system prompt. Include it in the request preview. |
 | `stream` | True for long generation |
 | `stream_options.include_usage` | Request usage reporting; handle missing usage |
 | `max_completion_tokens` | Completion budget, including reasoning where applicable; not a word-count guarantee |
@@ -75,6 +76,8 @@ Base URL: `https://api.venice.ai/api/v1`. Authenticate using a Bearer API key in
 | `tools` / fallback models | Not supplied in MVP |
 
 `max_tokens` is the older API field; prefer `max_completion_tokens` when supported. Do not assume sampling controls work identically on all providers. Record parameters actually sent and returned model ID, where available. Provider-specific options and defaults may still affect the result; outbound prompt visibility is not visibility into the provider's internal system. [2, 4, 5]
+
+The system prompt setting belongs to the Venice adapter. Novela continues to send its own instructions and author-selected context in `messages`. Venice documents `true` as its default for this setting. Compare reported prompt token usage on matched requests to measure the effect. [Venice system prompt documentation](https://docs.venice.ai/api-reference/api-spec#disabling-venice-system-prompts)
 
 The model catalog exposes `model_spec.availableContextTokens`, `capabilities`, `constraints`, `pricing`, `privacy` and `offline` (where provided). Use the text catalog to validate the selected ID and flag unsupported controls. Cache catalog data in memory for the session and provide a Refresh action. Do not invent a price or automatically substitute a discontinued model. [3]
 
@@ -257,40 +260,25 @@ For the streaming POST, use browser `fetch()` with a readable stream, not the na
 
 Run states: `running`, `completed`, `incomplete`, `failed`, `cancelled`. A length-limit termination or broken connection is incomplete. Store partial output, even when usage is unavailable. No automatic paid regeneration after a partial response. Cancellation is best-effort and may not prevent upstream billing. Use a single-process generation lock and mark interrupted runs incomplete after restart. This avoids queues and worker infrastructure. Record provider request ID, finish reason and actual model if available.
 
-### Thin provider client (illustrative contract, not yet tested)
+### Thin provider client
 
 ```python
-import os
-from openai import OpenAI
+from app.providers import TextDelta
+from app.venice import VeniceProvider
 
-client = OpenAI(
-    base_url="https://api.venice.ai/api/v1",
-    api_key=os.environ["VENICE_API_KEY"],
-    timeout=180.0,  # read timeout; tune from measurements
-    max_retries=0,  # user decides whether to pay for a retry
-)
-
-# model_id and completion_budget validated against the live catalog;
-# messages are the approved preview from the context builder.
-with client.chat.completions.create(
-    model=model_id,
-    messages=messages,
-    stream=True,
-    stream_options={"include_usage": True},
-    max_completion_tokens=completion_budget,
-) as stream:
-    for chunk in stream:
-        if chunk.usage is not None:
-            record_usage(chunk.usage.model_dump())
-        for choice in chunk.choices:
-            if choice.delta.content:
-                append_candidate(choice.delta.content)
-                emit_delta(choice.delta.content)
-            if choice.finish_reason:
-                record_finish_reason(choice.finish_reason)
+provider = VeniceProvider()
+request = provider.prepare_completion(model_id, messages, completion_budget)
+# Show request.payload() to the author, then verify approval before making this call.
+for event in provider.stream_completion(request):
+    if isinstance(event, TextDelta):
+        append_candidate(event.text)
+    else:
+        record_completion(event)
 ```
 
-The named helper functions and model selection are application code to implement. In FastAPI use an async client or a synchronous iterator executed off the event loop. Handle cancellation, exceptions, and persistence in the service layer; do not treat this snippet as a full server.
+The client uses Python's HTTP standard library. It resolves the API key when asked to make a request. The Venice subclass selects the text catalog and adds `include_venice_system_prompt: false` to the previewed and serialized request body. It accepts `strip_thinking_response` as an explicit Boolean option for models that return legacy thinking tags. Venice feature suffixes and other options are rejected at this stage so the model ID and body are explicit. Requests to custom remote providers use HTTPS. Loopback HTTP endpoints can opt out of authentication.
+
+The terminal event keeps the requested and returned model IDs, finish reason, request IDs, and reported usage. Venice's prompt-token count includes cache reads and writes. Cache-write aliases describe the same count, and optional TTL fields retain the provider's breakdown. Missing fields stay unknown. Errors omit provider response bodies and preserve a valid `Retry-After` header when available. If a length limit or interruption ends a stream, the caller still has any text it received. The future generation service will run the synchronous iterator off the event loop, verify approval and source hashes, and persist status and candidate text. [Venice prompt caching documentation](https://docs.venice.ai/guides/features/prompt-caching#response-fields)
 
 ## 7. Frontend design
 
