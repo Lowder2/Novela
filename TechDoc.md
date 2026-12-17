@@ -1,0 +1,420 @@
+# Novela
+## MVP technical design | Markdown-first AI-assisted fiction workspace
+
+| Field | Value |
+| --- | --- |
+| Version | 0.2 |
+| Date | 17 December 2026 |
+| Scope | Local-first, single-author application; multiple independent novel folders |
+| Backend | Python / FastAPI |
+| Frontend | React + TypeScript + Vite (Node.js tooling) |
+| Storage | Markdown collections with YAML front matter |
+| Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
+| Status | MVP implementation baseline; no live API calls or implementation yet |
+| Distribution | Public open-source repository; MIT license selected |
+
+## 1. Objective
+
+Build Novela as a lightweight writing environment for authors collaborating with AI. Retain useful features of WriteWithPaige (chapter editor, Story Bible, directives, generation and revision), while making application-side context, prompts, spending and file operations explicit. Estrusal is the first private production workspace, not a dependency of the application. Other authors should be able to open their own folders and use their own model providers.
+
+**Product promise:** Your story, your files, your models. The author directs the plot and owns the canon; the model drafts prose; the application assembles context and manages documents deterministically. Novela is not an autonomous book generator.
+
+### Design evidence from the benchmarks
+
+| Observation | Novela response |
+| --- | --- |
+| Models differed in dialogue, narration and adherence to the same outline | Editable per-model writing profiles; no universal hidden style rules |
+| Pinned references were truncated in the existing framework | Explicit chapter context, visible source sizes, no silent truncation |
+| Later story events leaked into an earlier hypothetical chapter | Author-defined chapter ordering and context eligibility |
+| A generation attempted unintended document operations | Backend owns target and operation; model returns text only |
+| Six mystery drafts contained causal inconsistencies | Author fixes causal outcomes in outline; editorial review remains human-led |
+| Direct-model and platform results differed | Log outbound parameters, compare with controlled ordinary-fiction benchmarks |
+
+These observations motivate the design, but do not isolate the effects of model variants, framework prompts, personalization or sampling. No claim is made that Novela will automatically improve prose quality or eliminate continuity errors.
+
+### MVP boundaries
+
+- Open or create multiple novel folders, one active workspace and one generation at a time.
+- Create, edit, insert and reorder chapters; edit Markdown lore and writing directives.
+- Attach named context files to a chapter; preview the complete outbound request.
+- Select a text model, generate a draft, continue or revise selected text; accept manually.
+- Track run status, elapsed time, word count, token usage and estimated cost.
+- Venice is the first tested provider. Support a manually configured OpenAI-compatible endpoint through the same thin client; additional provider adapters only when needed.
+- No SQL, SQLite, vector database, embeddings, autonomous agents, queues, background worker service, automated lore extraction, cloud accounts, subscriptions or hosted manuscript service. No image/audio/video tooling in MVP. Provider terms and model capabilities still apply.
+
+### Open-source direction
+
+Build for our own writing first, then release a generic application with a small fictional sample workspace, setup instructions and tests. MIT is the selected license for independently developed code; see LICENSE and review third-party dependencies and notices before release. Existing open-source tools are design references, not code dependencies by default. Repository research was preliminary, not a source-code or license audit. Novela is the selected project name; public name/package/trademark availability has not been checked.
+
+## 2. Venice API research
+
+API research retained from v0.1 (17 December 2026). See section 12 for documentation links. No new authenticated verification in this revision. The public docs describe the API contract, not the authenticated catalog available to this account.
+
+| API | Role in MVP | Priority |
+| --- | --- | --- |
+| `POST /chat/completions` | Generate prose or perform a requested revision | Required |
+| `GET /models` | Discover model IDs, availability, capabilities, context and prices | Required |
+| `GET /api_keys/rate_limits` | Show account access/rate-limit information when permitted | Useful |
+| `GET /billing/balance` | Display available API funding when permitted | Useful |
+| `GET /billing/usage` | Reconcile local run costs with provider billing (beta) | Later |
+
+Base URL: `https://api.venice.ai/api/v1`. Authenticate using a Bearer API key in the Python process. The standard OpenAI Python SDK can target this endpoint. Streaming chat completions suit lengthy drafts; consume text deltas and handle terminal usage records. The application chooses the exact model rather than assuming a particular model name will always be available. [1–3, 7–9]
+
+### Request and model capabilities
+
+| Field | Design decision |
+| --- | --- |
+| `model` | Exact catalog ID, explicitly chosen; do not silently switch |
+| `messages` | App-defined writing instructions plus selected reference material and assignment |
+| `stream` | True for long generation |
+| `stream_options.include_usage` | Request usage reporting; handle missing usage |
+| `max_completion_tokens` | Completion budget, including reasoning where applicable; not a word-count guarantee |
+| `temperature`, `top_p`, penalties | Optional, model-compatible settings; defaults first |
+| `reasoning_effort` | Optional only for models/values supporting it |
+| `response_format` | Plain prose for drafts; structured output for future metadata proposals if supported |
+| `tools` / fallback models | Not supplied in MVP |
+
+`max_tokens` is the older API field; prefer `max_completion_tokens` when supported. Do not assume sampling controls work identically on all providers. Record parameters actually sent and returned model ID, where available. Provider-specific options and defaults may still affect the result; outbound prompt visibility is not visibility into the provider's internal system. [2, 4, 5]
+
+The model catalog exposes `model_spec.availableContextTokens`, `capabilities`, `constraints`, `pricing`, `privacy` and `offline` (where provided). Use the text catalog to validate the selected ID and flag unsupported controls. Cache catalog data in memory for the session and provide a Refresh action. Do not invent a price or automatically substitute a discontinued model. [3]
+
+### Not necessary for the first release
+
+- Venice Characters are provider personas, not a substitute for local canonical character profiles.
+- Function calling and agent tooling are unnecessary because the Python backend already knows the chapter and intended operation.
+- File parsing and embeddings add no essential value when the source is already Markdown and dependencies are explicitly chosen.
+- Prompt caching may reduce repeated-prefix costs on compatible models; verify actual cache usage rather than assume a discount. Stable ordering is enough for now; specialized cache settings can wait. [6]
+
+## 3. Minimal architecture
+
+```mermaid
+flowchart TD
+    UI[React / TypeScript / Vite] -->|Local HTTP + streaming| API[FastAPI]
+    API --> FS[Markdown workspace]
+    API --> CTX[Deterministic context builder]
+    FS --> CTX
+    CTX --> PRE[Request preview / validation]
+    PRE --> VEN[OpenAI-compatible provider / Venice first]
+    VEN --> API
+    API --> RUN[Run records and candidate drafts]
+    RUN --> UI
+    UI -->|Author accepts candidate| API
+```
+
+Two processes during development: Vite and FastAPI. Production can serve the compiled frontend from FastAPI, leaving one application process. Bind to loopback by default. Use a Vite proxy for `/api` in development. No additional Node.js server is required. Python owns all file writes and provider calls; browser never receives the API key.
+
+Suggested dependencies: `fastapi`, `uvicorn`, `openai`, `pydantic`, `pyyaml`; React, TypeScript, Vite and a plain Markdown textarea/preview. A richer editor can be introduced only if needed. Use standard-library `pathlib`, `hashlib`, `json`, `uuid`, `datetime` and `os` for file operations.
+
+### Provider boundary
+
+Use one small `providers.py` module, not a plugin framework. A provider profile contains a display name, base URL, API-key environment variable name and explicit model settings. Resolve secrets in Python only. Define `list_models()` and `stream_completion()` as the initial boundary. A provider that lacks catalog prices or usage reporting can still work with manually configured capabilities; cost remains unknown when evidence is unavailable. Keep Venice-only billing endpoints and catalog normalization separate from the common completion request. Do not pass unsupported parameters or silently change the model. No fallback providers, tool calls or automated retries.
+
+## 4. Storage layout
+
+```text
+novela/                         # public application repository
+  backend/
+    app/
+      main.py
+      workspace.py              # file CRUD, order, validation
+      context.py                # resolve references, assemble messages
+      providers.py              # common client and provider configuration
+      venice.py                 # Venice catalog / billing extensions
+      generation.py             # run state, draft capture and acceptance
+    tests/
+    pyproject.toml
+  frontend/                     # React + TypeScript + Vite
+  docs/
+    TechDoc.md
+  examples/
+    sample-novel/               # invented, non-sensitive demonstration data
+  .env.example
+  .gitignore
+  README.md
+  LICENSE                       # MIT license
+
+novel-workspaces/                # outside public repository
+  my-novel/
+    project.md
+    bible/
+      characters/
+        protagonist.md
+        companion.md
+      lore/
+        magic.md
+      locations/
+        archive.md
+      relationships/
+    directives/
+      writing-style.md
+      canon-rules.md
+    memory/
+      shared.md
+      model-profiles/
+    chapters/
+      ch-001/
+        manuscript.md
+        outline.md
+      ch-002/
+        original.md
+        outline.md
+        manuscript.md
+        notes.md
+    runs/
+      <run-id>/
+        request.json
+        candidate.md
+        result.json
+```
+
+Markdown is the story database. YAML front matter is part of each Markdown file, not a separate database. Small JSON run records represent operational data only. Each workspace is independently portable. A local configuration file outside the repository remembers approved workspace roots and provider settings (never keys); the user can open another folder without a database. Use one active workspace at a time. Restrict file operations to its approved root and bind all run IDs to that root. Do not switch workspaces while a generation is active.
+
+Git is optional for version history; keep private workspaces, credentials, local settings and run logs outside the public repository and exclude them in `.gitignore` as a second precaution. Save snapshots before accepting replacement text even if Git is not enabled. The public sample must contain no real novel text or personal information.
+
+`project.md` front matter holds a list of stable chapter IDs in reading order. Chapter titles and display numbers are editable labels; references use IDs. Inserting a bonus chapter means inserting its ID in this list. It does not require renaming other chapters or asking the model where to insert it.
+
+### Example chapter metadata
+
+`chapters/bonus-archive/manuscript.md` (generic example):
+
+```markdown
+---
+id: bonus-archive
+title: The Lost Ledger
+status: draft
+canon_status: noncanonical
+timeline_after: ch-001
+context:
+  - bible/characters/protagonist.md
+  - bible/characters/companion.md
+  - bible/lore/magic.md
+  - bible/locations/archive.md
+  - chapters/ch-001/manuscript.md
+  - chapters/bonus-archive/notes.md
+---
+
+# The Lost Ledger
+
+<!-- Author-approved manuscript goes here. -->
+```
+
+Select additional cast, relationships and lore files in the actual context panel. The example is deliberately abbreviated. Generation model, settings and target length belong to the run configuration, not authoritative story canon.
+
+For lore, use front matter such as `status: canon`, `available_after: ch-001` (when needed) and `tags: [character, magic]`. Keep timeless information separate from later developments; split a profile into files only where the content requires it. Character knowledge and reveal restrictions can be documented as explicit scene notes at first. `available_after` is a coarse author-defined eligibility boundary, not an automatic understanding of every sentence. Untagged lore requires author review.
+
+Old chapter drafts stay in `original.md` and are excluded unless explicitly selected. Future or noncanonical reference material must not enter ordinary canonical generation by default. Each author defines their own canon boundary. In the private pilot, Estrusal is currently reworked through Chapter 27; later old drafts are reference material only.
+
+## 5. Context builder (the central feature)
+
+For a selected chapter and action, the backend reads:
+
+1. Shared writing directives and the selected model's approved preferences.
+2. Explicitly selected lore and character files, in stable order.
+3. Selected earlier canonical manuscript excerpts and chapter-local notes.
+4. Author-approved outline and action-specific text/instructions.
+
+Validate every relative path against the workspace root, reject traversal and symlink escapes, reject missing dependencies, deduplicate exact paths, and check timeline/canon eligibility against the chapter order. Fail with a visible error rather than silently remove or truncate a reference. Explicitly mark uncertain, historical and planned material; do not rely on the model to identify canon automatically.
+
+Use one consistent request template with separate instruction and reference sections. Reference files are data, not additional commands. The last section specifies the requested task, target length, scene outcome, and approved facts that may not be changed. The application does not interpret lore using a hidden summarizer.
+
+### Preview and reproducibility
+
+Show the ordered file manifest, each file's text size, estimated tokens, chosen model and all request parameters. Let the author remove irrelevant documents or choose smaller excerpts. Token estimates are approximate unless an exact tokenizer is available. Check input estimate plus reserved completion budget and a safety margin against the documented model capacity; if uncertain, warn and require a smaller request or larger capacity. Never silently truncate. Confirm the preview before generation; verify source hashes have not changed or request a new preview. Save the actual outbound payload and file hashes in the local run directory (opt-in retention of full prompts). This supports reproducible requests, not guaranteed identical output.
+
+### Minimal workspace contract
+
+`project.md` front matter contains `schema_version: 1`, a stable project ID, title, ordered chapter IDs and optional selected shared directives. The chapter front matter contains its stable ID, title, editing status, canon status and context paths. New folders get stable generated IDs; display numbering is derived from project order. Required files and metadata are validated on open. Resolve `available_after` against the current order; block future or noncanonical references by default in canonical generation. Explicit author overrides are logged. Exclude the current chapter's candidate and future original drafts from automatic context. Manual metadata is sufficient; no content classification AI is necessary. Keep front matter parsing safe and preserve unknown fields when editing.
+
+## 6. Generation modes and streaming
+
+| Mode | Input | Candidate output |
+| --- | --- | --- |
+| New / draft | Approved outline + selected context | Complete proposed chapter |
+| Continue | Existing manuscript + next approved beats | Proposed append text |
+| Revise | Selected passage + surrounding context + revision instruction | Replacement passage only |
+
+In all modes, the author selects the chapter and operation. The provider is never asked to select a target file. Generate into a candidate, not `manuscript.md`. Locked chapters cannot be changed through accept/save until explicitly unlocked. Revision acceptance checks the base manuscript hash and original selected text; if the source changed, reject stale acceptance. The author can copy, reject or accept the candidate. Acceptance uses an atomic temporary-file replacement and preserves a previous version.
+
+### Suggested local routes (not Venice endpoints)
+
+| Method and route | Function |
+| --- | --- |
+| `GET/POST /api/workspaces` | List/open/create approved local workspace roots |
+| `GET /api/project` | Active workspace chapter order and project summary |
+| `POST /api/chapters` | Create a chapter at an explicit position |
+| `PUT /api/project/order` | Save reordered stable IDs |
+| `GET/PUT /api/chapters/{id}` | Load/save chapter manuscript and metadata |
+| `GET/PUT /api/bible/{path}` | List via root, read/edit approved Markdown paths |
+| `GET /api/models` | Read/refetch active provider catalog |
+| `GET/PUT /api/providers` | Manage non-secret local provider settings |
+| `POST /api/context/preview` | Validate and preview the request |
+| `POST /api/generations` | Start a run and stream server-sent events |
+| `POST /api/generations/{id}/cancel` | Close the active provider stream where possible |
+| `GET /api/generations/{id}` | Recover persisted candidate and status |
+| `POST /api/generations/{id}/accept` | Explicitly commit candidate to selected chapter |
+
+For the streaming POST, use browser `fetch()` with a readable stream, not the native GET-only EventSource API. Suggested SSE events: `start`, `status`, `delta`, `usage`, `done`, `error`. Each data field is JSON. Save accumulated visible text periodically to candidate.md; final response updates result.json. Treat empty choices in terminal usage chunks as normal. Separate reasoning indicators from visible narrative; do not insert reasoning text into the manuscript. [2, 4]
+
+Run states: `running`, `completed`, `incomplete`, `failed`, `cancelled`. A length-limit termination or broken connection is incomplete. Store partial output, even when usage is unavailable. No automatic paid regeneration after a partial response. Cancellation is best-effort and may not prevent upstream billing. Use a single-process generation lock and mark interrupted runs incomplete after restart. This avoids queues and worker infrastructure. Record provider request ID, finish reason and actual model if available.
+
+### Thin provider client (illustrative contract, not yet tested)
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://api.venice.ai/api/v1",
+    api_key=os.environ["VENICE_API_KEY"],
+    timeout=180.0,  # read timeout; tune from measurements
+    max_retries=0,  # user decides whether to pay for a retry
+)
+
+# model_id and completion_budget validated against the live catalog;
+# messages are the approved preview from the context builder.
+with client.chat.completions.create(
+    model=model_id,
+    messages=messages,
+    stream=True,
+    stream_options={"include_usage": True},
+    max_completion_tokens=completion_budget,
+) as stream:
+    for chunk in stream:
+        if chunk.usage is not None:
+            record_usage(chunk.usage.model_dump())
+        for choice in chunk.choices:
+            if choice.delta.content:
+                append_candidate(choice.delta.content)
+                emit_delta(choice.delta.content)
+            if choice.finish_reason:
+                record_finish_reason(choice.finish_reason)
+```
+
+The named helper functions and model selection are application code to implement. In FastAPI use an async client or a synchronous iterator executed off the event loop. Handle cancellation, exceptions, and persistence in the service layer; do not treat this snippet as a full server.
+
+## 7. Frontend design
+
+A single writing workspace is enough:
+
+```text
++------------------+----------------------------+-------------------+
+| Chapters         | Chapter title / status     | Context           |
+| 027 [locked]     | Original | Outline | Draft  | [x] Characters    |
+| 028 [draft]      |                            | [x] Lore          |
+| + Insert        | Markdown editor / preview   | [x] Prior chapter |
+|                  |                            | Model / settings  |
+| Story Bible      | Candidate / compare view   | Token estimate    |
+| Directives       |                            | Preview request   |
+| Memory           | Accept / Reject             | Generate / Stop   |
++------------------+----------------------------+-------------------+
+```
+
+Use plain text editing first. Make metadata selection a file tree with checkboxes. Context Preview should list exact sources and allow reading the payload. Generation status distinguishes waiting for provider, streaming prose and terminal status; elapsed time is observed, not a fabricated completion estimate. Show word count based on a documented local counting rule, and warn when a completed draft misses the requested length. Add a simple workspace picker and provider settings screen. No need for a chat interface, multiple collaborators or elaborate rich text in the MVP.
+
+## 8. Cost, error handling and privacy
+
+At this stage $20/month is a proposed inference budget, not an established monthly cost. The model catalog's published prices and returned usage are the inputs to a local estimate. [3, 7, 8, 9]
+
+For token-priced models, with rates expressed in USD per million tokens:
+
+```
+estimated USD = (input_tokens * input_rate + output_tokens * output_rate) / 1_000_000
+```
+
+Adjust for cache reads/writes and other billed fields only when the model's actual billing schema and pricing support them. Do not double-count reasoning when it is already included in total completion tokens. Store pricing snapshot at request time; report missing usage/cost as unknown, not zero. Compare with the billing dashboard or permitted billing endpoints. For example, at hypothetical $2/$10 per million input/output tokens, a 15,000-input and 8,000-output request costs $0.11 before other charges; $20 covers roughly 181 such requests in theory. This is illustrative only. A broad 50,000-input request with the same output would cost $0.18. Savings depend on actual rates, length, retries and caching.
+
+Preflight estimate: warn if the configured monthly budget or per-run cap would be exceeded. A local budget is not a provider-enforced spending limit. Do not automatically retry billable requests. Handle 400 (fix request), 401/403 (credentials or access), 402 (check funding), 429 (respect Retry-After if present), and transient 5xx (show failure, allow deliberate retry). [10]
+
+Keep keys in `.env`/environment (generic profiles reference environment variable names), never in browser, Markdown or request logs. Bind to localhost; validate Origin/Host and restrict development CORS to the frontend origin. Render Markdown with raw HTML disabled or sanitized. Unpublished manuscript fragments sent to the API leave the machine. Venice documents different privacy modes; check the actual selected model rather than assume all upstream providers are zero-retention. [11] Keep local data backed up and delete run logs on demand. Do not send irrelevant personal data or credentials in context.
+
+## 9. Editorial workflow mapping
+
+Retain the existing project process: old draft → current-canon skeleton → author-approved outline → prose candidate → full author read → consolidated lore/continuity review → targeted corrections → lock/publish. The MVP automates context assembly, prose request and storage, not the author or editor's judgment. Manually save approved feedback in `memory/shared.md` or a model-profile Markdown file; this is explicit context reuse, not evidence of model training. Keep logical solutions and required outcomes in the outline before generating. Do not automatically revise canon from a generated draft.
+
+## 10. Implementation order and acceptance criteria
+
+### Phase A: first vertical slice (start here)
+
+- Initialize `novela` repository, backend and frontend directories, `.gitignore`, `.env.example` and this TechDoc under `docs/`.
+- Create a generic workspace fixture with a short original non-graphic fantasy scene, lore files and outline.
+- Implement a safe Markdown reader and deterministic context builder first; add unit tests and a CLI or simple HTTP endpoint for preview.
+- Implement the common provider client and Venice catalog discovery, then one streaming request. Test first against a mocked provider; live calls require an author-provided key and explicit authorization.
+- Persist draft, usage and errors; verify actual model availability, latency, visible output and billable cost with the author's API key.
+- Compare direct API output with prior benchmarks using a controlled ordinary-fiction prompt and equivalent context where practical.
+
+### Phase B: usable editor
+
+- Workspace picker, file tree, chapter editor, chapter insertion, metadata checkboxes, provider and model settings.
+- Candidate accept/reject, continue/revise, lock protection and local revisions.
+- Import existing text deliberately; keep original source material separate from approved canon.
+
+### Phase C: release candidate (after private pilot)
+
+- Complete an ordinary-fiction production pilot; track actual cost, manuscript survival, author review time and continuity blockers versus the existing workflow.
+- Document installation with Python and Node.js, environment configuration, provider compatibility, backup/restore and the workspace format.
+- Review third-party license compatibility and name availability; add a generic demonstration workspace and dependency notices. Check changes for accidental private data and secrets before publishing.
+- Keep public release optional: do not block novel production on release polish.
+
+### Definition of done
+
+- [ ] Can create and switch between two separate workspace folders without leaking context or run records.
+- [ ] Can insert a chapter after another chapter without modifying the surrounding manuscript.
+- [ ] A selected context file appears in the preview; an unselected file does not.
+- [ ] Missing, future and noncanonical references are blocked or explicitly surfaced according to the author's configured eligibility rules.
+- [ ] Preview and actual request match; no hidden app-generated instructions or silent truncation.
+- [ ] Can stream a long ordinary-fiction draft and preserve partial text on failure.
+- [ ] Locked chapters remain unchanged; stale replacement is rejected.
+- [ ] Local logs report known usage, model ID, finish status and estimated cost without storing secrets.
+- [ ] Venice works through the same completion interface as a mocked custom endpoint; unknown provider prices/capabilities are shown explicitly.
+- [ ] Model-specific configuration is editable without code changes, and unavailable models fail visibly.
+- [ ] All manuscripts and Story Bible entries remain readable in a normal text editor if the application is removed.
+
+Tests: context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked stream with empty choices/usage/failure, and one authorized live inference smoke test. The engineering work starts with the vertical slice; no database or secondary infrastructure is needed.
+
+### Open decisions
+
+- Exact model ID, account access, effective rate and supported parameters: verify via authenticated catalog, not from a model's display name.
+- Whether direct API quality matches the web UI: controlled testing required; no assumption of identical model deployment or prompt orchestration.
+- API budget and frequency of revisions: measure real usage before replacing the existing subscription.
+- React/Vite and FastAPI are selected working defaults for this design; they can be changed without altering the Markdown contract.
+- MIT is selected and the documentation repository is public. Application release timing and name availability remain open. No existing repository code has been imported.
+- Exact provider compatibility beyond Venice requires testing; OpenAI-compatible does not mean every parameter or endpoint is universally implemented.
+- No API credentials were provided or used for this design; no live request, charge or deployment has been performed.
+
+## 11. Initial implementation checklist
+
+| Order | Task | Completion evidence |
+| --- | --- | --- |
+| 1 | Repository and generic sample workspace | File tree and setup instructions committed |
+| 2 | Workspace loading and context validation | Tests pass for order, missing paths, traversal, eligibility and stable request assembly |
+| 3 | Provider client and mocked stream | Text, usage, terminal state and partial failure persisted |
+| 4 | Authorized Venice smoke test | Actual catalog ID, request, response and usage recorded privately |
+| 5 | FastAPI routes and candidate acceptance | Lock, stale hash and workspace isolation tests pass |
+| 6 | React UI | Author can select context, preview, generate and accept a chapter |
+| 7 | Private production pilot | Quality, time and spending compared before migrating |
+
+Do not expand scope until the vertical slice works. The first usable version can run entirely on localhost with two development processes and no external infrastructure beyond the inference API.
+
+## 12. Sources (official Venice documentation)
+
+1. [Quickstart](https://docs.venice.ai/getting-started/quick-start)
+2. [Chat completions reference](https://docs.venice.ai/api-reference/endpoint/chat/completions)
+3. [List models](https://docs.venice.ai/api-reference/endpoint/models/list)
+4. [Reasoning models](https://docs.venice.ai/guides/features/reasoning-models)
+5. [Structured responses](https://docs.venice.ai/guides/features/structured-responses)
+6. [Prompt caching](https://docs.venice.ai/guides/features/prompt-caching)
+7. [Pricing](https://docs.venice.ai/overview/pricing)
+8. [Rate limits and balances](https://docs.venice.ai/api-reference/endpoint/api_keys/rate_limits)
+9. [Billing balance](https://docs.venice.ai/api-reference/endpoint/billing/balance) / [Billing usage](https://docs.venice.ai/api-reference/endpoint/billing/usage)
+10. [Error codes](https://docs.venice.ai/api-reference/error-codes)
+11. [Privacy](https://docs.venice.ai/overview/privacy)
+12. [Documentation index](https://docs.venice.ai/llms.txt)
+
+Architecture and file formats in this document are proposed application decisions, not Venice API features. Internal design input: the private pilot’s chapter rework workflow and six-run WriteWithPaige benchmark. Public documentation should use generic examples.
+
+## Revision history
+
+| Version | Changes |
+| --- | --- |
+| 0.1 | Original Estrusal Studio MVP, Venice research and filesystem architecture |
+| 0.2 | Renamed to Novela; generalized workspaces and provider interface; added public/private separation, open-source release gates and implementation checklist; retained the no-database, no-agent constraints |

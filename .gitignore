@@ -221,3 +221,18 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Novela frontend tooling
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# Local environment variants; keep configuration examples trackable
+.env.*
+!.env.example
+
+# Private novel folders and local run records (keep outside the repo)
+/novel-workspaces/
+/workspaces/
+/runs/
+/local-settings.json
