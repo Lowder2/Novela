@@ -163,17 +163,14 @@ class Workspace:
             raise WorkspaceError("Provide a chapter title and a valid insertion position.")
         chapter_id = "ch-" + uuid4().hex
         manuscript = self.resolve(f"chapters/{chapter_id}/manuscript.md", missing_ok=True)
-        outline = manuscript.with_name("outline.md")
         manuscript.parent.mkdir()
         try:
             manuscript.write_bytes(new_markdown({"id": chapter_id, "title": title.strip(), "status": "draft",
                                                  "canon_status": "canonical", "context": []}))
-            outline.write_bytes(new_markdown({"status": "planned", "scene_outcome": "", "fixed_facts": []}))
             order = self.order[:position] + [chapter_id] + self.order[position:]
             self.update_project({"chapter_order": order})
         except BaseException:
-            for file in (outline, manuscript):
-                file.unlink(missing_ok=True)
+            manuscript.unlink(missing_ok=True)
             manuscript.parent.rmdir()
             raise
         return chapter_id
@@ -196,17 +193,16 @@ def create_workspace(parent: Path, title: str) -> Path:
     root.mkdir()
     chapters = root / "chapters"
     chapter = chapters / "ch-001"
-    manuscript, outline = chapter / "manuscript.md", chapter / "outline.md"
+    manuscript = chapter / "manuscript.md"
     project = root / "project.md"
     try:
         chapter.mkdir(parents=True)
         manuscript.write_bytes(new_markdown({"id": "ch-001", "title": "Chapter 1", "status": "draft",
                                              "canon_status": "canonical", "context": []}))
-        outline.write_bytes(new_markdown({"status": "planned", "scene_outcome": "", "fixed_facts": []}))
         replace_file(project, new_markdown({"schema_version": 1, "id": root.name, "title": title.strip(),
                                             "chapter_order": ["ch-001"], "shared_directives": [], "draft_mode": "quick"}))
     except BaseException:
-        for file in (project, outline, manuscript):
+        for file in (project, manuscript):
             file.unlink(missing_ok=True)
         for folder in (chapter, chapters, root):
             if folder.exists():

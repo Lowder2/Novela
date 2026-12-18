@@ -117,6 +117,8 @@ def build_context(
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise WorkspaceError("model must be nonempty text when supplied")
     workspace = Workspace(root)
+    # Older clients omitted the mode and relied on the project default. Preserve
+    # their approved constraints until they opt into the single drafting workflow.
     draft_mode = workspace.draft_mode if draft_mode is None else draft_mode
     if draft_mode not in ("quick", "structured"):
         raise WorkspaceError("Choose Quick Draft or Structured Draft.")
@@ -186,6 +188,8 @@ def build_context(
         if outline.metadata.get("status") != "approved" or not outline.body.strip():
             raise WorkspaceError(f"{outline_path}: a nonempty approved outline is required for Structured Draft")
         add(outline_path, "outline")
+        warnings.append("Legacy Structured Draft is using the approved outline. "
+                        "For one-step drafting, select quick and provide an instruction.")
     if operation != "draft":
         groups["manuscript"] = [chapter]
 
