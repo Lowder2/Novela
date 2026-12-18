@@ -6,7 +6,7 @@ Novela is an open-source writing workspace being built for authors who want to c
 
 The author directs the plot and owns the canon. The model drafts prose. Novela assembles context and manages documents.
 
-> **Status: Phase A context foundation implemented.** The Python backend can validate Markdown workspaces and print a complete, deterministic draft-context preview. A fictional sample and unit tests are included. Generation, provider integration, editing APIs, and the frontend remain planned; the tables below describe the broader MVP.
+> **Status: Phase A context and provider foundations implemented.** The Python backend validates Markdown workspaces and previews draft requests. The provider client supports text model discovery and streaming, verified with mocked responses. Generation runs, editing APIs, and the writing frontend remain planned.
 
 ## Why Novela?
 
@@ -103,6 +103,8 @@ The `dev` extra installs pytest; the only runtime dependency for the CLI is PyYA
 
 The JSON output contains all assembled messages, an ordered file manifest, source hashes, approximate sizes, and warnings. Files are never modified. To display an author-chosen model ID and check an author-supplied capacity, add `--model YOUR_MODEL_ID --context-capacity 32768 --max-completion-tokens 2048`. The ID and capacity are not queried or verified. There is no default model or price. Select optional preferences explicitly with `--model-profile memory/model-profiles/plain-prose.md`.
 
+Add `--provider venice --model YOUR_MODEL_ID` to the preview command for the Venice endpoint and complete streaming request body, including `venice_parameters.include_venice_system_prompt: false`. The preview stays offline and requires no key. The backend exposes model discovery and streaming as Python methods for the upcoming generation workflow.
+
 Exit codes: `0` means a valid preview was produced (review warnings), `1` means the estimated budget exceeds capacity (the complete preview is still printed), and `2` means validation or argument failure. Unknown capacity is prominently warned about. Token estimates use UTF-8 bytes divided by four and are not a model-specific guarantee. No text is silently truncated.
 
 Run tests from `backend/`:
@@ -120,7 +122,7 @@ The repository currently contains:
 
 ```text
 backend/
-  app/          # Metadata parsing, safe workspace loading, context builder, CLI
+  app/          # Workspace loading, context preview, CLI, and provider client
   tests/        # Fictional, offline unit and CLI tests
   pyproject.toml
 docs/
@@ -142,7 +144,7 @@ LICENSE         # MIT license
 2. **Usable editor:** build workspace selection, chapter editing, context preview, streaming generation, candidate review, locking, and local revisions.
 3. **Release preparation:** evaluate a private writing pilot, document installation and backup/restore, verify provider compatibility, and review dependencies and public sample data.
 
-The detailed implementation checklist and definition of done are in [TechDoc.md](docs/TechDoc.md). The current authorized milestone stops at context preview; provider and frontend work require a separate task.
+The detailed implementation checklist and definition of done are in [TechDoc.md](docs/TechDoc.md).
 
 ## Privacy and API costs
 

@@ -6,6 +6,8 @@ import sys
 
 from .context import build_context
 from .metadata import WorkspaceError
+from .providers import ProviderError
+from .venice import VeniceProvider
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,16 +19,22 @@ def main(argv: list[str] | None = None) -> int:
     preview.add_argument("--instruction", default="Draft the chapter from its approved outline.")
     preview.add_argument("--target-words", type=int, default=1000)
     preview.add_argument("--model-profile")
-    preview.add_argument("--model", help="Optional explicit model ID for display; not queried or verified")
+    preview.add_argument("--model", help="Explicit model ID; required with --provider, never queried by preview")
+    preview.add_argument("--provider", choices=("venice",), help="Show the provider's exact streaming request body offline")
     preview.add_argument("--max-completion-tokens", type=int, default=2048)
     preview.add_argument("--context-capacity", type=int, help="Author-supplied model capacity; not queried")
     preview.add_argument("--safety-margin", type=int, default=256)
     args = vars(parser.parse_args(argv))
     args.pop("command")
     root = args.pop("workspace")
+    provider = args.pop("provider")
     try:
         result = build_context(root, **args)
-    except WorkspaceError as exc:
+        if provider == "venice":
+            prepared = VeniceProvider().prepare_completion(**result["request_preview"])
+            result["request_preview"] = prepared.payload()
+            result["provider_url"] = prepared.url
+    except (WorkspaceError, ProviderError) as exc:
         print(f"novela: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
