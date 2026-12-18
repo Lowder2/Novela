@@ -6,7 +6,7 @@ Novela is an open-source writing workspace being built for authors who want to c
 
 The author directs the plot and owns the canon. The model drafts prose. Novela assembles context and manages documents.
 
-> **Status: Phase A context and provider foundations implemented.** The Python backend validates Markdown workspaces and previews draft requests. The provider client supports text model discovery and streaming, verified with mocked responses. Generation runs, editing APIs, and the writing frontend remain planned.
+> **Status: Backend draft workflow implemented.** The local API opens configured workspaces, previews draft requests, streams and saves candidates, and accepts completed drafts on explicit approval. The writing frontend is planned. The draft workflow has been verified with mocked provider responses.
 
 ## Why Novela?
 
@@ -99,15 +99,27 @@ python3 -m venv .venv
 .venv/bin/novela preview examples/sample-novel lantern
 ```
 
-The `dev` extra installs pytest; the only runtime dependency for the CLI is PyYAML. The optional `server` extra declares FastAPI and Uvicorn for the later HTTP milestone; no server routes are implemented yet. `python -m app preview ...` is an alternative entry point when using the installed environment.
+The `dev` extra installs pytest. The CLI uses PyYAML, and `python -m app preview ...` is an alternative entry point.
 
 The JSON output contains all assembled messages, an ordered file manifest, source hashes, approximate sizes, and warnings. Files are never modified. To display an author-chosen model ID and check an author-supplied capacity, add `--model YOUR_MODEL_ID --context-capacity 32768 --max-completion-tokens 2048`. The ID and capacity are not queried or verified. There is no default model or price. Select optional preferences explicitly with `--model-profile memory/model-profiles/plain-prose.md`.
 
-Add `--provider venice --model YOUR_MODEL_ID` to the preview command for the Venice endpoint and complete streaming request body, including `venice_parameters.include_venice_system_prompt: false`. The preview stays offline and requires no key. The backend exposes model discovery and streaming as Python methods for the upcoming generation workflow.
+Add `--provider venice --model YOUR_MODEL_ID` to the preview command for the Venice endpoint and complete streaming request body, including `venice_parameters.include_venice_system_prompt: false`. The preview stays offline and requires no key.
 
 Exit codes: `0` means a valid preview was produced (review warnings), `1` means the estimated budget exceeds capacity (the complete preview is still printed), and `2` means validation or argument failure. Unknown capacity is prominently warned about. Token estimates use UTF-8 bytes divided by four and are not a model-specific guarantee. No text is silently truncated.
 
-Run tests from `backend/`:
+### Local backend API
+
+Set `NOVELA_WORKSPACES` to existing novel folders outside the repository. Separate multiple paths with a semicolon on Windows or a colon on Linux and macOS. Use a private workspace or a copy of the fictional sample when testing acceptance.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e './backend[dev,server]'
+$env:NOVELA_WORKSPACES = 'D:\Novels\MyNovel'
+.\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8001
+```
+
+`GET /api/workspaces` lists configured folders. Open one with its returned ID using `POST /api/workspaces` and a JSON body containing `workspace_id`. Workspace reads and preview work offline. Catalog refresh and approved generation use the configured provider and require `VENICE_API_KEY` for Venice. The [API contract](docs/TechDoc.md#implemented-local-api) describes review and acceptance.
+
+With the `dev` and `server` extras installed, run tests from `backend/`.
 
 ```powershell
 cd backend

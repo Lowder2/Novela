@@ -10,7 +10,7 @@
 | Frontend | React + TypeScript + Vite (Node.js tooling) |
 | Storage | Markdown collections with YAML front matter |
 | Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
-| Status | v0.2 architecture baseline. Phase A file/context foundation and mocked provider boundary implemented. |
+| Status | v0.2 architecture baseline. Local workspace, preview, generation and draft acceptance APIs implemented. |
 | Distribution | Public open-source repository; MIT license selected |
 
 ## 1. Objective
@@ -278,7 +278,31 @@ for event in provider.stream_completion(request):
 
 The client uses Python's HTTP standard library. It resolves the API key when asked to make a request. The Venice subclass selects the text catalog and adds `include_venice_system_prompt: false` to the previewed and serialized request body. It accepts `strip_thinking_response` as an explicit Boolean option for models that return legacy thinking tags. Venice feature suffixes and other options are rejected at this stage so the model ID and body are explicit. Requests to custom remote providers use HTTPS. Loopback HTTP endpoints can opt out of authentication.
 
-The terminal event keeps the requested and returned model IDs, finish reason, request IDs, and reported usage. Venice's prompt-token count includes cache reads and writes. Cache-write aliases describe the same count, and optional TTL fields retain the provider's breakdown. Missing fields stay unknown. Errors omit provider response bodies and preserve a valid `Retry-After` header when available. If a length limit or interruption ends a stream, the caller still has any text it received. The future generation service will run the synchronous iterator off the event loop, verify approval and source hashes, and persist status and candidate text. [Venice prompt caching documentation](https://docs.venice.ai/guides/features/prompt-caching#response-fields)
+The terminal event keeps the requested and returned model IDs, finish reason, request IDs, and reported usage. Venice's prompt-token count includes cache reads and writes. Cache-write aliases describe the same count, and optional TTL fields retain the provider's breakdown. Missing fields stay unknown. Errors omit provider response bodies and preserve a valid `Retry-After` header when available. [Venice prompt caching documentation](https://docs.venice.ai/guides/features/prompt-caching#response-fields)
+
+### Phase A draft run service
+
+`DraftGeneration` binds one workspace to one provider instance. `prepare()` creates an offline preview containing the full streaming payload, manifest, warnings and a single-use approval ID. The caller shows the preview and calls `run(approval_id)` only after the author explicitly approves. A new preview supersedes the pending one. The service checks source hashes before and after reading the catalog. It requires an available exact model ID and a known catalog context capacity. An author-supplied capacity can set a stricter limit. This service estimates input from the full serialized request at one token per four UTF-8 bytes, rounded up, and adds the reserved completion budget and safety margin. The estimate applies to the request preparation and is approximate.
+
+An approved request uses the same serialized bytes shown by the preview. The service creates `runs/<id>/request.json`, `candidate.md`, and `result.json` inside the resolved workspace. The request record includes the source hashes, payload digest, model and capacity. Pass `retain_prompt=True` at preview time to also store the full payload. Each visible text delta is flushed to the candidate. Terminal status and usage are written by atomic replacement of the result record. Interrupted streams can leave partial prose, and the run metadata leaves unknown usage and cost unset. The backend owns all destination paths. Existing manuscript, outline and canon files stay intact.
+
+The instance method `recover_interrupted()` marks persisted running records incomplete when the workspace is opened after a restart and keeps their candidate files. A process-wide lock prevents overlapping runs, recovery and acceptance. The synchronous provider iterator runs off the HTTP event loop.
+
+### Implemented local API
+
+Start a single Uvicorn process on IPv4 loopback with the `app.main:create_app` factory. Pass existing approved workspace directories through `NOVELA_WORKSPACES` using the platform path separator. A client opens a configured workspace by ID. Requests cannot supply new filesystem roots. The active selection lasts for the server process. The API accepts local Hosts and same-origin browser requests. POST requests require the JSON content type, and responses use `Cache-Control: no-store`.
+
+| Endpoint | Implemented behavior |
+| --- | --- |
+| `GET /api/workspaces`, `POST /api/workspaces` | List configured roots by name and ID. Open one with `{"workspace_id": "..."}`. |
+| `GET /api/project`, `GET /api/chapters/{chapter_id}` | Read project details, ordered chapter metadata, manuscript and outline. |
+| `POST /api/models/refresh` | Explicitly fetch the provider catalog. Returns model ID, context capacity and offline status. |
+| `POST /api/context/preview` | Prepare an offline preview with `chapter_id`, `model` and optional draft settings. |
+| `POST /api/generations` | After author approval, submit `{"approval_id": "..."}`. Read `start`, `delta`, `done` or `error` events. The terminal `done` event carries the persisted status and available usage. A validation failure before a run starts arrives as an `error` event. |
+| `GET /api/generations/{run_id}` | Read the candidate text and persisted result from the active workspace. |
+| `POST /api/generations/{run_id}/accept` | Explicitly accept a completed, nonempty candidate with a JSON request. The saved run determines the target chapter. |
+
+Acceptance checks the project and manuscript hashes from the approved preview and rejects locked chapters. It keeps the exact manuscript front matter, writes the prior version to `runs/<id>/previous.md`, and atomically replaces the manuscript body. In-process writes are serialized. The final source check and replacement are separate filesystem operations, so an external editor can still race the replacement. Close the generation connection to stop the local stream on a best-effort basis. Partial text already flushed is preserved. The separate cancel endpoint, workspace creation, editing routes, and live provider verification remain planned.
 
 ## 7. Frontend design
 
