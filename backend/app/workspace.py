@@ -1,7 +1,8 @@
-"""Read-only workspace validation and portable path boundaries."""
+"""Workspace validation, portable path boundaries, and atomic file replacement."""
 
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+from tempfile import NamedTemporaryFile
 
 from .metadata import Document, WorkspaceError, parse_markdown, path_list, required_text
 
@@ -10,6 +11,20 @@ def validate_id(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value):
         raise WorkspaceError("IDs must contain only letters, digits, underscores and hyphens")
     return value
+
+
+def replace_file(path: Path, contents: bytes) -> None:
+    if path.parent.resolve(strict=True) != path.parent:
+        raise WorkspaceError("The destination folder was redirected.")
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(contents)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
 
 
 class Workspace:

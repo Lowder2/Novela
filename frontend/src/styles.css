@@ -117,6 +117,9 @@ fieldset > button { margin-top: 0.85rem; }
 details summary { cursor: pointer; font-weight: 600; }
 .optional { margin-top: 0.55rem; }
 .optional label { margin-top: 0.5rem; }
+.chapter-editor textarea { margin-bottom: 0.8rem; }
+.chapter-editor #context-edit { font-family: monospace; }
+.chapter-editor .hint { margin: 0.25rem 0 0.5rem; }
 .context, .preview { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
 .context .hint, .preview details p, .review .hint { margin-top: 0.5rem; }
 .budget { margin: 0 0 0.8rem; font-size: 0.85rem; }

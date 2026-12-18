@@ -8,14 +8,13 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
 from threading import Lock
 from uuid import uuid4
 
 from .context import build_context, estimate_tokens
-from .metadata import WorkspaceError
+from .metadata import WorkspaceError, manuscript_bytes
 from .providers import OpenAIProvider, PreparedCompletion, ProviderError, TextDelta
-from .workspace import Workspace
+from .workspace import Workspace, replace_file
 
 
 class GenerationError(Exception):
@@ -59,21 +58,8 @@ def _require_direct_path(path: Path) -> None:
     raise GenerationError("Redirected run storage paths are unsupported.")
 
 
-def _replace_file(path: Path, contents: bytes) -> None:
-    _require_direct_path(path.parent)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(contents)
-            stream.close()
-            temporary.replace(path)
-        finally:
-            stream.close()
-            temporary.unlink(missing_ok=True)
-
-
 def _write_result(directory: Path, result: dict) -> None:
-    _replace_file(directory / "result.json", (json.dumps(result, indent=2) + "\n").encode("utf-8"))
+    replace_file(directory / "result.json", (json.dumps(result, indent=2) + "\n").encode("utf-8"))
 
 
 def _provider_diagnostic(error: ProviderError) -> dict:
@@ -322,21 +308,17 @@ class DraftGeneration:
             original = target.read_bytes()
             if sha256(original).hexdigest() != chapter.sha256:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
-            body = chapter.body.encode("utf-8")
-            front_matter = original[:-len(body)] if body else original
-            if not front_matter.endswith(b"\n"):
-                front_matter += b"\r\n" if b"\r\n" in front_matter else b"\n"
-            updated = front_matter + candidate.encode("utf-8")
+            updated = manuscript_bytes(original, chapter, candidate)
             backup = directory / "previous.md"
             if backup.exists() or backup.is_symlink():
                 _require_direct_path(backup)
                 if backup.read_bytes() != original:
                     raise GenerationError("The previous manuscript snapshot does not match the draft base.")
             else:
-                _replace_file(backup, original)
+                replace_file(backup, original)
             if workspace.resolve(chapter.path).read_bytes() != original:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
-            _replace_file(target, updated)
+            replace_file(target, updated)
             return {"run_id": run_id, "chapter_id": chapter_id, "sha256": sha256(updated).hexdigest()}
 
     def recover_interrupted(self) -> int:

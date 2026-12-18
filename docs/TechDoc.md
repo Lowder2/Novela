@@ -10,7 +10,7 @@
 | Frontend | React + TypeScript + Vite (Node.js tooling) |
 | Storage | Markdown collections with YAML front matter |
 | Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
-| Status | v0.2 architecture baseline. Local draft API and first writing view implemented. |
+| Status | v0.2 architecture baseline. Local draft API and first chapter editor implemented. |
 | Distribution | Public open-source repository; MIT license selected |
 
 ## 1. Objective
@@ -290,23 +290,26 @@ The instance method `recover_interrupted()` marks persisted running records inco
 
 ### Implemented local API
 
-Start a single Uvicorn process on IPv4 loopback with the `app.main:create_app` factory. Pass existing approved workspace directories through `NOVELA_WORKSPACES` using the platform path separator. A client opens a configured workspace by ID. Requests cannot supply new filesystem roots. The active selection lasts for the server process. The writing view sends `X-Novela-Workspace` with its selected ID on workspace-scoped requests. The API compares it with the active workspace under the same lock used by the operation and returns HTTP 409 on a mismatch. The header is optional for existing API callers. The API accepts local Hosts and same-origin browser requests. POST requests require the JSON content type, and responses use `Cache-Control: no-store`.
+Start a single Uvicorn process on IPv4 loopback with the `app.main:create_app` factory. Pass existing approved workspace directories through `NOVELA_WORKSPACES` using the platform path separator. A client opens a configured workspace by ID. Requests cannot supply new filesystem roots. The active selection lasts for the server process. The writing view sends `X-Novela-Workspace` with its selected ID on workspace-scoped requests. The API compares it with the active workspace under the same lock used by the operation and returns HTTP 409 on a mismatch. The chapter save route requires the header. The API accepts local Hosts and same-origin browser requests. POST and PUT requests require the JSON content type, and responses use `Cache-Control: no-store`.
 
 | Endpoint | Implemented behavior |
 | --- | --- |
 | `GET /api/workspaces`, `POST /api/workspaces` | List configured roots by name and ID. Open one with `{"workspace_id": "..."}`. |
 | `GET /api/project`, `GET /api/chapters/{chapter_id}` | Read project details, ordered chapter metadata, manuscript and outline. |
+| `PUT /api/chapters/{chapter_id}` | Save an existing manuscript using its last-read `sha256` and optional `body` and `context` values. Omitted values keep their existing contents. Returns the saved manuscript and current outline. |
 | `POST /api/models/refresh` | Explicitly fetch the provider catalog. Returns model ID, context capacity and offline status. |
 | `POST /api/context/preview` | Prepare an offline preview with `chapter_id`, `model` and optional draft settings. |
 | `POST /api/generations` | After author approval, submit `{"approval_id": "..."}`. Read `start`, `delta`, `done` or `error` events. The terminal `done` event carries the persisted status and available usage. A validation failure before a run starts arrives as an `error` event. |
 | `GET /api/generations/{run_id}` | Read the candidate text and persisted result from the active workspace. |
 | `POST /api/generations/{run_id}/accept` | Explicitly accept a completed, nonempty candidate with a JSON request. The saved run determines the target chapter. |
 
-Acceptance checks the project and manuscript hashes from the approved preview and rejects locked chapters. It keeps the exact manuscript front matter, writes the prior version to `runs/<id>/previous.md`, and atomically replaces the manuscript body. In-process writes are serialized. The final source check and replacement are separate filesystem operations, so an external editor can still race the replacement. Close the generation connection to stop the local stream on a best-effort basis. Partial text already flushed is preserved. The separate cancel endpoint, workspace creation, editing routes, and live provider verification remain planned.
+Chapter saves check the workspace and manuscript hash, reject locked chapters and active generation, and atomically save changes to the manuscript. Context changes use the same explicit reference, timeline and canon checks as the draft preview. A body-only edit keeps the exact front matter. A context edit rewrites the YAML context list and preserves the other fields and surrounding formatting. The first manual editor has no revision history.
+
+Acceptance checks the project and manuscript hashes from the approved preview and rejects locked chapters. It keeps the exact manuscript front matter, writes the prior version to `runs/<id>/previous.md`, and atomically replaces the manuscript body. In-process writes are serialized. The final source check and replacement are separate filesystem operations, so an external editor can still race the replacement. Close the generation connection to stop the local stream on a best-effort basis. Partial text already flushed is preserved. Workspace creation, broader editing routes and a separate cancel endpoint remain planned.
 
 ## 7. Frontend design
 
-The first writing view uses the Vite development proxy and the loopback API. It reads Markdown source for the manuscript and outline, displays selected references from chapter front matter, refreshes the model catalog on demand, and shows the ordered manifest and full provider payload before approval. It uses a streaming POST, can close the local stream, and reloads the persisted candidate for review and explicit acceptance. The comparison presents the manuscript and candidate together. Word counts use whitespace-separated groups. The UI shows the run status, observed elapsed time and available usage counts. Browser-based editing and context selection remain part of the planned editor.
+The writing view uses the Vite development proxy and the loopback API. **Edit chapter** lets the author edit an unlocked manuscript and list its selected context paths one per line. The next request preview uses the saved selection. The view displays the outline, refreshes the catalog on demand, and shows the ordered manifest and full provider payload before approval. It uses a streaming POST, can close the local stream, and reloads the persisted candidate for review and explicit acceptance. The comparison presents the manuscript and candidate together. Word counts use whitespace-separated groups. The UI shows the run status, observed elapsed time and available usage counts.
 
 The planned workspace layout includes the following controls.
 
