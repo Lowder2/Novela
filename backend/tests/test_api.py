@@ -15,6 +15,7 @@ uvicorn = pytest.importorskip("uvicorn")
 
 from app.main import create_app
 from app.providers import CompletionResult, TextDelta
+from app.workspace import Workspace
 
 
 @pytest.fixture
@@ -311,6 +312,87 @@ def test_workspace_library_and_context_picker(api, workspace):
     assert request(port, "/api/documents/runs/private.md", headers=headers)[0] == 422
     assert request(port, "/api/documents/chapters/arrival/outline.md", edit, method="PUT", headers=headers)[0] == 409
     assert "Mira checks the tide." in preview(port)["request_preview"]["messages"][1]["content"]
+
+
+def test_story_bible_creation_duplicate_review_and_named_context(api, workspace):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    listing_url = f"/api/documents?chapter_id={CHAPTER}"
+    old_path = "bible/characters/mira.md"
+    legacy = workspace / old_path
+    legacy.write_text("---\ntitle: # Author label\nstatus: canon\naliases: [Harbor Guide]\n---\nMira watches the water.\n",
+                      encoding="utf-8")
+    before = legacy.read_bytes()
+    listing = request(port, listing_url, headers=headers)[1]["documents"]
+    old = next(item["bible"] for item in listing if item["path"] == old_path)
+    assert old["title"] == "mira" and old["aliases"] == ["Harbor Guide"] and not old["has_title"]
+    assert legacy.read_bytes() == before
+
+    options = {"title": "HARBOR Guide", "category": "character", "body": "Keeps a ledger.", "aliases": ["Wren"]}
+    assert request(port, "/api/bible", options)[0] == 409
+    status, review, _ = request(port, "/api/bible", options, headers=headers)
+    assert status == 200 and [match["path"] for match in review["matches"]] == [old_path]
+    assert len(list((workspace / "bible/characters").glob("*.md"))) == 1
+    status, created, _ = request(port, "/api/bible", options | {"confirmed_duplicates": [old_path]}, headers=headers)
+    assert status == 201
+    entry = created["entry"]
+    path = entry["path"]
+    assert entry["category"] == "character" and entry["status"] == "draft" and path.startswith("bible/characters/")
+    assert request(port, f"/api/bible/{path}", headers=headers)[1] == entry
+
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    attachment = {"sha256": chapter["sha256"], "context": [path]}
+    assert request(port, chapter_url, attachment, method="PUT", headers=headers)[0] == 422
+
+    update_metadata(workspace, path, custom={"keep": ["local detail"]})
+    route = f"/api/bible/{path}"
+    assert request(port, route, {"sha256": entry["sha256"], "status": "canon"}, method="PUT", headers=headers)[0] == 409
+    entry = request(port, route, headers=headers)[1]
+    status, dated, _ = request(port, route, {"sha256": entry["sha256"], "status": "canon", "available_after": CHAPTER},
+                               method="PUT", headers=headers)
+    assert status == 200 and dated["available_after"] == CHAPTER
+    listing = request(port, listing_url, headers=headers)[1]["documents"]
+    assert "not eligible" in next(item["issue"] for item in listing if item["path"] == path)
+    assert request(port, chapter_url, attachment, method="PUT", headers=headers)[0] == 422
+
+    status, entry, _ = request(port, route, {"sha256": dated["sha256"], "available_after": "arrival"},
+                              method="PUT", headers=headers)
+    assert status == 200 and entry["available_after"] == "arrival"
+    assert request(port, chapter_url, attachment, method="PUT", headers=headers)[0] == 200
+    status, renamed, _ = request(port, route, {"sha256": entry["sha256"], "title": "The Ledger Keeper",
+                                             "available_after": None}, method="PUT", headers=headers)
+    assert status == 200 and renamed["path"] == path and renamed["available_after"] is None
+    assert renamed["aliases"] == ["Wren"] and renamed["body"] == options["body"]
+    assert Workspace(workspace).read(path).metadata["custom"] == {"keep": ["local detail"]}
+    assert legacy.read_bytes() == before
+    result = preview(port)
+    assert [source["path"] for source in result["manifest"] if source["section"] == "references"] == [path]
+    assert "Keeps a ledger." in result["request_preview"]["messages"][1]["content"]
+    assert provider.requests == []
+
+    old_route = f"/api/bible/{old_path}"
+    old_entry = request(port, old_route, headers=headers)[1]
+    status, named, _ = request(port, old_route, {"sha256": old_entry["sha256"], "title": "Mira Vale"},
+                               method="PUT", headers=headers)
+    assert status == 200 and named["title"] == "Mira Vale" and named["path"] == old_path
+    assert b"# Author label" in legacy.read_bytes()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"category": "../chapters"},
+    {"title": "   "},
+    {"body": "   "},
+    {"available_after": "missing-chapter"},
+])
+def test_story_bible_rejects_invalid_creation(api, invalid):
+    port, _ = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    options = {"title": "North Gate", "category": "location", "body": "Faces the harbor."}
+    assert request(port, "/api/bible", options | invalid, headers=headers)[0] == 422
+    assert request(port, "/api/bible/chapters/arrival/notes.md", headers=headers)[0] == 422
 
 
 def test_author_can_insert_reorder_lock_and_create_documents(api, workspace):

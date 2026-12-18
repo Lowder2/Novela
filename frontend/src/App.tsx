@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import novelaLogo from './assets/novela-logo.svg';
+import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
+  type BibleEntry, type BibleSummary, type BibleChanges, type NewBibleEntry, type CreateBibleResult,
 } from './api';
 
 const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
@@ -89,7 +91,7 @@ function DraftStatus({ result }: { result: Result }) {
   );
 }
 
-function RequestPreview({ preview }: { preview: Preview }) {
+function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntries: BibleSummary[] }) {
   const { budget } = preview;
   return (
     <div className="preview">
@@ -105,12 +107,15 @@ function RequestPreview({ preview }: { preview: Preview }) {
       <details open>
         <summary>Ordered context sources</summary>
         <ol className="sources">
-          {preview.manifest.map(source => (
-            <li key={source.path}>
-              <span>{source.path}</span>
-              <small>≈ {source.estimated_tokens.toLocaleString()} tokens</small>
-            </li>
-          ))}
+          {preview.manifest.map(source => {
+            const entry = bibleEntries.find(item => item.path === source.path);
+            return (
+              <li key={source.path}>
+                {entry ? <><span>{entry.title}</span><small>{source.path}</small></> : <span>{source.path}</span>}
+                <small>≈ {source.estimated_tokens.toLocaleString()} tokens</small>
+              </li>
+            );
+          })}
         </ol>
       </details>
       {preview.warnings.length > 0 && (
@@ -156,6 +161,11 @@ export default function App() {
   const [showDraftingUpdate, setShowDraftingUpdate] = useState(false);
   const [files, setFiles] = useState<LibraryEntry[]>([]);
   const [file, setFile] = useState<LibraryDocument | null>(null);
+  const [bibleEntry, setBibleEntry] = useState<BibleEntry | null>(null);
+  const [editingBible, setEditingBible] = useState(false);
+  const [bibleSearch, setBibleSearch] = useState('');
+  const [contextSearch, setContextSearch] = useState('');
+  const [duplicates, setDuplicates] = useState<BibleSummary[]>([]);
   const [fileEdit, setFileEdit] = useState<string | null>(null);
   const [editor, setEditor] = useState<ManuscriptEditor | null>(null);
   const [view, setView] = useState<DocumentView>('Manuscript');
@@ -210,6 +220,10 @@ export default function App() {
     setChapter(null);
     setShowOutlineInstruction(false);
     setFiles([]);
+    setBibleEntry(null);
+    setEditingBible(false);
+    setContextSearch('');
+    setDuplicates([]);
     setRuns([]);
     setSelection(null);
     setFile(null);
@@ -250,6 +264,7 @@ export default function App() {
     const next = await api<Project>('/project', undefined, expectedId);
     if (next.workspace_id !== expectedId) throw new Error('The active workspace changed. Reload the workspace list.');
     if (project?.workspace_id !== next.workspace_id) {
+      setBibleSearch('');
       setOptions(previous => ({
         ...previous, operation: 'draft', instruction: '',
       }));
@@ -355,6 +370,7 @@ export default function App() {
     void perform('Creating document…', async () => {
       const created = await api<LibraryDocument>('/documents', { path: documentPath.trim() }, project.workspace_id);
       setDocumentPath('');
+      setBibleEntry(null);
       setFile(created);
       setFileEdit(created.markdown);
       setPreview(null);
@@ -401,19 +417,75 @@ export default function App() {
     || editor.title !== editorBase.title || editor.canon !== editorBase.canon);
 
   useEffect(() => {
-    if (!hasEdits && fileEdit === null) return;
+    if (!hasEdits && fileEdit === null && !editingBible) return;
     function warnBeforeLeaving(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = '';
     }
     window.addEventListener('beforeunload', warnBeforeLeaving);
     return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
-  }, [hasEdits, fileEdit]);
+  }, [hasEdits, fileEdit, editingBible]);
+
+  function openBible(entry: BibleSummary) {
+    if (!project) return;
+    if (!entry.structured) {
+      openFile(entry.path);
+      return;
+    }
+    void perform('Opening Story Bible entry…', async () => {
+      setBibleEntry(await api<BibleEntry>(documentRoute(entry.path, 'bible'), undefined, project.workspace_id));
+      setFile(null);
+    });
+  }
+
+  function startBibleEntry() {
+    setError('');
+    setFile(null);
+    setBibleEntry(null);
+    setDuplicates([]);
+    setEditingBible(true);
+  }
+
+  function createBibleEntry(data: NewBibleEntry) {
+    if (!project) return;
+    void perform('Creating Story Bible entry…', async () => {
+      const result = await api<CreateBibleResult>('/bible', data, project.workspace_id);
+      if ('matches' in result) {
+        setDuplicates(result.matches);
+        return;
+      }
+      setBibleEntry(result.entry);
+      setEditingBible(false);
+      setDuplicates([]);
+      setBibleSearch('');
+      setPreview(null);
+      await loadFiles(chapterId, project.workspace_id);
+      setNotice('Draft entry created.');
+    });
+  }
+
+  function saveBibleEntry(changes: BibleChanges) {
+    if (!project || !bibleEntry) return;
+    if (Object.keys(changes).length === 0) {
+      setEditingBible(false);
+      return;
+    }
+    void perform('Saving Story Bible entry…', async () => {
+      const updated = await put<BibleEntry>(documentRoute(bibleEntry.path, 'bible'),
+        { ...changes, sha256: bibleEntry.sha256 }, project.workspace_id);
+      setBibleEntry(updated);
+      setEditingBible(false);
+      setPreview(null);
+      await loadFiles(chapterId, project.workspace_id);
+      setNotice('Story Bible entry saved.');
+    });
+  }
 
   function openFile(path: string) {
     if (!project) return;
     void perform('Opening document…', async () => {
       setFile(await api<LibraryDocument>(documentRoute(path), undefined, project.workspace_id));
+      setBibleEntry(null);
     });
   }
 
@@ -583,6 +655,12 @@ export default function App() {
   const canAccept = draft?.result?.status === 'completed' && wordCount > 0 && !locked && !accepted && !draft?.result?.rejected_at && !!chapter;
   const views: DocumentView[] = ['Manuscript', 'Candidate', 'Compare'];
   const outlineInstruction = legacyOutlineInstruction(chapter?.outline);
+  const bibleEntries = files.flatMap(file => file.bible ? [file.bible] : [])
+    .sort((first, second) => first.title.localeCompare(second.title));
+  const visibleBibleEntries = bibleEntries.filter(entry => matchesBible(entry, bibleSearch));
+  const currentFileEntry = files.find(entry => entry.path === file?.path)?.bible;
+  const entryBeingEdited = !!editor || editingBible || fileEdit !== null;
+  const bibleAvailability = project?.chapters.find(item => item.id === bibleEntry?.available_after)?.title;
 
   return (
     <>
@@ -592,7 +670,7 @@ export default function App() {
         </a>
         <div className="workspace-picker">
           <label htmlFor="workspace">Workspace</label>
-          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || fileEdit !== null || !workspaces.length}
+          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || entryBeingEdited || !workspaces.length}
             onChange={event => {
               const id = event.target.value;
               void perform('Opening workspace…', async () => {
@@ -605,7 +683,7 @@ export default function App() {
           </select>
         </div>
         {canCreate && <button className="new-workspace" type="button" onClick={showWorkspaceDialog}
-          disabled={!!busy || !!editor || fileEdit !== null}>New workspace</button>}
+          disabled={!!busy || entryBeingEdited}>New workspace</button>}
       </header>
 
       {canCreate && <dialog className="workspace-dialog" ref={workspaceDialog} aria-labelledby="workspace-dialog-title"
@@ -650,7 +728,7 @@ export default function App() {
             <nav aria-label="Chapters">
               {project.chapters.map(item => (
                 <button key={item.id} aria-current={chapterId === item.id ? 'true' : undefined}
-                  disabled={!!busy || !!editor} onClick={() => void perform('Loading chapter…', () => loadChapter(item.id, project.workspace_id))}>
+                  disabled={!!busy || entryBeingEdited} onClick={() => void perform('Loading chapter…', () => loadChapter(item.id, project.workspace_id))}>
                   <span>{item.title}</span>
                   <small>{item.status}{item.canon_status === 'noncanonical' ? ' · noncanonical' : ''}</small>
                 </button>
@@ -659,7 +737,7 @@ export default function App() {
             <details className="optional">
               <summary>Manage chapters</summary>
               <form onSubmit={event => { event.preventDefault(); insertChapter(); }}>
-                <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
+                <fieldset disabled={!!busy || entryBeingEdited}>
                   <label htmlFor="new-chapter-title">Chapter title</label>
                   <input id="new-chapter-title" required maxLength={240} value={chapterTitle}
                     onChange={event => setChapterTitle(event.target.value)} />
@@ -671,9 +749,29 @@ export default function App() {
                 </fieldset>
               </form>
             </details>
+            <section className="story-bible" aria-labelledby="story-bible-title">
+              <h3 id="story-bible-title">Story Bible</h3>
+              <button type="button" disabled={!!busy || entryBeingEdited} onClick={startBibleEntry}>New entry</button>
+              {bibleEntries.length > 0 && <>
+                <label htmlFor="bible-search">Search title or alias</label>
+                <input id="bible-search" type="search" value={bibleSearch}
+                  onChange={event => setBibleSearch(event.target.value)} />
+                <nav aria-label="Story Bible entries">
+                  {visibleBibleEntries.map(entry => (
+                    <button key={entry.path} type="button" disabled={!!busy || entryBeingEdited}
+                      aria-current={bibleEntry?.path === entry.path || file?.path === entry.path ? 'true' : undefined}
+                      onClick={() => openBible(entry)}>
+                      <span>{entry.title}</span>
+                      <small>{categoryLabel(entry.category)} · {entry.status ?? 'Untagged'}</small>
+                    </button>
+                  ))}
+                  {!visibleBibleEntries.length && <p className="hint">No matching entries.</p>}
+                </nav>
+              </>}
+            </section>
             <nav aria-label="Workspace files">
-              <FileGroups entries={files.filter(entry => entry.editable)} render={entry => (
-                <button disabled={!!busy || !!editor || fileEdit !== null}
+              <FileGroups entries={files.filter(entry => entry.editable && !entry.bible)} render={entry => (
+                <button disabled={!!busy || entryBeingEdited}
                   aria-current={file?.path === entry.path ? 'true' : undefined}
                   onClick={() => openFile(entry.path)}>{entry.path}</button>
               )} />
@@ -681,9 +779,9 @@ export default function App() {
             <details className="optional">
               <summary>New document</summary>
               <form onSubmit={event => { event.preventDefault(); newDocument(); }}>
-                <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
+                <fieldset disabled={!!busy || entryBeingEdited}>
                   <label htmlFor="new-document-path">Workspace-relative Markdown path</label>
-                  <input id="new-document-path" required placeholder="bible/lore/new-note.md"
+                  <input id="new-document-path" required placeholder="directives/new-note.md"
                     value={documentPath} onChange={event => setDocumentPath(event.target.value)} />
                   <button type="submit">Create document</button>
                 </fieldset>
@@ -691,7 +789,7 @@ export default function App() {
             </details>
             <details className="optional">
               <summary>Shared writing directives</summary>
-              <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
+              <fieldset disabled={!!busy || entryBeingEdited}>
                 {[...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
                   .map(path => <label className="context-choice" key={path}>
                     <input type="checkbox" checked={project.shared_directives.includes(path)}
@@ -702,12 +800,37 @@ export default function App() {
           </aside>
 
           <main className="writing">
-            {file ? (
+            {editingBible ? (
+              <BibleEditor entry={bibleEntry ?? undefined} chapters={project.chapters} busy={!!busy}
+                matches={duplicates} clearMatches={() => setDuplicates([])} onCreate={createBibleEntry} onSave={saveBibleEntry}
+                onCancel={() => { setEditingBible(false); setDuplicates([]); setError(''); }} />
+            ) : bibleEntry ? (
+              <section className="chapter-editor bible-entry">
+                <h1>{bibleEntry.title}</h1>
+                <p className="hint">
+                  {categoryLabel(bibleEntry.category)} · <span className="bible-status">{bibleEntry.status ?? 'Untagged'}</span>
+                  {bibleEntry.available_after ? ' · Available after ' + (bibleAvailability ?? bibleEntry.available_after) : ''}
+                </p>
+                {bibleEntry.aliases.length > 0 && <p className="hint">Aliases: {bibleEntry.aliases.join(', ')}</p>}
+                <div className="actions manuscript-actions">
+                  <button disabled={!!busy} type="button" onClick={() => setBibleEntry(null)}>Back to chapter</button>
+                  <button disabled={!!busy} type="button" onClick={() => { setError(''); setEditingBible(true); }}>Edit entry</button>
+                </div>
+                <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />
+                <details className="optional bible-advanced">
+                  <summary>Advanced editing</summary>
+                  <p className="hint">{bibleEntry.path}</p>
+                  <button type="button" disabled={!!busy} onClick={() => openFile(bibleEntry.path)}>Open raw Markdown</button>
+                </details>
+              </section>
+            ) : file ? (
               <section className="chapter-editor">
                 <h1>{file.path}</h1>
                 {fileEdit === null ? (
                   <>
                     <div className="actions">
+                      {currentFileEntry?.structured &&
+                        <button disabled={!!busy} onClick={() => openBible(currentFileEntry)}>Back to entry</button>}
                       <button disabled={!!busy} onClick={() => setFile(null)}>Back to chapter</button>
                       <button disabled={!!busy || project.chapters.some(item => item.status.trim().toLowerCase() === 'locked'
                         && file.path.startsWith('chapters/' + item.id + '/'))}
@@ -755,16 +878,26 @@ export default function App() {
                   <textarea id="manuscript-edit" rows={15} value={editor.body}
                     onChange={event => setEditor({ ...editor, body: event.target.value })} />
                   <h3>Choose chapter context</h3>
-                  <FileGroups entries={files.filter(entry => !entry.issue || editor.context.split('\n').includes(entry.path))}
+                  {bibleEntries.length > 0 && <>
+                    <label htmlFor="context-search">Search Story Bible context</label>
+                    <input id="context-search" type="search" value={contextSearch}
+                      onChange={event => setContextSearch(event.target.value)} />
+                    {contextSearch && !bibleEntries.some(entry => matchesBible(entry, contextSearch)) &&
+                      <p className="hint">No matching Story Bible entries.</p>}
+                  </>}
+                  <FileGroups entries={files.filter(entry => entry.bible
+                    ? matchesBible(entry.bible, contextSearch)
+                    : !entry.issue || editor.context.split('\n').includes(entry.path))}
                     render={entry => {
                       const selected = editor.context.split('\n').filter(Boolean);
                       const checked = selected.includes(entry.path);
                       return <>
                         <label className="context-choice">
-                          <input type="checkbox" checked={checked} onChange={() => setEditor({ ...editor,
+                          <input type="checkbox" checked={checked} disabled={!!entry.issue && !checked}
+                            onChange={() => setEditor({ ...editor,
                             context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
                           })} />
-                          {entry.path}
+                          {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : entry.path}
                         </label>
                         {entry.issue && <small className="hint">{entry.issue}</small>}
                         {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
@@ -791,6 +924,7 @@ export default function App() {
               <>
                 {chapter && <div className="actions manuscript-actions">
                   {!locked && <button disabled={!!busy} onClick={() => {
+                    setContextSearch('');
                     setEditor(editorValues(chapter));
                     setPreview(null);
                     setNotice('');
@@ -892,7 +1026,7 @@ export default function App() {
                   </div>
                 )}
                 <form onSubmit={event => { event.preventDefault(); prepare(); }}>
-                  <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
+                  <fieldset disabled={!!busy || entryBeingEdited}>
                     <label htmlFor="operation">Writing action</label>
                     <select id="operation" value={options.operation} onChange={event => {
                       const operation = event.target.value as Operation;
@@ -956,19 +1090,20 @@ export default function App() {
                   </fieldset>
                 </form>
 
-                {preview ? <RequestPreview preview={preview} /> : (
+                {preview ? <RequestPreview preview={preview} bibleEntries={bibleEntries} /> : (
                   <details className="context">
                     <summary>Chapter context</summary>
                     <p className="hint">The request preview lists every included source.</p>
                     {Array.isArray(context) && context.length > 0 && (
-                      <ul className="sources">{context.map((source, index) => <li key={index}>{String(source)}</li>)}</ul>
+                      <ul className="sources">{context.map((source, index) =>
+                        <li key={index}>{bibleEntries.find(entry => entry.path === source)?.title ?? String(source)}</li>)}</ul>
                     )}
                   </details>
                 )}
                 {preview && (
                   <div className="approval">
                     <p className="hint">Generation sends this request to the provider and may incur charges.</p>
-                    <button className="primary" disabled={!!busy || fileEdit !== null || preview.budget.status === 'exceeded' || !!model?.offline}
+                    <button className="primary" disabled={!!busy || entryBeingEdited || preview.budget.status === 'exceeded' || !!model?.offline}
                       onClick={() => generate(preview, project.workspace_id)}>Approve and generate</button>
                   </div>
                 )}

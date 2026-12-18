@@ -17,6 +17,9 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 
+from .bible import (
+    Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
+)
 from .context import select_chapter_context
 from .generation import DraftGeneration, GenerationError
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
@@ -87,6 +90,24 @@ class SharedDirectives(BaseModel):
 class CreateDocument(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     path: str = Field(min_length=1, max_length=240)
+
+
+class CreateBibleEntry(WorkspaceTitle):
+    category: Category
+    body: str
+    aliases: list[str] = Field(default_factory=list)
+    available_after: str | None = None
+    confirmed_duplicates: list[str] = Field(default_factory=list)
+
+
+class EditBibleEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    title: str | None = Field(default=None, max_length=240)
+    body: str | None = None
+    aliases: list[str] | None = None
+    status: Literal["draft", "canon"] | None = None
+    available_after: str | None = None
 
 
 class EditOutline(BaseModel):
@@ -463,9 +484,47 @@ def create_app(
                     _, _, warnings = select_chapter_context(workspace, chapter_id, [path])
                 except WorkspaceError as error:
                     issue = str(error)
-                documents.append({"path": path, "issue": issue, "warnings": warnings,
-                                  "editable": not path.startswith("chapters/") or not path.endswith("/manuscript.md")})
+                entry = {"path": path, "issue": issue, "warnings": warnings,
+                         "editable": not path.startswith("chapters/") or not path.endswith("/manuscript.md")}
+                if path.startswith("bible/"):
+                    entry["bible"] = describe_entry(path, workspace.documents.get(path))
+                documents.append(entry)
             return {"documents": documents}
+
+    @app.post("/api/bible", status_code=201)
+    def create_bible_entry(options: CreateBibleEntry, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            title = check_title(options.title)
+            if not options.body.strip():
+                raise WorkspaceError("Provide some Markdown content for the entry.")
+            check_availability(workspace, options.available_after)
+            aliases = [name.strip() for name in options.aliases if name.strip()]
+            matches = duplicate_entries(workspace, title, aliases)
+            if {match["path"] for match in matches} - set(options.confirmed_duplicates):
+                return JSONResponse({"matches": matches}, status_code=200)
+            return {"entry": create_entry(workspace, options.category, title, options.body, aliases,
+                                          options.available_after)}
+
+    @app.get("/api/bible/{path:path}")
+    def get_bible_entry(path: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            return read_entry(load_workspace(root), path)
+
+    @app.put("/api/bible/{path:path}")
+    def save_bible_entry(path: str, edit: EditBibleEntry, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            changes = edit.model_dump(exclude={"sha256"}, exclude_none=True)
+            if "available_after" in edit.model_fields_set:
+                changes["available_after"] = edit.available_after
+            if edit.aliases is not None:
+                changes["aliases"] = [name.strip() for name in edit.aliases if name.strip()]
+            entry = update_entry(workspace, path, edit.sha256, changes)
+            if entry is None:
+                raise HTTPException(409, "The entry changed. Reopen it before saving.")
+            return entry
 
     @app.post("/api/documents", status_code=201)
     def create_document(options: CreateDocument, request: Request):

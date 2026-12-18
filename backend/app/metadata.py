@@ -110,7 +110,10 @@ def edit_markdown(original: bytes, document: Document, body: str, changes: dict)
             end = node.value[-1].end_mark if isinstance(node, yaml.SequenceNode) and not node.flow_style else node.end_mark
             replacement = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=float("inf"))
             replacement = json.dumps(value, ensure_ascii=False) if isinstance(value, str) else replacement.rstrip("\n")
-            if start.line > key.end_mark.line:
+            if start.index == end.index:
+                # An omitted YAML value starts immediately after the colon.
+                replacement = " " + replacement
+            elif start.line > key.end_mark.line:
                 replacement = " " * max(0, key.start_mark.column + 2 - start.column) + replacement
             if end.column == 0 and end.index > start.index and metadata[end.index - 1] == "\n":
                 replacement += line_break

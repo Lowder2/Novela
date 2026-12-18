@@ -161,11 +161,44 @@ export async function streamDraft(
 }
 
 
-export type LibraryEntry = { path: string; issue: string | null; warnings: string[]; editable: boolean };
+export type BibleCategory = 'character' | 'location' | 'relationship' | 'lore';
+export type BibleSummary = {
+  path: string;
+  title: string;
+  has_title: boolean;
+  category: BibleCategory | null;
+  aliases: string[];
+  status: string | null;
+  available_after: string | null;
+  structured: boolean;
+};
+export type BibleEntry = BibleSummary & { body: string; sha256: string };
+export type BibleChanges = {
+  title?: string;
+  body?: string;
+  aliases?: string[];
+  status?: 'draft' | 'canon';
+  available_after?: string | null;
+};
+export type NewBibleEntry = BibleChanges & {
+  category: BibleCategory;
+  title: string;
+  body: string;
+  confirmed_duplicates: string[];
+};
+export type CreateBibleResult = { entry: BibleEntry } | { matches: BibleSummary[] };
+
+export type LibraryEntry = {
+  path: string;
+  issue: string | null;
+  warnings: string[];
+  editable: boolean;
+  bible?: BibleSummary;
+};
 export type LibraryDocument = { path: string; markdown: string; sha256: string };
 
-export function documentRoute(path: string) {
-  return '/documents/' + path.split('/').map(encodeURIComponent).join('/');
+export function documentRoute(path: string, collection: 'documents' | 'bible' = 'documents') {
+  return '/' + collection + '/' + path.split('/').map(encodeURIComponent).join('/');
 }
 
 export async function put<T>(path: string, data: object, workspaceId: string): Promise<T> {
