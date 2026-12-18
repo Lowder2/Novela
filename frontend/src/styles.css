@@ -124,10 +124,12 @@ textarea { display: block; resize: vertical; }
 .draft-panel h2 { margin-bottom: 1rem; }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset > button { margin-top: 0.85rem; }
-.catalog { margin: 0.5rem 0 0.85rem; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.catalog { margin: 0.7rem 0 0.85rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.25rem 0.5rem; align-items: center; }
+.catalog label { margin: 0; }
+.catalog small { text-align: right; }
 .catalog button { font-size: 0.85rem; }
-.number-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; margin-top: 0.7rem; }
-.number-fields input { margin-top: 0.25rem; }
+.target-words { max-width: 10rem; margin-top: 0.7rem; }
+.target-words input { margin-top: 0.25rem; }
 details summary { cursor: pointer; font-weight: 600; }
 .optional { margin-top: 0.55rem; }
 .optional label { margin-top: 0.5rem; }

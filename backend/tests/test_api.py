@@ -357,9 +357,84 @@ def test_created_workspaces_are_discovered_on_restart(tmp_path):
     root = create_workspace(tmp_path.resolve(), "A new novel")
     assert Workspace(root).project.metadata["title"] == "A new novel"
     assert Workspace(root).order == ["ch-001"]
+    assert Workspace(root).draft_mode == "quick"
     app = create_app([], workspace_home=tmp_path, provider=MockVenice())
     listing = next(route.endpoint for route in app.routes if route.path == "/api/workspaces" and "GET" in route.methods)
     assert listing()["workspaces"] == [{"id": root.name, "name": "A new novel"}]
+
+
+def test_quick_draft_preview_budget_and_review_without_outline(api, workspace):
+    port, provider = api
+    update_metadata(workspace, "project.md", draft_mode="quick", shared_directives=[])
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    update_metadata(workspace, manuscript.relative_to(workspace).as_posix(), context=[])
+    manuscript.with_name("outline.md").unlink()
+    original = manuscript.read_bytes()
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/project", headers=headers)[1]["draft_mode"] == "quick"
+    path = f"/api/chapters/{CHAPTER}"
+    chapter = request(port, path, headers=headers)[1]
+    assert chapter["outline"] is None
+    route = "/api/context/preview"
+    options = {"chapter_id": CHAPTER, "model": MODEL}
+    for blank in ({}, {"instruction": " \n "}):
+        status, error, _ = request(port, route, options | blank, headers=headers)
+        assert status == 422 and "instruction must be nonempty" in error["detail"]
+    options["instruction"] = "Mira raises the lantern. The crew sees it and turns toward the harbor."
+    status, error, _ = request(port, route, options | {"draft_mode": "structured"}, headers=headers)
+    assert status == 422 and "Missing approved outline" in error["detail"]
+
+    status, preview, _ = request(port, route, options | {"context_capacity": 100}, headers=headers)
+    assert status == 200 and preview["budget"]["status"] == "exceeded"
+    status, error_stream, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200 and "event: error" in error_stream and "exceeds the supplied context limit" in error_stream
+    status, preview, _ = request(port, route, options, headers=headers)
+    assert status == 200 and preview["draft_mode"] == "quick" and preview["manifest"] == []
+    assert provider.requests == []
+    assert not (workspace / "runs").exists()
+    status, error_stream, _ = request(port, "/api/generations", {"approval_id": "unapproved"}, headers=headers)
+    assert status == 200 and "event: error" in error_stream and "Approve the current draft preview" in error_stream
+    status, body, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200
+    result = stream_events(body)[-1][1]
+    candidate_path = f"/api/generations/{result['run_id']}"
+    review = request(port, candidate_path, headers=headers)[1]
+    assert review["result"]["draft_mode"] == "quick"
+    assert provider.requests[0].payload() == preview["request_preview"]
+    assert manuscript.read_bytes() == original
+
+    lock = {"sha256": chapter["manuscript"]["sha256"], "status": "locked"}
+    status, locked, _ = request(port, path, lock, method="PUT", headers=headers)
+    assert status == 200 and locked["outline"] is None
+    assert request(port, candidate_path + "/accept", {}, headers=headers)[0] == 409
+    assert request(port, candidate_path, headers=headers)[1]["candidate"] == review["candidate"]
+    assert request(port, path, {"sha256": locked["manuscript"]["sha256"], "status": "draft"},
+                   method="PUT", headers=headers)[0] == 200
+    unlocked = manuscript.read_bytes()
+    status, preview, _ = request(port, route, options, headers=headers)
+    assert status == 200
+    status, body, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200
+    new_run = stream_events(body)[-1][1]
+    assert manuscript.read_bytes() == unlocked
+    assert request(port, f"/api/generations/{new_run['run_id']}/accept", {}, headers=headers)[0] == 200
+    assert request(port, path, headers=headers)[1]["manuscript"]["body"] == review["candidate"]
+
+
+def test_missing_outline_can_be_created_for_structured_draft(api, workspace):
+    port, _ = api
+    (workspace / "chapters" / CHAPTER / "outline.md").unlink()
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    options = {"sha256": None, "body": "Mira carries the lantern to the tower.", "status": "approved",
+               "scene_outcome": "The lantern is lit.", "fixed_facts": []}
+    route = f"/api/chapters/{CHAPTER}/outline"
+    assert request(port, route, options, method="PUT", headers=headers)[0] == 200
+    assert request(port, route, options, method="PUT", headers=headers)[0] == 409
+    status, preview, _ = request(port, "/api/context/preview", {"chapter_id": CHAPTER, "model": MODEL}, headers=headers)
+    assert status == 200 and preview["draft_mode"] == "structured"
+    assert any(source["section"] == "outline" for source in preview["manifest"])
 
 
 @pytest.mark.parametrize("operation", ["continue", "revise"])

@@ -16,11 +16,12 @@ export type Project = {
   title: string;
   sha256: string;
   shared_directives: string[];
+  draft_mode: DraftMode;
   chapters: ChapterSummary[];
 };
 
 export type Document = { body: string; metadata: Record<string, unknown>; sha256: string };
-export type Chapter = { manuscript: Document; outline: Document };
+export type Chapter = { manuscript: Document; outline: Document | null };
 export type ChapterEdit = { sha256: string; body?: string; context?: string[]; title?: string; status?: 'draft' | 'locked'; canon_status?: string };
 
 export type Model = {
@@ -30,9 +31,11 @@ export type Model = {
 };
 
 export type Operation = 'draft' | 'continue' | 'revise';
+export type DraftMode = 'quick' | 'structured';
 
 export type DraftOptions = {
   operation: Operation;
+  draft_mode: DraftMode;
   model: string;
   instruction: string;
   target_words: number;
@@ -42,6 +45,7 @@ export type DraftOptions = {
 
 export type Preview = {
   approval_id: string;
+  draft_mode: DraftMode;
   provider_url: string;
   request_preview: Record<string, unknown>;
   manifest: { path: string; estimated_tokens: number }[];

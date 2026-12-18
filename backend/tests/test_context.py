@@ -201,6 +201,31 @@ def test_missing_directive_and_missing_outline_fail(workspace):
         build_context(workspace, "lantern")
 
 
+def test_quick_draft_uses_instruction_and_validates_only_selected_sources(workspace):
+    update_metadata(workspace, "project.md", shared_directives=[])
+    instruction = "Raise the lantern. Wait for the ship to answer. End the scene."
+    outline_path = "chapters/lantern/outline.md"
+    select(workspace)
+    result = build_context(workspace, "lantern", draft_mode="quick", instruction=instruction)
+    (workspace / outline_path).unlink()
+    assert result == build_context(workspace, "lantern", draft_mode="quick", instruction=instruction)
+    assert result["manifest"] == []
+    assert outline_path not in result["source_hashes"]
+    messages = result["request_preview"]["messages"]
+    assignment = json.loads(messages[-1]["content"].split("Final assignment:\n", 1)[1])
+    assert assignment["instruction"] == instruction
+    assert "scene_outcome" not in assignment and "fixed_facts" not in assignment
+    assert "Approved outline:" not in messages[-1]["content"]
+
+    selected = "bible/characters/mira.md"
+    select(workspace, selected)
+    result = build_context(workspace, "lantern", draft_mode="quick", instruction=instruction)
+    assert [source["path"] for source in result["manifest"]] == [selected]
+    update_metadata(workspace, selected, status="planned")
+    with pytest.raises(WorkspaceError, match="reference status must be canon"):
+        build_context(workspace, "lantern", draft_mode="quick", instruction=instruction)
+
+
 @pytest.mark.parametrize("path", ["directives/writing-style.md", "memory/model-profiles/plain-prose.md"])
 def test_unapproved_instructions_fail(workspace, path):
     update_metadata(workspace, path, status="planned")

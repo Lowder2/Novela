@@ -48,8 +48,10 @@ def test_invalid_chapter_metadata(workspace, field, value):
         Workspace(workspace)
 
 
-def test_required_chapter_file_and_outline(workspace):
+def test_outline_is_optional_but_manuscript_is_required(workspace):
     (workspace / "chapters/crossing/outline.md").unlink()
+    assert Workspace(workspace).read_outline("crossing") is None
+    (workspace / "chapters/crossing/manuscript.md").unlink()
     with pytest.raises(WorkspaceError, match="Missing"):
         Workspace(workspace)
 
