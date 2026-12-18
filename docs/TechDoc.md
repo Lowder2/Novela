@@ -10,7 +10,7 @@
 | Frontend | React + TypeScript + Vite (Node.js tooling) |
 | Storage | Markdown collections with YAML front matter |
 | Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
-| Status | v0.2 architecture baseline. Local workspace, preview, generation and draft acceptance APIs implemented. |
+| Status | v0.2 architecture baseline. Local draft API and first writing view implemented. |
 | Distribution | Public open-source repository; MIT license selected |
 
 ## 1. Objective
@@ -290,7 +290,7 @@ The instance method `recover_interrupted()` marks persisted running records inco
 
 ### Implemented local API
 
-Start a single Uvicorn process on IPv4 loopback with the `app.main:create_app` factory. Pass existing approved workspace directories through `NOVELA_WORKSPACES` using the platform path separator. A client opens a configured workspace by ID. Requests cannot supply new filesystem roots. The active selection lasts for the server process. The API accepts local Hosts and same-origin browser requests. POST requests require the JSON content type, and responses use `Cache-Control: no-store`.
+Start a single Uvicorn process on IPv4 loopback with the `app.main:create_app` factory. Pass existing approved workspace directories through `NOVELA_WORKSPACES` using the platform path separator. A client opens a configured workspace by ID. Requests cannot supply new filesystem roots. The active selection lasts for the server process. The writing view sends `X-Novela-Workspace` with its selected ID on workspace-scoped requests. The API compares it with the active workspace under the same lock used by the operation and returns HTTP 409 on a mismatch. The header is optional for existing API callers. The API accepts local Hosts and same-origin browser requests. POST requests require the JSON content type, and responses use `Cache-Control: no-store`.
 
 | Endpoint | Implemented behavior |
 | --- | --- |
@@ -306,7 +306,9 @@ Acceptance checks the project and manuscript hashes from the approved preview an
 
 ## 7. Frontend design
 
-A single writing workspace is enough:
+The first writing view uses the Vite development proxy and the loopback API. It reads Markdown source for the manuscript and outline, displays selected references from chapter front matter, refreshes the model catalog on demand, and shows the ordered manifest and full provider payload before approval. It uses a streaming POST, can close the local stream, and reloads the persisted candidate for review and explicit acceptance. The comparison presents the manuscript and candidate together. Word counts use whitespace-separated groups. The UI shows the run status, observed elapsed time and available usage counts. Browser-based editing and context selection remain part of the planned editor.
+
+The planned workspace layout includes the following controls.
 
 ```text
 +------------------+----------------------------+-------------------+

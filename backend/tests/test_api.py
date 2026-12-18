@@ -142,6 +142,27 @@ def test_accept_rejects_locked_and_stale_manuscripts(api, workspace, change, rea
     assert not (workspace / "runs" / run_id / "previous.md").exists()
 
 
+def test_scoped_requests_reject_stale_workspace_selection(api):
+    port, _ = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/project", headers=headers)[0] == 200
+    draft = preview(port)
+    assert request(port, "/api/workspaces", {"workspace_id": "2"})[0] == 200
+    for path, body in (
+        ("/api/project", None),
+        (f"/api/chapters/{CHAPTER}", None),
+        ("/api/models/refresh", {}),
+        ("/api/context/preview", {"chapter_id": CHAPTER, "model": MODEL}),
+        ("/api/generations", {"approval_id": draft["approval_id"]}),
+        ("/api/generations/unused", None),
+        ("/api/generations/unused/accept", {}),
+    ):
+        status, result, _ = request(port, path, body, headers=headers)
+        assert status == 409
+        assert "active workspace changed" in result["detail"]
+
+
 def test_api_rejects_unconfigured_roots_cross_origin_and_non_json(api):
     port, provider = api
     status, _, _ = request(port, "/api/workspaces", headers={"Host": "untrusted.invalid"})
