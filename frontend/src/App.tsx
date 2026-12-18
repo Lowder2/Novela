@@ -2,18 +2,25 @@ import { useEffect, useRef, useState } from 'react';
 import novelaLogo from './assets/novela-logo.svg';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
-  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
+  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftMode, type DraftOptions, type Operation, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
 } from './api';
 
-const defaultOptions: DraftOptions = {
+const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
   operation: 'draft',
+  draft_mode: 'structured',
   model: '',
   instruction: 'Draft the chapter from its approved outline.',
   target_words: 1000,
-  max_completion_tokens: 2048,
   model_profile: '',
 };
+
+function defaultInstruction(mode: DraftMode, operation: Operation) {
+  if (mode === 'quick') return '';
+  if (operation === 'continue') return 'Continue the manuscript from its ending.';
+  if (operation === 'revise') return 'Revise the selected passage while preserving its events.';
+  return defaultOptions.instruction;
+}
 
 type Draft = {
   runId: string;
@@ -68,6 +75,7 @@ function RequestPreview({ preview }: { preview: Preview }) {
   return (
     <div className="preview">
       <h3>Request preview</h3>
+      <p className="hint">{preview.draft_mode === 'quick' ? 'Quick Draft' : 'Structured Draft'}</p>
       <dl className="budget">
         <div><dt>Input estimate</dt><dd>{budget.estimated_input_tokens.toLocaleString()}</dd></div>
         <div><dt>Reserved output</dt><dd>{budget.reserved_completion_tokens.toLocaleString()}</dd></div>
@@ -133,8 +141,13 @@ export default function App() {
   const [editor, setEditor] = useState<ManuscriptEditor | null>(null);
   const [view, setView] = useState<DocumentView>('Manuscript');
   const [options, setOptions] = useState(defaultOptions);
+  const [outputLimitOverride, setOutputLimitOverride] = useState('');
   const [provider, setProvider] = useState<{ name: string; base_url: string } | null>(null);
   const [models, setModels] = useState<Model[] | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState('');
+  const catalogWorkspace = useRef<string | null>(null);
+  const catalogRequest = useRef(0);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [runs, setRuns] = useState<Result[]>([]);
   const [selection, setSelection] = useState<[number, number] | null>(null);
@@ -206,6 +219,11 @@ export default function App() {
     resetChapter();
     const next = await api<Project>('/project', undefined, expectedId);
     if (next.workspace_id !== expectedId) throw new Error('The active workspace changed. Reload the workspace list.');
+    if (project?.workspace_id !== next.workspace_id) {
+      setOptions(previous => ({
+        ...previous, operation: 'draft', draft_mode: next.draft_mode, instruction: defaultInstruction(next.draft_mode, 'draft'),
+      }));
+    }
     setProject(next);
     if (next.chapters[0]) await loadChapter(preferredId ?? next.chapters[0].id, expectedId);
   }
@@ -308,21 +326,48 @@ export default function App() {
     });
   }
 
-  function changeOption<K extends keyof DraftOptions>(key: K, value: DraftOptions[K]) {
+  function changeOption<K extends keyof typeof defaultOptions>(key: K, value: (typeof defaultOptions)[K]) {
     setOptions(previous => ({ ...previous, [key]: value }));
     setPreview(null);
     setNotice('');
     setError('');
   }
 
-  function refreshModels() {
-    void perform('Refreshing model catalog…', async () => {
-      const response = await api<{ models: Model[] }>('/models/refresh', {}, project?.workspace_id);
-      setModels(response.models);
-      setPreview(null);
-    });
+  function changeDraftSetup(draftMode: DraftMode, operation: Operation) {
+    setOptions(previous => ({
+      ...previous, draft_mode: draftMode, operation,
+      instruction: previous.instruction === defaultInstruction(previous.draft_mode, previous.operation)
+        ? defaultInstruction(draftMode, operation) : previous.instruction,
+    }));
+    setPreview(null);
+    setNotice('');
+    setError('');
   }
 
+  async function refreshModels(workspaceId: string) {
+    const request = ++catalogRequest.current;
+    setCatalogLoading(true);
+    setCatalogError('');
+    setPreview(null);
+    try {
+      const response = await api<{ models: Model[] }>('/models/refresh', {}, workspaceId);
+      if (request === catalogRequest.current) setModels(response.models);
+    } catch (failure) {
+      if (request === catalogRequest.current) setCatalogError(errorMessage(failure));
+    } finally {
+      if (request === catalogRequest.current) setCatalogLoading(false);
+    }
+  }
+
+  const workspaceId = project?.workspace_id;
+  useEffect(() => {
+    if (!workspaceId || catalogWorkspace.current === workspaceId) return;
+    catalogWorkspace.current = workspaceId;
+    setModels(null);
+    void refreshModels(workspaceId);
+  }, [workspaceId]);
+
+  const automaticOutputLimit = Math.max(2048, options.target_words * 2);
   const model = models?.find(item => item.id === options.model.trim());
   const locked = String(chapter?.manuscript.metadata.status ?? '').trim().toLowerCase() === 'locked';
   const wordCount = draft?.text.match(/\S+/gu)?.length ?? 0;
@@ -366,12 +411,12 @@ export default function App() {
 
   function saveOutline() {
     if (!chapter || !outlineEdit || !project) return;
-    const original = chapter.outline.body;
+    const original = chapter.outline?.body ?? '';
     const body = original.includes('\r\n') && !original.replaceAll('\r\n', '').includes('\n')
       ? outlineEdit.body.replaceAll('\n', '\r\n') : outlineEdit.body;
     void perform('Saving outline…', async () => {
       const outline = await put<Document>('/chapters/' + encodeURIComponent(chapterId) + '/outline', {
-        sha256: chapter.outline.sha256, body, status: outlineEdit.approved ? 'approved' : 'planned',
+        sha256: chapter.outline?.sha256 ?? null, body, status: outlineEdit.approved ? 'approved' : 'planned',
         scene_outcome: outlineEdit.outcome, fixed_facts: outlineEdit.facts.split('\n').filter(line => line.trim()),
       }, project.workspace_id);
       setChapter({ ...chapter, outline });
@@ -421,6 +466,7 @@ export default function App() {
       setPreview(null);
       setPreview(await api<Preview>('/context/preview', {
         ...options,
+        max_completion_tokens: outputLimitOverride ? Number(outputLimitOverride) : automaticOutputLimit,
         chapter_id: chapterId,
         manuscript_sha256: chapter?.manuscript.sha256,
         selection: options.operation === 'revise' ? selection : null,
@@ -780,14 +826,15 @@ export default function App() {
               </form>
             ) : <>
               {!locked && <button disabled={!!busy} onClick={() => {
-                const { body, metadata } = chapter.outline;
+                const body = chapter.outline?.body ?? '';
+                const metadata = chapter.outline?.metadata ?? {};
                 setOutlineEdit({ body: body.replace(/\r\n?/g, '\n'), outcome: String(metadata.scene_outcome ?? ''),
                   facts: Array.isArray(metadata.fixed_facts) ? metadata.fixed_facts.join('\n') : '',
                   approved: metadata.status === 'approved' });
                 setPreview(null);
-              }}>Edit outline</button>}
-              <p className="hint">{chapter.outline.metadata.status === 'approved' ? 'Approved' : 'Planned'}</p>
-              <pre className="prose">{chapter.outline.body || 'The outline is empty.'}</pre>
+              }}>{chapter.outline ? 'Edit outline' : 'Create outline'}</button>}
+              {chapter.outline && <p className="hint">{chapter.outline.metadata.status === 'approved' ? 'Approved' : 'Planned'}</p>}
+              <pre className="prose">{chapter.outline?.body || 'The outline is empty.'}</pre>
             </>)}
             {view === 'Candidate' && (
               <label htmlFor="saved-candidates">Saved candidates
@@ -841,57 +888,65 @@ export default function App() {
               <>
                 <form onSubmit={event => { event.preventDefault(); prepare(); }}>
                   <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                    <label htmlFor="draft-mode">Drafting mode</label>
+                    <select id="draft-mode" value={options.draft_mode} aria-describedby="draft-mode-help"
+                      onChange={event => changeDraftSetup(event.target.value as DraftMode, options.operation)}>
+                      <option value="quick">Quick Draft</option>
+                      <option value="structured">Structured Draft</option>
+                    </select>
+                    <p id="draft-mode-help" className="hint">{options.draft_mode === 'quick'
+                      ? 'Write from your instruction and any selected context.'
+                      : 'Use an approved outline with a scene outcome and a fixed-facts list.'}</p>
                     <label htmlFor="operation">Writing action</label>
                     <select id="operation" value={options.operation} onChange={event => {
                       const operation = event.target.value as Operation;
-                      setOptions(previous => ({ ...previous, operation, instruction: operation === 'continue'
-                        ? 'Continue the manuscript from its ending.' : operation === 'revise'
-                          ? 'Revise the selected passage while preserving its events.' : defaultOptions.instruction }));
-                      setPreview(null);
+                      changeDraftSetup(options.draft_mode, operation);
                       if (operation === 'revise') { setView('Manuscript'); setFile(null); }
                     }}>
                       <option value="draft">Draft chapter</option>
                       <option value="continue">Continue manuscript</option>
                       <option value="revise">Revise a passage</option>
                     </select>
-                    <label htmlFor="model">Model ID</label>
-                    <input id="model" required list="models" value={options.model} autoComplete="off"
-                      onChange={event => changeOption('model', event.target.value)} />
+                    <div className="catalog">
+                      <label htmlFor="model">Model</label>
+                      <small role="status">{catalogLoading ? 'Loading models…' : models ? models.length + ' in catalog' : ''}</small>
+                      <input id="model" required list="models" value={options.model} autoComplete="off"
+                        onChange={event => changeOption('model', event.target.value)} />
+                      <button type="button" aria-label="Refresh models" disabled={catalogLoading}
+                        onClick={() => void refreshModels(project.workspace_id)}>Refresh</button>
+                    </div>
                     <datalist id="models">
                       {models?.filter(item => !item.offline).map(item => <option key={item.id} value={item.id} />)}
                     </datalist>
-                    <div className="catalog">
-                      <button type="button" onClick={refreshModels}>Refresh models</button>
-                      {models && <small>{models.length} in catalog</small>}
-                    </div>
+                    {catalogError && <p role="alert">Model catalog unavailable. {catalogError}</p>}
                     {model?.offline && <p className="notice">This model is marked offline.</p>}
                     <label htmlFor="instruction">Instruction</label>
-                    <textarea id="instruction" rows={3} required value={options.instruction}
+                    <textarea id="instruction" rows={8} required value={options.instruction}
                       onChange={event => changeOption('instruction', event.target.value)} />
-                    <div className="number-fields">
-                      <label htmlFor="words">Target words
-                        <input id="words" type="number" min="1" required value={options.target_words || ''}
-                          onChange={event => changeOption('target_words', Number(event.target.value))} />
-                      </label>
-                      <label htmlFor="completion">Output tokens
-                        <input id="completion" type="number" min="1" required value={options.max_completion_tokens || ''}
-                          onChange={event => changeOption('max_completion_tokens', Number(event.target.value))} />
-                      </label>
-                    </div>
+                    <label htmlFor="words" className="target-words">Target words
+                      <input id="words" type="number" min="1" required value={options.target_words || ''}
+                        onChange={event => changeOption('target_words', Number(event.target.value))} />
+                    </label>
                     <details className="optional">
-                      <summary>Model profile</summary>
+                      <summary>Advanced draft settings</summary>
+                      <label htmlFor="completion">Maximum output tokens</label>
+                      <input id="completion" type="number" min="1" value={outputLimitOverride}
+                        placeholder={String(automaticOutputLimit)} aria-describedby="completion-help"
+                        onChange={event => { setOutputLimitOverride(event.target.value); setPreview(null); }} />
+                      <p id="completion-help" className="hint">Leave blank to use {automaticOutputLimit.toLocaleString()} tokens for this word target. Tokens are pieces of text. This limit can include reasoning and the model may stop earlier.</p>
                       <label htmlFor="profile">Workspace-relative profile path</label>
                       <input id="profile" value={options.model_profile} placeholder="memory/model-profiles/…"
                         onChange={event => changeOption('model_profile', event.target.value)} />
                     </details>
-                    <button type="submit" className="primary" disabled={options.operation === 'revise' && !selection}>Preview request</button>
+                    <button type="submit" className="primary" disabled={catalogLoading || !options.instruction.trim()
+                      || (options.operation === 'revise' && !selection)}>Preview request</button>
                   </fieldset>
                 </form>
 
                 {preview ? <RequestPreview preview={preview} /> : (
                   <details className="context">
                     <summary>Chapter context</summary>
-                    <p className="hint">The request preview also lists included directives and the approved outline.</p>
+                    <p className="hint">The request preview lists every included source.</p>
                     {Array.isArray(context) && context.length > 0 && (
                       <ul className="sources">{context.map((source, index) => <li key={index}>{String(source)}</li>)}</ul>
                     )}

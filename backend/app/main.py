@@ -22,7 +22,7 @@ from .generation import DraftGeneration, GenerationError
 from .metadata import WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
 from .venice import VeniceProvider
-from .workspace import Workspace, create_workspace, replace_file
+from .workspace import DraftMode, Workspace, create_workspace, replace_file
 
 
 class OpenWorkspace(BaseModel):
@@ -42,6 +42,7 @@ class PreviewDraft(BaseModel):
     safety_margin: int = Field(default=256, ge=0)
     retain_prompt: bool = False
     operation: Literal["draft", "continue", "revise"] = "draft"
+    draft_mode: DraftMode | None = None
     selection: list[int] | None = Field(default=None, min_length=2, max_length=2)
     manuscript_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
@@ -90,7 +91,7 @@ class CreateDocument(BaseModel):
 
 class EditOutline(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sha256: str | None = Field(pattern=r"^[a-f0-9]{64}$")
     body: str
     status: Literal["planned", "approved"]
     scene_outcome: str
@@ -322,6 +323,7 @@ def create_app(
                 "title": workspace.project.metadata["title"],
                 "sha256": workspace.project.sha256,
                 "shared_directives": path_list(workspace.project, "shared_directives"),
+                "draft_mode": workspace.draft_mode,
                 "chapters": [
                     {key: chapter.metadata[key] for key in ("id", "title", "status", "canon_status")}
                     for chapter in workspace.chapters.values()
@@ -360,7 +362,7 @@ def create_app(
             chapter = workspace.chapters.get(chapter_id)
             if chapter is None:
                 raise HTTPException(404, "Chapter not found.")
-            outline = workspace.read(f"chapters/{chapter_id}/outline.md")
+            outline = workspace.read_outline(chapter_id)
             return {"manuscript": chapter, "outline": outline}
 
     @app.put("/api/chapters/{chapter_id}")
@@ -405,7 +407,7 @@ def create_app(
                 else:
                     replace_file(snapshot, original)
                 replace_file(target, updated)
-            return {"manuscript": saved, "outline": workspace.read(f"chapters/{chapter_id}/outline.md")}
+            return {"manuscript": saved, "outline": workspace.read_outline(chapter_id)}
 
     @app.put("/api/chapters/{chapter_id}/outline")
     def save_outline(chapter_id: str, edit: EditOutline, request: Request):
@@ -418,13 +420,21 @@ def create_app(
                 raise HTTPException(409, "The chapter is locked.")
             if edit.status == "approved" and (not edit.body.strip() or not edit.scene_outcome.strip()):
                 raise WorkspaceError("Write an outline and scene outcome before approving the outline.")
-            outline = workspace.read(f"chapters/{chapter_id}/outline.md")
-            target = workspace.resolve(outline.path)
+            outline = workspace.read_outline(chapter_id)
+            outline_path = f"chapters/{chapter_id}/outline.md"
+            target = workspace.resolve(outline_path, missing_ok=True)
+            fields = edit.model_dump(exclude={"body", "sha256"})
+            if outline is None:
+                if edit.sha256 is not None or target.exists():
+                    raise HTTPException(409, "The outline changed. Reopen the chapter before saving.")
+                created = new_markdown(fields, edit.body)
+                replace_file(target, created)
+                return parse_markdown(created.decode("utf-8"), outline_path)
             original = target.read_bytes()
             if outline.sha256 != edit.sha256 or sha256(original).hexdigest() != edit.sha256:
                 raise HTTPException(409, "The outline changed. Reopen the chapter before saving.")
             updated = edit_markdown(original, outline, edit.body, {
-                key: value for key, value in edit.model_dump(exclude={"body", "sha256"}).items()
+                key: value for key, value in fields.items()
                 if value != outline.metadata.get(key)
             })
             saved = parse_markdown(updated.decode("utf-8"), outline.path)
@@ -526,7 +536,7 @@ def create_app(
         with guard:
             _, service = require_active(request)
             require_idle()
-            return service.prepare(**options.model_dump())
+            return service.prepare(**options.model_dump(exclude_unset=True))
 
     @app.post("/api/generations")
     def generate(approval: ApproveDraft, request: Request):

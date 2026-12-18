@@ -14,7 +14,7 @@ from uuid import uuid4
 from .context import build_context, estimate_tokens
 from .metadata import WorkspaceError, manuscript_bytes
 from .providers import ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage
-from .workspace import Workspace, replace_file
+from .workspace import DraftMode, Workspace, replace_file
 
 
 class GenerationError(Exception):
@@ -31,6 +31,7 @@ class _PendingDraft:
     capacity_limit: int | None
     retain_prompt: bool
     operation: str
+    draft_mode: DraftMode
     selection: list[int] | None
     target_words: int
 
@@ -115,11 +116,12 @@ class DraftGeneration:
 
     def prepare(
         self, chapter_id: str, *, model: str,
-        instruction: str = "Draft the chapter from its approved outline.",
+        instruction: str | None = None,
         target_words: int = 1000, model_profile: str | None = None,
         max_completion_tokens: int = 2048, context_capacity: int | None = None,
         safety_margin: int = 256, retain_prompt: bool = False,
         operation: str = "draft", selection: tuple[int, int] | None = None,
+        draft_mode: DraftMode | None = None,
         manuscript_sha256: str | None = None,
     ) -> dict:
         """Preview offline. A new preview replaces the previous pending approval."""
@@ -132,7 +134,7 @@ class DraftGeneration:
                 target_words=target_words, model_profile=model_profile,
                 max_completion_tokens=max_completion_tokens, safety_margin=safety_margin,
                 context_capacity=context_capacity, operation=operation, selection=selection,
-                manuscript_sha256=manuscript_sha256,
+                manuscript_sha256=manuscript_sha256, draft_mode=draft_mode,
             )
             request = self._provider.prepare_completion(**preview["request_preview"])
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
@@ -150,7 +152,8 @@ class DraftGeneration:
                 budget["status"] = "exceeded"
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, tuple(preview["source_hashes"].items()),
-                total_tokens, context_capacity, retain_prompt, operation, preview.get("selection"), target_words,
+                total_tokens, context_capacity, retain_prompt, operation, preview["draft_mode"],
+                preview.get("selection"), target_words,
             )
             return preview | {
                 "approval_id": self._pending.approval_id,
@@ -220,6 +223,7 @@ class DraftGeneration:
             "run_id": run_id,
             "chapter_id": draft.chapter_id,
             "operation": draft.operation,
+            "draft_mode": draft.draft_mode,
             "selection": draft.selection,
             "provider_url": draft.request.url,
             "requested_model": draft.request.requested_model,
@@ -237,6 +241,7 @@ class DraftGeneration:
             "chapter_id": draft.chapter_id,
             "status": "running",
             "operation": draft.operation,
+            "draft_mode": draft.draft_mode,
             "target_words": draft.target_words,
             "word_count": 0,
             "started_at": _now(),

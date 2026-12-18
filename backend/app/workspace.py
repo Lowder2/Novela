@@ -4,9 +4,12 @@ from os import walk
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from tempfile import NamedTemporaryFile
+from typing import Literal
 from uuid import uuid4
 
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list, required_text
+
+DraftMode = Literal["quick", "structured"]
 
 
 def validate_id(value: str) -> str:
@@ -43,6 +46,10 @@ class Workspace:
             raise WorkspaceError("project.md: schema_version must be the integer 1")
         validate_id(required_text(self.project, "id"))
         required_text(self.project, "title")
+        draft_mode = self.project.metadata.get("draft_mode", "structured")
+        if draft_mode not in ("quick", "structured"):
+            raise WorkspaceError("project.md: draft_mode must be quick or structured")
+        self.draft_mode: DraftMode = draft_mode
         self.order = path_list(self.project, "chapter_order", required=True)
         if not self.order or len(set(self.order)) != len(self.order):
             raise WorkspaceError("project.md: chapter_order must be nonempty with unique IDs")
@@ -59,7 +66,6 @@ class Workspace:
                 raise WorkspaceError(f"{chapter.path}: invalid canon_status")
             path_list(chapter, "context", required=True)
             self.chapters[chapter_id] = chapter
-            self.read(f"chapters/{chapter_id}/outline.md")
         for chapter_id, chapter in self.chapters.items():
             if "timeline_after" in chapter.metadata:
                 anchor = required_text(chapter, "timeline_after")
@@ -100,6 +106,12 @@ class Workspace:
                 raise WorkspaceError(f"Cannot read UTF-8 Markdown: {relative}") from exc
             self.documents[relative] = parse_markdown(text, relative)
         return self.documents[relative]
+
+    def read_outline(self, chapter_id: str) -> Document | None:
+        relative = f"chapters/{chapter_id}/outline.md"
+        if not self.resolve(relative, missing_ok=True).exists():
+            return None
+        return self.read(relative)
 
 
     def document_paths(self) -> list[str]:
@@ -192,7 +204,7 @@ def create_workspace(parent: Path, title: str) -> Path:
                                              "canon_status": "canonical", "context": []}))
         outline.write_bytes(new_markdown({"status": "planned", "scene_outcome": "", "fixed_facts": []}))
         replace_file(project, new_markdown({"schema_version": 1, "id": root.name, "title": title.strip(),
-                                            "chapter_order": ["ch-001"], "shared_directives": []}))
+                                            "chapter_order": ["ch-001"], "shared_directives": [], "draft_mode": "quick"}))
     except BaseException:
         for file in (project, outline, manuscript):
             file.unlink(missing_ok=True)

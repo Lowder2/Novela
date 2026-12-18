@@ -214,7 +214,7 @@ For a selected chapter and action, the backend reads:
 1. Shared writing directives and the selected model's approved preferences.
 2. Explicitly selected lore and character files, in stable order.
 3. Selected earlier canonical manuscript excerpts and chapter-local notes.
-4. Author-approved outline and action-specific text/instructions.
+4. The author's instruction and any action-specific manuscript text. Structured Draft also includes the author-approved outline.
 
 Validate every relative path against the workspace root, reject traversal and symlink escapes, reject missing dependencies, deduplicate exact paths, and check timeline/canon eligibility against the chapter order. Fail with a visible error rather than silently remove or truncate a reference. Explicitly mark uncertain, historical and planned material; do not rely on the model to identify canon automatically.
 
@@ -232,8 +232,8 @@ Show the ordered file manifest, each file's text size, estimated tokens, chosen 
 
 | Mode | Input | Candidate output |
 | --- | --- | --- |
-| New / draft | Approved outline + selected context | Complete proposed chapter |
-| Continue | Existing manuscript + next approved beats | Proposed append text |
+| New / draft | Writing instruction, selected context, and the approved outline in Structured Draft | Complete proposed chapter |
+| Continue | Existing manuscript plus the writing instruction and selected context | Proposed append text |
 | Revise | Selected passage + surrounding context + revision instruction | Replacement passage only |
 
 In all modes, the author selects the chapter and operation. The provider is never asked to select a target file. Generate into a candidate, not `manuscript.md`. Locked chapters cannot be changed through accept/save until explicitly unlocked. Revision acceptance checks the base manuscript hash and original selected text; if the source changed, reject stale acceptance. The author can copy, reject or accept the candidate. Acceptance uses an atomic temporary-file replacement and preserves a previous version.
@@ -309,6 +309,14 @@ Chapter saves check the workspace and manuscript hash, reject locked chapters an
 
 Acceptance checks the project and manuscript hashes from the approved preview and rejects locked chapters. It keeps the exact manuscript front matter, writes the prior version to `runs/<id>/previous.md`, and atomically replaces the manuscript body. In-process writes are serialized. The final source check and replacement are separate filesystem operations, so an external editor can still race the replacement. Close the generation connection to stop the local stream on a best-effort basis. Partial text already flushed is preserved. Workspace creation, broader editing routes and a separate cancel endpoint remain planned.
 
+### Drafting modes
+
+**Quick Draft** requires a nonempty writing instruction. It leaves the outline, scene outcome and fixed facts out of the request. Story Bible references and other context are optional. Previously selected sources still appear in the preview and pass the same validation as Structured Draft.
+
+**Structured Draft** requires a nonempty approved outline, a nonempty scene outcome and a fixed-facts list, which may be empty. Continue and revise still require existing prose in either mode, and revision requires a passage selection.
+
+New workspaces store `draft_mode: quick` in `project.md`. Workspaces without the field default to Structured Draft. The draft panel lets authors switch modes for the current writing session without editing project metadata. Clients may override the project default with `draft_mode` in the preview request or `--draft-mode` in the CLI. The preview and saved run records report the selected mode. Both modes use the same token budget, approval, candidate persistence, lock checks and explicit acceptance.
+
 ## 7. Frontend design
 
 The writing view provides a workspace picker, chapter insertion and ordering, lock controls, an outline form, and a file browser for Story Bible, directives, memory and chapter documents. The editor includes an eligibility-filtered context picker with ordered path editing for missing or stale references. The generation panel shows the exact provider payload, ordered manifest and token budget. Candidate review shows status, elapsed time, word count, available usage and known cost estimates.
@@ -331,6 +339,8 @@ The planned workspace layout includes the following controls.
 Use plain text editing first. Make metadata selection a file tree with checkboxes. Context Preview should list exact sources and allow reading the payload. Generation status distinguishes waiting for provider, streaming prose and terminal status; elapsed time is observed, not a fabricated completion estimate. Show word count based on a documented local counting rule, and warn when a completed draft misses the requested length. Add a simple workspace picker and provider settings screen. No need for a chat interface, multiple collaborators or elaborate rich text in the MVP.
 
 When `NOVELA_WORKSPACE_HOME` is configured and the workspace list is empty, open the create-novel dialog on load. The author can dismiss it or enter a title and create the first novel. With existing workspaces, the picker remains available and the New workspace button opens the same dialog on demand.
+
+The draft panel attempts to load the model catalog when an active workspace opens. The author can retry the catalog request and type an exact model ID. Target words sets the requested prose length. The panel defaults the completion budget to two tokens per target word with a minimum of 2,048, and exposes a manual override in Advanced draft settings. The actual budget appears in the request preview, where the existing capacity check accounts for both prompt and completion tokens.
 
 ## 8. Cost, error handling and privacy
 
@@ -448,15 +458,15 @@ This addendum records the concrete schema choices for the first implementation u
 
 ### Implemented file contract
 
-- `project.md`: required integer `schema_version: 1`, nonempty `id` and `title`, and a nonempty `chapter_order` list of unique stable IDs. Optional `shared_directives` is a list of paths under `directives/`. IDs use letters, digits, underscores and hyphens and begin with a letter or digit.
-- Every chapter in `chapter_order` has `chapters/<id>/manuscript.md` and `outline.md`. Manuscript metadata requires matching `id`, nonempty `title` and editing `status`, `canon_status: canonical | noncanonical`, and a `context` list (possibly empty). Reading a locked manuscript for context is allowed; this slice has no save or acceptance operation.
-- The selected target's outline must have `status: approved`, a nonempty body, nonempty `scene_outcome`, and a `fixed_facts` list of strings (possibly empty). These fields make the final assignment explicit. Other chapter outlines may remain planned. Target notes require a textual `status`, which is shown in the preview.
+- `project.md`: required integer `schema_version: 1`, nonempty `id` and `title`, and a nonempty `chapter_order` list of unique stable IDs. Optional `shared_directives` is a list of paths under `directives/`. Optional `draft_mode` is `quick` or `structured`. IDs use letters, digits, underscores and hyphens and begin with a letter or digit.
+- Every chapter in `chapter_order` has `chapters/<id>/manuscript.md`. Manuscript metadata requires matching `id`, nonempty `title` and editing `status`, `canon_status: canonical | noncanonical`, and a `context` list (possibly empty). Reading a locked manuscript for context is allowed.
+- In Structured Draft, the target's `outline.md` must have `status: approved`, a nonempty body, nonempty `scene_outcome`, and a `fixed_facts` list of strings (possibly empty). Quick Draft keeps the outline out of the request. Target notes require a textual `status`, which is shown in the preview.
 - Selected directives and an optional explicitly supplied `memory/model-profiles/<name>.md` require `status: approved`. No model preferences or shared memory files are discovered automatically. `memory/shared.md` can be selected as reference data in the target's `context` list.
 - Every loaded Markdown file begins with YAML front matter bounded by standalone `---` lines. The parser uses a safe loader, requires a mapping with string keys, and rejects duplicate keys, aliases and unsafe YAML tags. UTF-8, BOM and CRLF input are supported. Unknown metadata fields and the Markdown body remain available in the parsed document; no metadata writing is implemented.
 
 ### Selection, ordering and eligibility
 
-The output order is shared directives, optional model profile, selected Bible/shared-memory references, selected earlier manuscripts/originals and target notes, then the target's approved outline and final assignment. Each group preserves the author's list order, with exact duplicate paths included once. The builder never follows another chapter's `context` list or recursively discovers additional files.
+The output order is shared directives, optional model profile, selected Bible/shared-memory references, selected earlier manuscripts/originals and target notes, the approved outline in Structured Draft, then the final assignment. Each group preserves the author's list order, with exact duplicate paths included once. The builder never follows another chapter's `context` list or recursively discovers additional files.
 
 The timeline boundary defaults to the chapter immediately before the target in `chapter_order`. Optional `timeline_after` can restrict it to any earlier listed chapter. For a selected reference, `available_after` must resolve to a chapter at or before that boundary. Thus a discovery during the target chapter is not prior knowledge for that chapter. The first chapter has no earlier boundary. IDs and filename numbering do not imply chronology.
 
