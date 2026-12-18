@@ -16,8 +16,9 @@ export type Project = {
   chapters: ChapterSummary[];
 };
 
-type Document = { body: string; metadata: Record<string, unknown> };
+type Document = { body: string; metadata: Record<string, unknown>; sha256: string };
 export type Chapter = { manuscript: Document; outline: Document };
+export type ChapterEdit = { sha256: string; body?: string; context?: string[] };
 
 export type Model = {
   id: string;
@@ -72,9 +73,9 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'An unexpected error occurred.';
 }
 
-function jsonPost(body: object): RequestInit {
+function jsonRequest(body: object, method = 'POST'): RequestInit {
   return {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   };
@@ -96,7 +97,12 @@ async function request(path: string, init?: RequestInit, workspaceId?: string): 
 }
 
 export async function api<T>(path: string, body?: object, workspaceId?: string): Promise<T> {
-  const response = await request(path, body === undefined ? undefined : jsonPost(body), workspaceId);
+  const response = await request(path, body === undefined ? undefined : jsonRequest(body), workspaceId);
+  return response.json();
+}
+
+export async function saveChapter(chapterId: string, edit: ChapterEdit, workspaceId: string): Promise<Chapter> {
+  const response = await request('/chapters/' + encodeURIComponent(chapterId), jsonRequest(edit, 'PUT'), workspaceId);
   return response.json();
 }
 
@@ -104,7 +110,7 @@ export async function streamDraft(
   approvalId: string, workspaceId: string, signal: AbortSignal, onEvent: (event: DraftEvent) => void,
 ): Promise<void> {
   const response = await request('/generations', {
-    ...jsonPost({ approval_id: approvalId }), signal,
+    ...jsonRequest({ approval_id: approvalId }), signal,
   }, workspaceId);
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
     throw new Error('The local API did not return a draft stream.');

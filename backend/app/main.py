@@ -3,6 +3,7 @@
 import json
 import os
 from collections.abc import Sequence
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
@@ -13,11 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .context import select_chapter_context
 from .generation import DraftGeneration, GenerationError
-from .metadata import WorkspaceError
+from .metadata import WorkspaceError, manuscript_bytes, parse_markdown, path_list
 from .providers import OpenAIProvider, ProviderError
 from .venice import VeniceProvider
-from .workspace import Workspace
+from .workspace import Workspace, replace_file
 
 
 class OpenWorkspace(BaseModel):
@@ -41,6 +43,13 @@ class PreviewDraft(BaseModel):
 class ApproveDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     approval_id: str
+
+
+class EditChapter(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    body: str | None = None
+    context: list[str] | None = None
 
 
 def _event(kind: str, data: dict) -> str:
@@ -95,10 +104,10 @@ def _validate_local_request(request: Request) -> None:
     origin = request.headers.get("origin")
     if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
         raise HTTPException(403, "Cross-origin requests are forbidden.")
-    if request.method == "POST":
+    if request.method in {"POST", "PUT"}:
         media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
         if media_type != "application/json":
-            raise HTTPException(415, "POST requests require application/json.")
+            raise HTTPException(415, f"{request.method} requests require application/json.")
 
 
 def create_app(
@@ -209,6 +218,37 @@ def create_app(
                 raise HTTPException(404, "Chapter not found.")
             outline = workspace.read(f"chapters/{chapter_id}/outline.md")
             return {"manuscript": chapter, "outline": outline}
+
+    @app.put("/api/chapters/{chapter_id}")
+    def save_chapter(chapter_id: str, edit: EditChapter, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            require_idle()
+            if request.headers.get("x-novela-workspace") is None:
+                raise HTTPException(409, "A workspace ID is required to save a chapter.")
+            workspace = load_workspace(root)
+            chapter = workspace.chapters.get(chapter_id)
+            if chapter is None:
+                raise HTTPException(404, "Chapter not found.")
+            if chapter.metadata["status"].strip().casefold() == "locked":
+                raise HTTPException(409, "The chapter is locked.")
+            stale = "The manuscript changed. Reload the chapter before saving."
+            if edit.sha256 != chapter.sha256:
+                raise HTTPException(409, stale)
+            if edit.context is not None and edit.context != path_list(chapter, "context", required=True):
+                select_chapter_context(workspace, chapter_id, edit.context)
+            target = workspace.resolve(chapter.path)
+            original = target.read_bytes()
+            if sha256(original).hexdigest() != edit.sha256:
+                raise HTTPException(409, stale)
+            body = chapter.body if edit.body is None else edit.body
+            updated = manuscript_bytes(original, chapter, body, edit.context)
+            saved = parse_markdown(updated.decode("utf-8"), chapter.path)
+            if updated != original:
+                if workspace.resolve(chapter.path).read_bytes() != original:
+                    raise HTTPException(409, stale)
+                replace_file(target, updated)
+            return {"manuscript": saved, "outline": workspace.read(f"chapters/{chapter_id}/outline.md")}
 
     @app.post("/api/models/refresh")
     def refresh_models(request: Request):

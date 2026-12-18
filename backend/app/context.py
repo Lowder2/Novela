@@ -26,6 +26,70 @@ def _positive(value: int, name: str, *, zero: bool = False) -> None:
         raise WorkspaceError(f"{name} must be {'nonnegative' if zero else 'positive'}")
 
 
+def _timeline_boundary(workspace: Workspace, chapter_id: str) -> int:
+    anchor = workspace.chapters[chapter_id].metadata.get("timeline_after")
+    return workspace.order.index(anchor) if anchor is not None else workspace.order.index(chapter_id) - 1
+
+
+def _check_timeline(workspace: Workspace, document: Document, boundary: int) -> None:
+    if "available_after" in document.metadata:
+        after = required_text(document, "available_after")
+        if after not in workspace.order:
+            raise WorkspaceError(f"{document.path}: unknown available_after chapter")
+        if workspace.order.index(after) > boundary:
+            raise WorkspaceError(f"{document.path}: not eligible at the target timeline")
+
+
+def _check_canon(document: Document, warnings: list[str]) -> None:
+    status = document.metadata.get("status")
+    canon_status = document.metadata.get("canon_status")
+    if canon_status is not None and canon_status != "canonical":
+        raise WorkspaceError(f"{document.path}: noncanonical reference is blocked")
+    if status is None:
+        warnings.append(f"{document.path}: untagged reference requires author review")
+    elif status != "canon":
+        raise WorkspaceError(f"{document.path}: reference status must be canon")
+
+
+def select_chapter_context(
+    workspace: Workspace, chapter_id: str, paths: list[str],
+) -> tuple[list[Document], list[Document], list[str]]:
+    """Validate explicit references for both chapter saves and draft previews."""
+    boundary = _timeline_boundary(workspace, chapter_id)
+    warnings: list[str] = []
+    references: list[Document] = []
+    chapter_context: list[Document] = []
+    for path in dict.fromkeys(paths):
+        document = workspace.read(path)
+        parts = path.split("/")
+        if parts[0] == "bible" or path == "memory/shared.md":
+            _check_canon(document, warnings)
+            group = references
+        elif len(parts) == 3 and parts[0] == "chapters":
+            reference_id, filename = parts[1:]
+            if reference_id not in workspace.chapters:
+                raise WorkspaceError(f"{path}: chapter is not in chapter_order")
+            if filename == "notes.md" and reference_id == chapter_id:
+                required_text(document, "status")
+            elif filename in {"manuscript.md", "original.md"}:
+                if workspace.order.index(reference_id) > boundary:
+                    raise WorkspaceError(f"{path}: only earlier timeline chapters are eligible")
+                if workspace.chapters[reference_id].metadata["canon_status"] != "canonical":
+                    raise WorkspaceError(f"{path}: noncanonical chapter is blocked")
+                if filename == "original.md":
+                    if document.metadata.get("status") != "canon":
+                        raise WorkspaceError(f"{path}: original must be explicitly marked canon")
+                    _check_canon(document, warnings)
+            else:
+                raise WorkspaceError(f"{path}: only earlier manuscripts/originals or target notes are supported")
+            group = chapter_context
+        else:
+            raise WorkspaceError(f"{path}: unsupported context source")
+        _check_timeline(workspace, document, boundary)
+        group.append(document)
+    return references, chapter_context, warnings
+
+
 def build_context(
     root: Path | str,
     chapter_id: str,
@@ -52,35 +116,13 @@ def build_context(
     if chapter_id not in workspace.chapters:
         raise WorkspaceError("Target chapter is not in project chapter_order")
     chapter = workspace.chapters[chapter_id]
-    target_index = workspace.order.index(chapter_id)
-    anchor = chapter.metadata.get("timeline_after")
-    boundary = workspace.order.index(anchor) if anchor is not None else target_index - 1
-    warnings: list[str] = []
+    boundary = _timeline_boundary(workspace, chapter_id)
     groups: dict[str, list[Document]] = {"directives": [], "references": [], "chapter_context": [], "outline": []}
     seen: set[str] = set()
 
-    def timeline(document: Document) -> None:
-        if "available_after" in document.metadata:
-            after = required_text(document, "available_after")
-            if after not in workspace.order:
-                raise WorkspaceError(f"{document.path}: unknown available_after chapter")
-            if workspace.order.index(after) > boundary:
-                raise WorkspaceError(f"{document.path}: not eligible at the target timeline")
-
-    def canonical(document: Document) -> None:
-        status = document.metadata.get("status")
-        canon_status = document.metadata.get("canon_status")
-        if canon_status is not None and canon_status != "canonical":
-            raise WorkspaceError(f"{document.path}: noncanonical reference is blocked")
-        if status is None:
-            warnings.append(f"{document.path}: untagged reference requires author review")
-        elif status != "canon":
-            raise WorkspaceError(f"{document.path}: reference status must be canon")
-
     def add(path: str, group: str) -> None:
-        # Resolve and validate before deduplication: no aliases or unsafe spellings.
         document = workspace.read(path)
-        timeline(document)
+        _check_timeline(workspace, document, boundary)
         if path not in seen:
             seen.add(path)
             groups[group].append(document)
@@ -101,36 +143,9 @@ def build_context(
             raise WorkspaceError("Selected model profile must be approved")
         add(model_profile, "directives")
 
-    for path in path_list(chapter, "context", required=True):
-        document = workspace.read(path)
-        parts = path.split("/")
-        if parts[0] == "bible" or path == "memory/shared.md":
-            if path not in seen:
-                canonical(document)
-            add(path, "references")
-        elif len(parts) == 3 and parts[0] == "chapters":
-            reference_id, filename = parts[1:]
-            if reference_id not in workspace.chapters:
-                raise WorkspaceError(f"{path}: chapter is not in chapter_order")
-            if filename == "notes.md" and reference_id == chapter_id:
-                required_text(document, "status")
-                add(path, "chapter_context")
-            elif filename in {"manuscript.md", "original.md"}:
-                if workspace.order.index(reference_id) > boundary:
-                    raise WorkspaceError(f"{path}: only earlier timeline chapters are eligible")
-                referenced_chapter = workspace.chapters[reference_id]
-                if referenced_chapter.metadata["canon_status"] != "canonical":
-                    raise WorkspaceError(f"{path}: noncanonical chapter is blocked")
-                if filename == "original.md":
-                    # Historical drafts need explicit selection AND explicit canon approval.
-                    if document.metadata.get("status") != "canon":
-                        raise WorkspaceError(f"{path}: original must be explicitly marked canon")
-                    canonical(document)
-                add(path, "chapter_context")
-            else:
-                raise WorkspaceError(f"{path}: only earlier manuscripts/originals or target notes are supported")
-        else:
-            raise WorkspaceError(f"{path}: unsupported context source")
+    groups["references"], groups["chapter_context"], warnings = select_chapter_context(
+        workspace, chapter_id, path_list(chapter, "context", required=True),
+    )
 
     outline = workspace.read(f"chapters/{chapter_id}/outline.md")
     if required_text(outline, "status") != "approved" or not outline.body.strip():

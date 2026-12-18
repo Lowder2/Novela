@@ -84,6 +84,77 @@ def generate(port):
     return events[-1][1]["run_id"], draft["request_preview"]
 
 
+def test_save_chapter_preserves_other_metadata_and_updates_preview(api, workspace):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    path = f"/api/chapters/{CHAPTER}"
+    headers = {"X-Novela-Workspace": "1"}
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    manuscript.write_bytes(
+        b"\xef\xbb\xbf---\r\nid: lantern\r\ntitle: A Lantern\r\nstatus: draft\r\ncanon_status: canonical\r\n"
+        b"context:\r\n- bible/locations/harbor.md\r\n# Author metadata\r\ncustom: {edition: 2}\r\n---\r\nOriginal.\r\n"
+    )
+    original = manuscript.read_bytes()
+    first = request(port, path)[1]["manuscript"]
+    old_preview = preview(port)
+    prose_edit = {"sha256": first["sha256"], "body": "Mira saw a light.\r\n"}
+    assert request(port, path, prose_edit, method="PUT")[0] == 409
+    assert request(port, path, prose_edit, method="PUT", headers={**headers, "Origin": "http://elsewhere.local"})[0] == 403
+    assert request(port, path, prose_edit, method="PUT", headers={**headers, "Content-Type": "text/plain"})[0] == 415
+    status, saved, _ = request(port, path, prose_edit, method="PUT", headers=headers)
+    assert status == 200
+    assert manuscript.read_bytes() == original.replace(b"Original.\r\n", b"Mira saw a light.\r\n")
+
+    edit = {"sha256": saved["manuscript"]["sha256"], "context": ["bible/characters/mira.md", "bible/locations/harbor.md"]}
+    status, saved, _ = request(port, path, edit, method="PUT", headers=headers)
+    assert status == 200
+    assert saved["manuscript"]["metadata"] == {**first["metadata"], "context": edit["context"]}
+    assert manuscript.read_bytes() == original.replace(
+        b"- bible/locations/harbor.md", b"  [bible/characters/mira.md, bible/locations/harbor.md]",
+    ).replace(b"Original.\r\n", b"Mira saw a light.\r\n")
+    assert request(port, path, edit, method="PUT", headers=headers)[0] == 409
+    status, stream, _ = request(port, "/api/generations", {"approval_id": old_preview["approval_id"]})
+    assert status == 200 and stream_events(stream)[0][0] == "error"
+    assert [source["path"] for source in preview(port)["manifest"] if source["section"] == "references"] == edit["context"]
+    assert not provider.requests
+    edit = {"sha256": saved["manuscript"]["sha256"], "context": [], "body": ""}
+    status, cleared, _ = request(port, path, edit, method="PUT", headers=headers)
+    assert status == 200
+    assert cleared["manuscript"]["metadata"]["context"] == []
+    assert cleared["manuscript"]["body"] == ""
+    assert b"# Author metadata\r\ncustom: {edition: 2}\r\n" in manuscript.read_bytes()
+
+
+@pytest.mark.parametrize("context", [["../outside.md"], ["bible/lore/later-discovery.md"], ["bible/missing.md"]])
+def test_save_chapter_rejects_invalid_context_without_partial_write(api, workspace, context):
+    port, _ = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    path = f"/api/chapters/{CHAPTER}"
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    original = manuscript.read_bytes()
+    chapter = request(port, path)[1]["manuscript"]
+    edit = {"sha256": chapter["sha256"], "body": "New prose.", "context": context}
+    assert request(port, path, edit, method="PUT", headers={"X-Novela-Workspace": "1"})[0] == 422
+    assert manuscript.read_bytes() == original
+
+
+def test_save_chapter_rejects_locked_and_stale_workspace(api, workspace):
+    port, _ = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    path = f"/api/chapters/{CHAPTER}"
+    relative = f"chapters/{CHAPTER}/manuscript.md"
+    update_metadata(workspace, relative, status=" Locked ")
+    base = request(port, path)[1]["manuscript"]
+    headers = {"X-Novela-Workspace": "1"}
+    edit = {"sha256": base["sha256"], "body": "New prose."}
+    status, error, _ = request(port, path, edit, method="PUT", headers=headers)
+    assert status == 409 and "locked" in error["detail"]
+    request(port, "/api/workspaces", {"workspace_id": "2"})
+    status, error, _ = request(port, path, edit, method="PUT", headers=headers)
+    assert status == 409 and "workspace changed" in error["detail"]
+    assert request(port, path)[1]["manuscript"]["body"] != edit["body"]
+
+
 def test_workspace_to_accepted_draft_through_http(api, workspace):
     port, provider = api
     assert request(port, "/api/project")[0] == 409

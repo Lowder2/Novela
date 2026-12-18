@@ -126,7 +126,9 @@ npm --prefix frontend ci
 npm --prefix frontend run dev
 ```
 
-Open [Novela on loopback](http://127.0.0.1:5173). Vite forwards the app's API requests to FastAPI on port 8001. Choose a workspace and chapter, then enter an exact model ID or use **Refresh models**. **Preview request** works offline and shows the ordered context sources and full outbound JSON. **Approve and generate** sends the request to the configured provider. Use **Compare** to review the candidate next to the manuscript, then **Accept into manuscript** to replace the text and preserve its previous version. **Stop stream** closes the local stream on a best-effort basis. Use **Reload candidate** to check the saved status of a run already shown in the view.
+Open [Novela on loopback](http://127.0.0.1:5173). Vite forwards the app's API requests to FastAPI on port 8001. Choose a workspace and chapter. In **Manuscript**, use **Edit chapter** to change the Markdown and enter one workspace-relative context path per line. **Save chapter** updates the manuscript and its context selection. Locked chapters are read-only.
+
+Enter an exact model ID or use **Refresh models**. **Preview request** works offline and shows the ordered context sources and full outbound JSON. **Approve and generate** sends the request to the configured provider. Use **Compare** to review the candidate next to the manuscript, then **Accept into manuscript** to replace the text and preserve its previous version. **Stop stream** closes the local stream on a best-effort basis. Use **Reload candidate** to check the saved status of a run already shown in the view.
 
 Chapter and outline views display Markdown source. Edit the selected references in the chapter's front matter, then prepare a new preview. Keep `VENICE_API_KEY` in the backend environment. The frontend does not need a key for workspace reads or preview. Run `npm --prefix frontend run build` to type-check and bundle the frontend.
 

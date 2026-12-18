@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  api, errorMessage, streamDraft,
-  type Candidate, type Chapter, type DraftOptions, type Model, type Preview,
+  api, errorMessage, saveChapter, streamDraft,
+  type Candidate, type Chapter, type ChapterEdit, type DraftOptions, type Model, type Preview,
   type Project, type Result, type WorkspaceList,
 } from './api';
 
@@ -21,6 +21,16 @@ type Draft = {
 };
 
 type DocumentView = 'Manuscript' | 'Outline' | 'Candidate' | 'Compare';
+
+type ManuscriptEditor = { body: string; context: string };
+
+function editorValues(chapter: Chapter): ManuscriptEditor {
+  const context = chapter.manuscript.metadata.context;
+  return {
+    body: chapter.manuscript.body.replace(/\r\n?/g, '\n'),
+    context: Array.isArray(context) ? context.join('\n') : '',
+  };
+}
 
 function DraftStatus({ result }: { result: Result }) {
   const elapsed = result.finished_at
@@ -88,6 +98,7 @@ export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
   const [chapter, setChapter] = useState<Chapter | null>(null);
+  const [editor, setEditor] = useState<ManuscriptEditor | null>(null);
   const [view, setView] = useState<DocumentView>('Manuscript');
   const [options, setOptions] = useState(defaultOptions);
   const [models, setModels] = useState<Model[] | null>(null);
@@ -118,6 +129,7 @@ export default function App() {
 
   function resetChapter() {
     setChapter(null);
+    setEditor(null);
     setView('Manuscript');
     setPreview(null);
     setDraft(null);
@@ -173,6 +185,39 @@ export default function App() {
   const model = models?.find(item => item.id === options.model.trim());
   const locked = String(chapter?.manuscript.metadata.status ?? '').trim().toLowerCase() === 'locked';
   const wordCount = draft?.text.match(/\S+/gu)?.length ?? 0;
+  const editorBase = editor && chapter ? editorValues(chapter) : null;
+  const hasEdits = !!editor && !!editorBase && (editor.body !== editorBase.body || editor.context !== editorBase.context);
+
+  useEffect(() => {
+    if (!hasEdits) return;
+    function warnBeforeLeaving(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', warnBeforeLeaving);
+    return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
+  }, [hasEdits]);
+
+  function submitEdit() {
+    if (!chapter || !project || !editor || !editorBase || !hasEdits) return;
+    const edit: ChapterEdit = { sha256: chapter.manuscript.sha256 };
+    if (editor.body !== editorBase.body) {
+      const original = chapter.manuscript.body;
+      edit.body = original.includes('\r\n') && !original.replaceAll('\r\n', '').includes('\n')
+        ? editor.body.replaceAll('\n', '\r\n') : editor.body;
+    }
+    if (editor.context !== editorBase.context) {
+      edit.context = editor.context.split('\n').filter(path => path !== '');
+    }
+    void perform('Saving chapter…', async () => {
+      setChapter(await saveChapter(chapterId, edit, project.workspace_id));
+      setEditor(null);
+      setPreview(null);
+      setDraft(null);
+      setAccepted(false);
+      setNotice('Chapter saved. Preview a new request to review the saved context.');
+    });
+  }
 
   function prepare() {
     void perform('Preparing preview…', async () => {
@@ -256,7 +301,7 @@ export default function App() {
         <a className="brand" href="/" aria-label="Novela home">Novela<span>.</span></a>
         <div className="workspace-picker">
           <label htmlFor="workspace">Workspace</label>
-          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !workspaces.length}
+          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || !workspaces.length}
             onChange={event => {
               const id = event.target.value;
               void perform('Opening workspace…', async () => {
@@ -293,7 +338,7 @@ export default function App() {
             <nav aria-label="Chapters">
               {project.chapters.map(item => (
                 <button key={item.id} aria-current={chapterId === item.id ? 'true' : undefined}
-                  disabled={!!busy} onClick={() => void perform('Loading chapter…', () => loadChapter(item.id, project.workspace_id))}>
+                  disabled={!!busy || !!editor} onClick={() => void perform('Loading chapter…', () => loadChapter(item.id, project.workspace_id))}>
                   <span>{item.title}</span>
                   <small>{item.status}{item.canon_status === 'noncanonical' ? ' · noncanonical' : ''}</small>
                 </button>
@@ -309,12 +354,40 @@ export default function App() {
             <nav className="document-nav" aria-label="Chapter views">
               {views.map(item => (
                 <button key={item} aria-pressed={item === view}
-                  disabled={item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter}
+                  disabled={!!editor || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
                   onClick={() => setView(item)}>{item}</button>
               ))}
             </nav>
 
-            {view === 'Manuscript' && <pre className="prose">{chapter?.manuscript.body || 'The manuscript is empty.'}</pre>}
+            {view === 'Manuscript' && (editor ? (
+              <form className="chapter-editor" onSubmit={event => { event.preventDefault(); submitEdit(); }}>
+                <fieldset disabled={!!busy}>
+                  <label htmlFor="manuscript-edit">Manuscript Markdown</label>
+                  <textarea id="manuscript-edit" rows={15} value={editor.body}
+                    onChange={event => setEditor({ ...editor, body: event.target.value })} />
+                  <label htmlFor="context-edit">Context paths</label>
+                  <p id="context-help" className="hint">Enter one workspace-relative Markdown path per line, in the order you want it used within each section.</p>
+                  <textarea id="context-edit" rows={6} spellCheck={false} aria-describedby="context-help" value={editor.context}
+                    onChange={event => setEditor({ ...editor, context: event.target.value })} />
+                  <div className="actions">
+                    <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
+                    <button type="button" onClick={() => { setEditor(null); setError(''); }}>
+                      {hasEdits ? 'Discard edits' : 'Cancel editing'}
+                    </button>
+                  </div>
+                </fieldset>
+              </form>
+            ) : (
+              <>
+                {chapter && !locked && <button disabled={!!busy} onClick={() => {
+                  setEditor(editorValues(chapter));
+                  setPreview(null);
+                  setNotice('');
+                  setError('');
+                }}>Edit chapter</button>}
+                <pre className="prose">{chapter?.manuscript.body || 'The manuscript is empty.'}</pre>
+              </>
+            ))}
             {view === 'Outline' && <pre className="prose">{chapter?.outline.body || 'The outline is empty.'}</pre>}
             {view === 'Candidate' && <pre className="prose">{draft?.text || 'Candidate prose will appear here.'}</pre>}
             {view === 'Compare' && (
@@ -346,7 +419,7 @@ export default function App() {
             {chapter ? (
               <>
                 <form onSubmit={event => { event.preventDefault(); prepare(); }}>
-                  <fieldset disabled={!!busy}>
+                  <fieldset disabled={!!busy || !!editor}>
                     <label htmlFor="model">Model ID</label>
                     <input id="model" required list="models" value={options.model} autoComplete="off"
                       onChange={event => changeOption('model', event.target.value)} />
@@ -384,7 +457,7 @@ export default function App() {
                 {preview ? <RequestPreview preview={preview} /> : (
                   <details className="context">
                     <summary>Chapter context</summary>
-                    <p className="hint">References come from chapter metadata. The preview also lists included directives and the approved outline.</p>
+                    <p className="hint">The request preview also lists included directives and the approved outline.</p>
                     {Array.isArray(context) && context.length > 0 && (
                       <ul className="sources">{context.map((source, index) => <li key={index}>{String(source)}</li>)}</ul>
                     )}
