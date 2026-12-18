@@ -335,6 +335,8 @@ def test_author_can_insert_reorder_lock_and_create_documents(api, workspace):
 
     route = f"/api/chapters/{new_id}"
     chapter = request(port, route, headers=headers)[1]
+    assert chapter["outline"] is None
+    assert not (workspace / "chapters" / new_id / "outline.md").exists()
     raw = (workspace / "chapters" / new_id / "manuscript.md").read_bytes()
     change = {"sha256": chapter["manuscript"]["sha256"], "status": "locked", "body": "Snow fell."}
     status, locked, _ = request(port, route, change, method="PUT", headers=headers)
@@ -358,6 +360,7 @@ def test_created_workspaces_are_discovered_on_restart(tmp_path):
     assert Workspace(root).project.metadata["title"] == "A new novel"
     assert Workspace(root).order == ["ch-001"]
     assert Workspace(root).draft_mode == "quick"
+    assert not (root / "chapters" / "ch-001" / "outline.md").exists()
     app = create_app([], workspace_home=tmp_path, provider=MockVenice())
     listing = next(route.endpoint for route in app.routes if route.path == "/api/workspaces" and "GET" in route.methods)
     assert listing()["workspaces"] == [{"id": root.name, "name": "A new novel"}]
@@ -420,6 +423,59 @@ def test_quick_draft_preview_budget_and_review_without_outline(api, workspace):
     assert manuscript.read_bytes() == unlocked
     assert request(port, f"/api/generations/{new_run['run_id']}/accept", {}, headers=headers)[0] == 200
     assert request(port, path, headers=headers)[1]["manuscript"]["body"] == review["candidate"]
+
+
+def test_legacy_outline_can_be_viewed_and_legacy_requests_keep_approved_constraints(api, workspace):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    outline_path = f"chapters/{CHAPTER}/outline.md"
+    outline_file = workspace / outline_path
+    original = outline_file.read_bytes()
+    listing = request(port, f"/api/documents?chapter_id={CHAPTER}", headers=headers)[1]
+    assert any(entry["path"] == outline_path and entry["editable"] for entry in listing["documents"])
+    document = request(port, f"/api/documents/{outline_path}", headers=headers)[1]
+    assert document["markdown"].encode("utf-8") == original
+
+    route = "/api/context/preview"
+    options = {"chapter_id": CHAPTER, "model": MODEL, "instruction": "Start at dusk."}
+    for compatibility in ({}, {"draft_mode": "structured"}):
+        status, preview, _ = request(port, route, options | compatibility, headers=headers)
+        assert status == 200 and preview["draft_mode"] == "structured"
+        user_message = preview["request_preview"]["messages"][-1]["content"]
+        assignment = json.loads(user_message.split("\n\nFinal assignment:\n")[-1])
+        assert assignment["scene_outcome"].startswith("Mira and Oren restore the lamp")
+        assert "Mira cannot swim." in assignment["fixed_facts"]
+        assert any("Legacy Structured Draft" in warning for warning in preview["warnings"])
+
+    status, preview, _ = request(port, route, options | {"draft_mode": "quick"}, headers=headers)
+    assert status == 200 and preview["draft_mode"] == "quick"
+    assert outline_path not in preview["source_hashes"]
+    assert "Mira cannot swim." not in preview["request_preview"]["messages"][-1]["content"]
+    assert outline_file.read_bytes() == original
+    assert provider.requests == []
+
+
+def test_invalid_legacy_outline_does_not_block_the_writing_panel(api, workspace):
+    port, _ = api
+    outline_path = f"chapters/{CHAPTER}/outline.md"
+    outline_file = workspace / outline_path
+    original = b"---\nstatus: [\n---\nOptional notes.\n"
+    outline_file.write_bytes(original)
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    chapter_route = f"/api/chapters/{CHAPTER}"
+    status, chapter, _ = request(port, chapter_route, headers=headers)
+    assert status == 200 and chapter["outline"] is None and outline_path in chapter["outline_issue"]
+    edit = {"sha256": chapter["manuscript"]["sha256"], "body": "The lamp came on."}
+    status, saved, _ = request(port, chapter_route, edit, method="PUT", headers=headers)
+    assert status == 200 and saved["manuscript"]["body"] == edit["body"]
+
+    options = {"chapter_id": CHAPTER, "model": MODEL, "instruction": "Start after the lamp comes on."}
+    route = "/api/context/preview"
+    assert request(port, route, options, headers=headers)[0] == 422
+    assert request(port, route, options | {"draft_mode": "quick"}, headers=headers)[0] == 200
+    assert outline_file.read_bytes() == original
 
 
 def test_missing_outline_can_be_created_for_structured_draft(api, workspace):

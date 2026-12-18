@@ -19,7 +19,7 @@ from starlette.staticfiles import StaticFiles
 
 from .context import select_chapter_context
 from .generation import DraftGeneration, GenerationError
-from .metadata import WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
+from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
 from .venice import VeniceProvider
 from .workspace import DraftMode, Workspace, create_workspace, replace_file
@@ -34,7 +34,7 @@ class PreviewDraft(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     chapter_id: str
     model: str
-    instruction: str = "Draft the chapter from its approved outline."
+    instruction: str | None = None
     target_words: int = Field(default=1000, gt=0)
     model_profile: str | None = None
     max_completion_tokens: int = Field(default=2048, gt=0)
@@ -354,6 +354,13 @@ def create_app(
             workspace.update_project({"shared_directives": paths})
             return {"paths": paths}
 
+    def chapter_payload(workspace: Workspace, chapter_id: str, manuscript: Document) -> dict:
+        try:
+            outline = workspace.read_outline(chapter_id)
+        except WorkspaceError as error:
+            return {"manuscript": manuscript, "outline": None, "outline_issue": str(error)}
+        return {"manuscript": manuscript, "outline": outline}
+
     @app.get("/api/chapters/{chapter_id}")
     def get_chapter(chapter_id: str, request: Request):
         with guard:
@@ -362,8 +369,7 @@ def create_app(
             chapter = workspace.chapters.get(chapter_id)
             if chapter is None:
                 raise HTTPException(404, "Chapter not found.")
-            outline = workspace.read_outline(chapter_id)
-            return {"manuscript": chapter, "outline": outline}
+            return chapter_payload(workspace, chapter_id, chapter)
 
     @app.put("/api/chapters/{chapter_id}")
     def save_chapter(chapter_id: str, edit: EditChapter, request: Request):
@@ -407,9 +413,9 @@ def create_app(
                 else:
                     replace_file(snapshot, original)
                 replace_file(target, updated)
-            return {"manuscript": saved, "outline": workspace.read_outline(chapter_id)}
+            return chapter_payload(workspace, chapter_id, saved)
 
-    @app.put("/api/chapters/{chapter_id}/outline")
+    @app.put("/api/chapters/{chapter_id}/outline", deprecated=True)
     def save_outline(chapter_id: str, edit: EditOutline, request: Request):
         with guard:
             workspace = writable_workspace(request)
@@ -472,7 +478,7 @@ def create_app(
                 if chapter.metadata["status"].strip().casefold() == "locked":
                     raise HTTPException(409, "The chapter is locked.")
                 if parts[2] == "outline.md":
-                    raise WorkspaceError("Use the existing outline for this chapter.")
+                    raise WorkspaceError("Create notes.md for new chapter notes. Existing outlines can be edited from Workspace files.")
                 status = "historical" if parts[2] == "original.md" else "planned"
             else:
                 status = "draft"

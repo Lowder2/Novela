@@ -3,25 +3,17 @@ import Markdown from 'react-markdown';
 import novelaLogo from './assets/novela-logo.svg';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
-  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftMode, type DraftOptions, type Operation, type Model, type Preview,
+  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
 } from './api';
 
 const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
   operation: 'draft',
-  draft_mode: 'structured',
   model: '',
-  instruction: 'Draft the chapter from its approved outline.',
+  instruction: '',
   target_words: 1000,
   model_profile: '',
 };
-
-function defaultInstruction(mode: DraftMode, operation: Operation) {
-  if (mode === 'quick') return '';
-  if (operation === 'continue') return 'Continue the manuscript from its ending.';
-  if (operation === 'revise') return 'Revise the selected passage while preserving its events.';
-  return defaultOptions.instruction;
-}
 
 type Draft = {
   runId: string;
@@ -30,7 +22,7 @@ type Draft = {
   result: Result | null;
 };
 
-type DocumentView = 'Manuscript' | 'Outline' | 'Candidate' | 'Compare';
+type DocumentView = 'Manuscript' | 'Candidate' | 'Compare';
 
 type ManuscriptEditor = { body: string; context: string; title: string; canon: string };
 
@@ -52,6 +44,22 @@ function editorValues(chapter: Chapter): ManuscriptEditor {
     body: chapter.manuscript.body.replace(/\r\n?/g, '\n'),
     context: Array.isArray(context) ? context.join('\n') : '',
   };
+}
+
+function legacyOutlineInstruction(outline: Document | null | undefined) {
+  if (!outline) return '';
+  const { scene_outcome: outcome, fixed_facts: facts } = outline.metadata;
+  const parts = [outline.body.trim() ? outline.body : ''];
+  if (typeof outcome === 'string' && outcome.trim()) parts.push('Scene outcome: ' + outcome);
+  if (Array.isArray(facts)) {
+    const lines = facts.filter((fact): fact is string => typeof fact === 'string' && !!fact.trim());
+    if (lines.length) parts.push('Fixed facts:\n' + lines.map(fact => '- ' + fact).join('\n'));
+  }
+  return parts.filter(Boolean).join('\n\n');
+}
+
+function draftingUpdateKey(projectId: string) {
+  return 'novela:drafting-update:' + projectId;
 }
 
 function DraftStatus({ result }: { result: Result }) {
@@ -86,7 +94,6 @@ function RequestPreview({ preview }: { preview: Preview }) {
   return (
     <div className="preview">
       <h3>Request preview</h3>
-      <p className="hint">{preview.draft_mode === 'quick' ? 'Quick Draft' : 'Structured Draft'}</p>
       <dl className="budget">
         <div><dt>Input estimate</dt><dd>{budget.estimated_input_tokens.toLocaleString()}</dd></div>
         <div><dt>Reserved output</dt><dd>{budget.reserved_completion_tokens.toLocaleString()}</dd></div>
@@ -145,7 +152,8 @@ export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
   const [chapter, setChapter] = useState<Chapter | null>(null);
-  const [outlineEdit, setOutlineEdit] = useState<{ body: string; outcome: string; facts: string; approved: boolean } | null>(null);
+  const [showOutlineInstruction, setShowOutlineInstruction] = useState(false);
+  const [showDraftingUpdate, setShowDraftingUpdate] = useState(false);
   const [files, setFiles] = useState<LibraryEntry[]>([]);
   const [file, setFile] = useState<LibraryDocument | null>(null);
   const [fileEdit, setFileEdit] = useState<string | null>(null);
@@ -187,20 +195,20 @@ export default function App() {
     }
   }
 
-  async function copyManuscript(body: string) {
+  async function copyAll(body: string, label: 'Manuscript' | 'Candidate') {
     try {
       await navigator.clipboard.writeText(body);
       setError('');
-      setNotice('Manuscript copied.');
+      setNotice(label + ' copied.');
     } catch {
       setNotice('');
-      setError('Could not copy the manuscript. Check your browser’s clipboard permissions.');
+      setError('Could not copy the text. Check your browser’s clipboard permissions.');
     }
   }
 
   function resetChapter() {
     setChapter(null);
-    setOutlineEdit(null);
+    setShowOutlineInstruction(false);
     setFiles([]);
     setRuns([]);
     setSelection(null);
@@ -243,8 +251,14 @@ export default function App() {
     if (next.workspace_id !== expectedId) throw new Error('The active workspace changed. Reload the workspace list.');
     if (project?.workspace_id !== next.workspace_id) {
       setOptions(previous => ({
-        ...previous, operation: 'draft', draft_mode: next.draft_mode, instruction: defaultInstruction(next.draft_mode, 'draft'),
+        ...previous, operation: 'draft', instruction: '',
       }));
+      setShowDraftingUpdate(next.draft_mode === 'structured');
+      try {
+        if (localStorage.getItem(draftingUpdateKey(next.id))) setShowDraftingUpdate(false);
+      } catch {
+        // The explanation still works when browser storage is unavailable.
+      }
     }
     setProject(next);
     if (next.chapters[0]) await loadChapter(preferredId ?? next.chapters[0].id, expectedId);
@@ -355,17 +369,6 @@ export default function App() {
     setError('');
   }
 
-  function changeDraftSetup(draftMode: DraftMode, operation: Operation) {
-    setOptions(previous => ({
-      ...previous, draft_mode: draftMode, operation,
-      instruction: previous.instruction === defaultInstruction(previous.draft_mode, previous.operation)
-        ? defaultInstruction(draftMode, operation) : previous.instruction,
-    }));
-    setPreview(null);
-    setNotice('');
-    setError('');
-  }
-
   async function refreshModels(workspaceId: string) {
     const request = ++catalogRequest.current;
     setCatalogLoading(true);
@@ -398,14 +401,14 @@ export default function App() {
     || editor.title !== editorBase.title || editor.canon !== editorBase.canon);
 
   useEffect(() => {
-    if (!hasEdits && fileEdit === null && !outlineEdit) return;
+    if (!hasEdits && fileEdit === null) return;
     function warnBeforeLeaving(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = '';
     }
     window.addEventListener('beforeunload', warnBeforeLeaving);
     return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
-  }, [hasEdits, fileEdit, outlineEdit]);
+  }, [hasEdits, fileEdit]);
 
   function openFile(path: string) {
     if (!project) return;
@@ -428,23 +431,6 @@ export default function App() {
       ]);
       setChapter(updated);
       setNotice('Document saved.');
-    });
-  }
-
-  function saveOutline() {
-    if (!chapter || !outlineEdit || !project) return;
-    const original = chapter.outline?.body ?? '';
-    const body = original.includes('\r\n') && !original.replaceAll('\r\n', '').includes('\n')
-      ? outlineEdit.body.replaceAll('\n', '\r\n') : outlineEdit.body;
-    void perform('Saving outline…', async () => {
-      const outline = await put<Document>('/chapters/' + encodeURIComponent(chapterId) + '/outline', {
-        sha256: chapter.outline?.sha256 ?? null, body, status: outlineEdit.approved ? 'approved' : 'planned',
-        scene_outcome: outlineEdit.outcome, fixed_facts: outlineEdit.facts.split('\n').filter(line => line.trim()),
-      }, project.workspace_id);
-      setChapter({ ...chapter, outline });
-      setOutlineEdit(null);
-      setPreview(null);
-      setNotice('Outline saved.');
     });
   }
 
@@ -488,6 +474,7 @@ export default function App() {
       setPreview(null);
       setPreview(await api<Preview>('/context/preview', {
         ...options,
+        draft_mode: 'quick',
         max_completion_tokens: outputLimitOverride ? Number(outputLimitOverride) : automaticOutputLimit,
         chapter_id: chapterId,
         manuscript_sha256: chapter?.manuscript.sha256,
@@ -594,7 +581,8 @@ export default function App() {
   const chapterPosition = project?.chapters.findIndex(item => item.id === chapterId) ?? -1;
   const context = chapter?.manuscript.metadata.context;
   const canAccept = draft?.result?.status === 'completed' && wordCount > 0 && !locked && !accepted && !draft?.result?.rejected_at && !!chapter;
-  const views: DocumentView[] = ['Manuscript', 'Outline', 'Candidate', 'Compare'];
+  const views: DocumentView[] = ['Manuscript', 'Candidate', 'Compare'];
+  const outlineInstruction = legacyOutlineInstruction(chapter?.outline);
 
   return (
     <>
@@ -604,7 +592,7 @@ export default function App() {
         </a>
         <div className="workspace-picker">
           <label htmlFor="workspace">Workspace</label>
-          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null || !workspaces.length}
+          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || fileEdit !== null || !workspaces.length}
             onChange={event => {
               const id = event.target.value;
               void perform('Opening workspace…', async () => {
@@ -617,7 +605,7 @@ export default function App() {
           </select>
         </div>
         {canCreate && <button className="new-workspace" type="button" onClick={showWorkspaceDialog}
-          disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>New workspace</button>}
+          disabled={!!busy || !!editor || fileEdit !== null}>New workspace</button>}
       </header>
 
       {canCreate && <dialog className="workspace-dialog" ref={workspaceDialog} aria-labelledby="workspace-dialog-title"
@@ -671,7 +659,7 @@ export default function App() {
             <details className="optional">
               <summary>Manage chapters</summary>
               <form onSubmit={event => { event.preventDefault(); insertChapter(); }}>
-                <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
                   <label htmlFor="new-chapter-title">Chapter title</label>
                   <input id="new-chapter-title" required maxLength={240} value={chapterTitle}
                     onChange={event => setChapterTitle(event.target.value)} />
@@ -685,7 +673,7 @@ export default function App() {
             </details>
             <nav aria-label="Workspace files">
               <FileGroups entries={files.filter(entry => entry.editable)} render={entry => (
-                <button disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}
+                <button disabled={!!busy || !!editor || fileEdit !== null}
                   aria-current={file?.path === entry.path ? 'true' : undefined}
                   onClick={() => openFile(entry.path)}>{entry.path}</button>
               )} />
@@ -693,7 +681,7 @@ export default function App() {
             <details className="optional">
               <summary>New document</summary>
               <form onSubmit={event => { event.preventDefault(); newDocument(); }}>
-                <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
                   <label htmlFor="new-document-path">Workspace-relative Markdown path</label>
                   <input id="new-document-path" required placeholder="bible/lore/new-note.md"
                     value={documentPath} onChange={event => setDocumentPath(event.target.value)} />
@@ -703,7 +691,7 @@ export default function App() {
             </details>
             <details className="optional">
               <summary>Shared writing directives</summary>
-              <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+              <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
                 {[...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
                   .map(path => <label className="context-choice" key={path}>
                     <input type="checkbox" checked={project.shared_directives.includes(path)}
@@ -748,7 +736,7 @@ export default function App() {
             <nav className="document-nav" aria-label="Chapter views">
               {views.map(item => (
                 <button key={item} aria-pressed={item === view}
-                  disabled={!!editor || !!outlineEdit || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
+                  disabled={!!editor || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
                   onClick={() => setView(item)}>{item}</button>
               ))}
             </nav>
@@ -790,8 +778,8 @@ export default function App() {
                   </details>
                   <div className="actions">
                     <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
-                    <button type="button" disabled={!editor.body} onClick={() => void copyManuscript(editor.body)}>
-                      Copy manuscript
+                    <button type="button" disabled={!editor.body} aria-label="Copy all manuscript text" onClick={() => void copyAll(editor.body, 'Manuscript')}>
+                      Copy all
                     </button>
                     <button type="button" onClick={() => { setEditor(null); setError(''); }}>
                       {hasEdits ? 'Discard edits' : 'Cancel editing'}
@@ -810,7 +798,8 @@ export default function App() {
                   }}>Edit chapter</button>}
                   <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>
                   <button disabled={!chapter.manuscript.body}
-                    onClick={() => void copyManuscript(chapter.manuscript.body)}>Copy manuscript</button>
+                    aria-label="Copy all manuscript text"
+                    onClick={() => void copyAll(chapter.manuscript.body, 'Manuscript')}>Copy all</button>
                 </div>}
                 {options.operation === 'revise' && chapter ? (
                   <>
@@ -830,41 +819,6 @@ export default function App() {
                 ) : <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." />}
               </>
             ))}
-            {view === 'Outline' && chapter && (outlineEdit ? (
-              <form className="chapter-editor" onSubmit={event => { event.preventDefault(); saveOutline(); }}>
-                <fieldset disabled={!!busy}>
-                  <label htmlFor="outline-body">Outline Markdown</label>
-                  <textarea id="outline-body" rows={12} value={outlineEdit.body}
-                    onChange={event => setOutlineEdit({ ...outlineEdit, body: event.target.value })} />
-                  <label htmlFor="scene-outcome">Scene outcome</label>
-                  <input id="scene-outcome" value={outlineEdit.outcome}
-                    onChange={event => setOutlineEdit({ ...outlineEdit, outcome: event.target.value })} />
-                  <label htmlFor="fixed-facts">Fixed facts, one per line</label>
-                  <textarea id="fixed-facts" rows={4} value={outlineEdit.facts}
-                    onChange={event => setOutlineEdit({ ...outlineEdit, facts: event.target.value })} />
-                  <label className="context-choice">
-                    <input type="checkbox" checked={outlineEdit.approved}
-                      onChange={event => setOutlineEdit({ ...outlineEdit, approved: event.target.checked })} />
-                    Approve outline for generation
-                  </label>
-                  <div className="actions">
-                    <button type="submit" className="primary">Save outline</button>
-                    <button type="button" onClick={() => setOutlineEdit(null)}>Discard edits</button>
-                  </div>
-                </fieldset>
-              </form>
-            ) : <>
-              {!locked && <button disabled={!!busy} onClick={() => {
-                const body = chapter.outline?.body ?? '';
-                const metadata = chapter.outline?.metadata ?? {};
-                setOutlineEdit({ body: body.replace(/\r\n?/g, '\n'), outcome: String(metadata.scene_outcome ?? ''),
-                  facts: Array.isArray(metadata.fixed_facts) ? metadata.fixed_facts.join('\n') : '',
-                  approved: metadata.status === 'approved' });
-                setPreview(null);
-              }}>{chapter.outline ? 'Edit outline' : 'Create outline'}</button>}
-              {chapter.outline && <p className="hint">{chapter.outline.metadata.status === 'approved' ? 'Approved' : 'Planned'}</p>}
-              <pre className="prose">{chapter.outline?.body || 'The outline is empty.'}</pre>
-            </>)}
             {view === 'Candidate' && (
               <label htmlFor="saved-candidates">Saved candidates
                 <select id="saved-candidates" value={draft?.runId ?? ''} disabled={!!busy}
@@ -885,7 +839,10 @@ export default function App() {
               : <MarkdownProse text={draft?.text} empty="Candidate prose will appear here." />)}
             {view === 'Compare' && (
               <div className="comparison">
-                <section><h3>Manuscript</h3><MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." /></section>
+                <section><h3>Manuscript</h3>
+                  <button disabled={!chapter?.manuscript.body} aria-label="Copy all manuscript text"
+                    onClick={() => { if (chapter) void copyAll(chapter.manuscript.body, 'Manuscript'); }}>Copy all</button>
+                  <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." /></section>
                 <section><h3>Candidate</h3>{stream.current
                   ? <pre className="prose">{draft?.text || 'The candidate is empty.'}</pre>
                   : <MarkdownProse text={draft?.text} empty="The candidate is empty." />}</section>
@@ -900,6 +857,8 @@ export default function App() {
                   <p className="hint">The candidate differs from the requested length.</p>
                 )}
                 <div className="actions">
+                  <button disabled={!draft.text} aria-label="Copy all candidate text"
+                    onClick={() => void copyAll(draft.text, 'Candidate')}>Copy all</button>
                   <button disabled={!!busy} onClick={() => void perform('Reading saved candidate…',
                     () => readCandidate(draft.runId, draft.targetWords))}>Reload candidate</button>
                   <button className="primary" disabled={!!busy || !canAccept}
@@ -919,21 +878,25 @@ export default function App() {
             </details>}
             {chapter ? (
               <>
+                {showDraftingUpdate && (
+                  <div className="notice">
+                    <p>Drafting now starts with your instruction. Existing outlines are in Workspace files. If this chapter has an outline, you can choose Use as instruction to review its text and saved constraints.</p>
+                    <button type="button" onClick={() => {
+                      setShowDraftingUpdate(false);
+                      try {
+                        localStorage.setItem(draftingUpdateKey(project.id), 'seen');
+                      } catch {
+                        // Dismiss the message for this visit even if storage is unavailable.
+                      }
+                    }}>Got it</button>
+                  </div>
+                )}
                 <form onSubmit={event => { event.preventDefault(); prepare(); }}>
-                  <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
-                    <label htmlFor="draft-mode">Drafting mode</label>
-                    <select id="draft-mode" value={options.draft_mode} aria-describedby="draft-mode-help"
-                      onChange={event => changeDraftSetup(event.target.value as DraftMode, options.operation)}>
-                      <option value="quick">Quick Draft</option>
-                      <option value="structured">Structured Draft</option>
-                    </select>
-                    <p id="draft-mode-help" className="hint">{options.draft_mode === 'quick'
-                      ? 'Write from your instruction and any selected context.'
-                      : 'Use an approved outline with a scene outcome and a fixed-facts list.'}</p>
+                  <fieldset disabled={!!busy || !!editor || fileEdit !== null}>
                     <label htmlFor="operation">Writing action</label>
                     <select id="operation" value={options.operation} onChange={event => {
                       const operation = event.target.value as Operation;
-                      changeDraftSetup(options.draft_mode, operation);
+                      changeOption('operation', operation);
                       if (operation === 'revise') { setView('Manuscript'); setFile(null); }
                     }}>
                       <option value="draft">Draft chapter</option>
@@ -955,7 +918,24 @@ export default function App() {
                     {model?.offline && <p className="notice">This model is marked offline.</p>}
                     <label htmlFor="instruction">Instruction</label>
                     <textarea id="instruction" rows={8} required value={options.instruction}
+                      placeholder="Describe the scene, paste your beats, or enter prose to work from."
                       onChange={event => changeOption('instruction', event.target.value)} />
+                    {chapter.outline_issue && <p className="hint">Could not read the legacy outline. {chapter.outline_issue}</p>}
+                    {outlineInstruction && (showOutlineInstruction ? (
+                      <section className="preview" aria-label="Legacy outline instruction preview">
+                        <h3>Review replacement instruction</h3>
+                        <pre className="prose">{outlineInstruction}</pre>
+                        <div className="actions">
+                          <button type="button" onClick={() => {
+                            changeOption('instruction', outlineInstruction);
+                            setShowOutlineInstruction(false);
+                          }}>Replace instruction</button>
+                          <button type="button" onClick={() => setShowOutlineInstruction(false)}>Cancel</button>
+                        </div>
+                      </section>
+                    ) : (
+                      <button type="button" onClick={() => setShowOutlineInstruction(true)}>Use as instruction</button>
+                    ))}
                     <label htmlFor="words" className="target-words">Target words
                       <input id="words" type="number" min="1" required value={options.target_words || ''}
                         onChange={event => changeOption('target_words', Number(event.target.value))} />
@@ -988,7 +968,7 @@ export default function App() {
                 {preview && (
                   <div className="approval">
                     <p className="hint">Generation sends this request to the provider and may incur charges.</p>
-                    <button className="primary" disabled={!!busy || !!outlineEdit || fileEdit !== null || preview.budget.status === 'exceeded' || !!model?.offline}
+                    <button className="primary" disabled={!!busy || fileEdit !== null || preview.budget.status === 'exceeded' || !!model?.offline}
                       onClick={() => generate(preview, project.workspace_id)}>Approve and generate</button>
                   </div>
                 )}

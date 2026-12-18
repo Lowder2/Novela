@@ -25,10 +25,10 @@ Novela is designed around a few clear principles:
 | Area | Behavior |
 | --- | --- |
 | Workspaces | Open or create independent novel folders, with one active workspace and one generation at a time. |
-| Chapter editor | Write Markdown, edit outlines, insert and reorder chapters, and lock approved manuscripts. |
+| Chapter editor | Write Markdown, manage optional notes, insert and reorder chapters, and lock approved manuscripts. |
 | Story Bible | Maintain characters, lore, locations, relationships, and writing directives as Markdown files. |
 | Context preview | Select references, check chapter and canon eligibility, and review the ordered sources, request parameters, and estimated token usage. |
-| Drafting | Generate a new draft from an approved outline, continue a manuscript, or revise a selected passage. |
+| Drafting | Generate a new draft from a writing instruction, continue a manuscript, or revise a selected passage. |
 | Candidate review | Accept or reject generated text; preserve previous versions and reject stale replacements. |
 | Run tracking | Stream output, preserve partial drafts on failure, and record status, elapsed time, model, usage, and estimated cost when available. |
 | Providers | Start with Venice and a manually configured OpenAI-compatible endpoint through a small shared client. Custom endpoints use manually configured model capabilities. |
@@ -38,7 +38,7 @@ The MVP targets a single author working locally. It does not include autonomous 
 ## Intended writing workflow
 
 1. Open a novel folder and choose a chapter.
-2. Write or revise the outline, including required scene outcomes and canon facts.
+2. Write the instruction using prose, scene beats, or a description of what should happen.
 3. Select the relevant characters, lore, earlier chapters, and writing directives.
 4. Preview the request, model settings, context size, and estimated cost.
 5. Generate a candidate draft, continuation, or revision.
@@ -74,7 +74,6 @@ my-novel/
   chapters/
     ch-001/
       manuscript.md
-      outline.md
       notes.md
   runs/                       # Local request records and candidate drafts
 ```
@@ -88,7 +87,7 @@ The offline CLI preview requires Python 3.11 or newer. From the repository root 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e './backend[dev]'
-.\.venv\Scripts\novela.exe preview examples/sample-novel lantern
+.\.venv\Scripts\novela.exe preview examples/sample-novel lantern --draft-mode quick --instruction 'Raise the lantern when the ship approaches.'
 ```
 
 On Linux or macOS:
@@ -96,10 +95,10 @@ On Linux or macOS:
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -e './backend[dev]'
-.venv/bin/novela preview examples/sample-novel lantern
+.venv/bin/novela preview examples/sample-novel lantern --draft-mode quick --instruction 'Raise the lantern when the ship approaches.'
 ```
 
-The `dev` extra installs pytest. The CLI uses PyYAML, and `python -m app preview ...` is an alternative entry point.
+The `dev` extra installs pytest. The CLI uses PyYAML, and `python -m app preview ...` is an alternative entry point. Use `--draft-mode quick` with your instruction on older workspaces. Existing CLI commands that inherit Structured Draft or explicitly request it still include approved outline constraints and show a compatibility warning.
 
 The JSON output contains all assembled messages, an ordered file manifest, source hashes, approximate sizes, and warnings. Files are never modified. To display an author-chosen model ID and check an author-supplied capacity, add `--model YOUR_MODEL_ID --context-capacity 32768 --max-completion-tokens 2048`. The ID and capacity are not queried or verified. There is no default model or price. Select optional preferences explicitly with `--model-profile memory/model-profiles/plain-prose.md`.
 
@@ -125,9 +124,9 @@ Open [Novela on loopback](http://127.0.0.1:8001). For frontend development, run 
 
 1. Select **New workspace** or open an existing novel. Use **Manage chapters** to insert a chapter or move it in the reading order.
 2. Edit the manuscript and use **Choose chapter context** to select eligible files. **Selected paths and order** lets you adjust the order and remove missing references. The file browser opens Markdown and YAML front matter for the Story Bible, notes, originals, directives and memory. Mark directives `status: approved` before selecting them as shared writing directives.
-3. In **Outline**, enter the outcome, fixed facts and outline. Select **Approve outline for generation** and save. Lock a manuscript to protect it from edits and candidate acceptance.
-4. Choose **Draft chapter**, **Continue manuscript** or **Revise a passage**. For revision, highlight the passage in the manuscript field. Choose the exact model and select **Preview request** to inspect the sources, size and full provider payload.
-5. **Approve and generate** sends the displayed request and may incur charges. In **Compare**, review the candidate and explicitly accept or reject it. **Stop stream** requests cancellation and can wait until the provider sends data or times out. Previous runs appear under **Saved candidates**.
+3. Choose **Draft chapter**, **Continue manuscript** or **Revise a passage** and enter your instruction. For revision, highlight the passage in the manuscript field. If there is an older outline, **Use as instruction** previews its contents and constraints before you replace your current instruction.
+4. Choose the model and select **Preview request** to inspect the sources, size and full provider payload. Lock a manuscript to protect it from edits and candidate acceptance.
+5. **Approve and generate** sends the displayed request and may incur charges. In **Compare**, review the candidate and explicitly accept or reject it. **Stop stream** requests cancellation and can wait until the provider sends data or times out. Previous runs appear under **Saved candidates**. **Copy all** copies the complete Markdown from the manuscript or candidate.
 
 ### Provider configuration
 
@@ -148,7 +147,7 @@ cd backend
 
 On Linux/macOS use `../.venv/bin/python -m pytest` from the same directory. The tests use temporary copies of the fictional sample. Symlink tests skip explicitly if the host does not allow symlink creation; Windows junction tests also cover redirected directory boundaries.
 
-See [TechDoc.md](docs/TechDoc.md) for the v0.2 architecture and the Phase A schema decisions, and [Progress.md](docs/Progress.md) for actual test results and remaining work.
+See [TechDoc.md](docs/TechDoc.md) for the architecture and file contracts, and [Novela-Next-Milestones.md](docs/Novela-Next-Milestones.md) for the roadmap and verification results.
 
 The repository currently contains:
 
@@ -159,7 +158,7 @@ backend/
   pyproject.toml
 docs/
   TechDoc.md    # v0.2 baseline and Phase A schema decisions
-  Progress.md   # Implementation status and verification evidence
+  Novela-Next-Milestones.md # Roadmap and verification results
 examples/
   sample-novel/ # Fictional Markdown/YAML workspace
 frontend/       # React writing view and Vite development configuration
