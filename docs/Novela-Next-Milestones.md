@@ -41,7 +41,7 @@ Implemented locally. The writing panel uses a single instruction-led workflow. N
 - Ran a headless Chrome smoke test against the production build served by FastAPI with a mocked Venice provider. Verified the legacy migration notice, reuse preview and cancel, preserved outline bytes, creation of a blank novel, preview of pasted numbered beats, streamed generation, acceptance, complete candidate and unsaved manuscript Markdown passed to a stubbed browser clipboard, clipboard failure feedback, and layout at 390 CSS pixels.
 - The offline CLI preview, `pip check` and `git diff --check` passed. No live provider requests were made.
 
-Review the local changes for PR 1 before starting PR 2, the Story Bible milestone.
+PR 1 was merged as #10. The Story Bible milestone builds on that version.
 
 ## PR 2 · A usable Story Bible
 
@@ -59,6 +59,17 @@ Keep the Markdown body freeform. Show **Draft** and **Canon** as simple choices.
 Search titles and aliases locally. Detect possible duplicates and show matches before creating another entry. For existing files without a title, display a readable filename and let the writer add a title later. Do not bulk rewrite existing workspaces.
 
 A later revelation belongs in a separate dated entry when it would spoil an earlier scene. Marking the whole original character profile as available later would unnecessarily hide the earlier facts.
+
+### Implementation and verification
+
+Implemented locally. Authors can create and search named entries, review possible title and alias matches, edit Markdown content and choose Draft or Canon. Availability uses existing chapter IDs with titles in the editor. Chapter context and preview display entry names and retain their stable file paths. Existing Markdown remains readable through the filename fallback and advanced editor. There is no bulk migration.
+
+- Ran `.\.venv\Scripts\python.exe -m pytest -q -rs backend` on Windows. **168 passed, 2 skipped**. The two real symlink cases skipped because Windows denied symlink creation (WinError 1314). The suite covered duplicate review, draft and timeline blocking, stable references after renaming, stale edits, and preservation of existing metadata.
+- Ran TypeScript `tsc --noEmit` and Vite `build` using the VS Code Node runtime. Both passed.
+- Ran a headless Chrome smoke test against the production build served by FastAPI with a mocked Venice provider. Verified search by alias, duplicate confirmation, Draft and Canon, chapter-title availability, raw Markdown, selection by name, and a preview containing the selected entry exactly once. Checked for horizontal overflow at 390 CSS pixels.
+- The offline CLI preview, `pip check` and `git diff --check` passed. No live provider requests were made.
+
+Review the Story Bible changes before starting PR 3. Chapter recap generation and lore suggestions remain part of PR 3.
 
 ## PR 3 · System-managed chapter records
 

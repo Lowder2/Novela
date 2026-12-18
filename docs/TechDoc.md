@@ -298,7 +298,8 @@ Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WO
 | `GET /api/project`, `PUT /api/project/order`, `PUT /api/project/directives` | Read project metadata, save chapter order or select shared directives. Stable IDs and explicit timeline anchors are preserved. A new order can make old references ineligible, which the preview reports. |
 | `POST /api/chapters`, `GET/PUT /api/chapters/{id}` | Insert chapters, edit manuscripts, select context and explicitly lock or unlock a chapter. Manual manuscript saves keep content-addressed snapshots under `.novela-revisions/`. |
 | `PUT /api/chapters/{id}/outline` | Legacy endpoint for Structured Draft clients. The writing panel uses Workspace files to view or edit existing outline Markdown. |
-| `GET/POST /api/documents`, `GET/PUT /api/documents/{path}` | List available Markdown and chapter eligibility, or create, read and save author documents. Project and manuscript edits use dedicated routes. Run logs are excluded. |
+| `GET/POST /api/documents`, `GET/PUT /api/documents/{path}` | List available Markdown, chapter eligibility and Story Bible names. Create, read and save raw author documents. Run logs are excluded. |
+| `POST /api/bible`, `GET/PUT /api/bible/{path}` | Create a named entry or read and save structured fields on its existing Markdown file. Creation returns 201 with an entry or 200 with possible duplicates for author review. |
 | `GET /api/providers`, `POST /api/models/refresh` | Inspect the active provider and explicitly fetch its model catalog. Use backend environment variables to configure one compatible custom model instead of Venice. |
 | `POST /api/context/preview`, `POST /api/generations` | Prepare an offline preview and approve a one-use request. Stream persisted candidate text. |
 | `GET /api/generations`, `GET /api/generations/{id}` | List a chapter's run history or read a persisted candidate. |
@@ -316,9 +317,17 @@ The writing panel uses one workflow for Draft chapter, Continue manuscript and R
 
 The writing panel sends `draft_mode: quick` for every workspace. New workspaces also store that value in `project.md`. Older API and CLI requests can still use `structured` explicitly or inherit it from the project, including older projects that omit the field. Those requests retain the approved outline and constraints, include a compatibility warning in preview, and return a validation error when the approved outline is missing or invalid. Use `draft_mode: quick` or `--draft-mode quick` with a nonempty instruction to opt into the single workflow. The preview and saved run records retain the effective mode.
 
+### Story Bible entries
+
+New entries need a category, title and Markdown body. The backend assigns an opaque filename under `bible/characters/`, `bible/locations/`, `bible/relationships/` or `bible/lore/`. The directory defines the category. Renaming an entry changes its title field and leaves its path stable, so chapter context continues to refer to the same file. New entries start with `status: draft`. The author can promote them to `canon` and optionally set `available_after` to a chapter ID. The interface displays chapter titles for that choice.
+
+The local library searches titles and optional `aliases` lists. Creation checks matching names across the library and requires an explicit confirmation before writing a possible duplicate. Existing entries without titles display a filename-derived label. Loading the library leaves their files untouched. Structured saves preserve unknown metadata and use a file hash with atomic replacement. Clearing availability removes the corresponding key and can reformat the YAML front matter. Raw Markdown remains editable through **Advanced editing**.
+
+Authors choose named entries while editing chapter context. The saved references are still workspace-relative paths in chapter order of selection. Chapter saves and request previews apply the existing canon and timeline checks. Keep a later revelation in a separate dated entry when the earlier profile still applies. The library can be used with zero model calls.
+
 ## 7. Frontend design
 
-The writing view provides a workspace picker, chapter insertion and ordering, lock controls, full-text Markdown copying for manuscripts and candidates, and a file browser for Story Bible, directives, memory and chapter documents. The editor includes an eligibility-filtered context picker with ordered path editing for missing or stale references. The generation panel shows the exact provider payload, ordered manifest and token budget. Candidate review shows status, elapsed time, word count, available usage and known cost estimates.
+The writing view provides a workspace picker, chapter insertion and ordering, lock controls, full-text Markdown copying for manuscripts and candidates, a searchable Story Bible and a separate file browser for directives, memory and chapter documents. The context picker displays Story Bible titles and eligibility, with ordered path editing for missing or stale references. The generation panel shows the exact provider payload, ordered manifest and token budget. Candidate review shows status, elapsed time, word count, available usage and known cost estimates.
 
 The workspace layout groups the following controls.
 
