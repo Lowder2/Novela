@@ -6,6 +6,7 @@ import pytest
 
 from app import providers
 from app.context import build_context
+from app.generation import DraftGeneration
 from app.providers import OpenAIProvider, ProviderError, TextDelta, TokenUsage
 from app.venice import VeniceProvider
 
@@ -202,6 +203,30 @@ def test_explicit_zero_and_cache_write_alias_preserve_provider_usage(transport):
     provider = VeniceProvider()
     _, result = list(provider.stream_completion(provider.prepare_completion("fictional-model", MESSAGES, 40)))
     assert result.usage == TokenUsage(cache_read_tokens=0, cache_write_tokens=22)
+
+
+def test_draft_run_calls_catalog_then_sends_preview_and_redacts_metadata(workspace, transport):
+    factory, response = transport
+    response.read.return_value = json.dumps({"data": [
+        {"id": "fictional-model", "model_spec": {"availableContextTokens": 32000}},
+    ]}).encode("utf-8")
+    response.__iter__.return_value = list(sse({
+        "model": "fictional-provider-key",
+        "choices": [{"delta": {"content": "A line."}, "finish_reason": "fictional-provider-key"}],
+    }))
+    service = DraftGeneration(workspace, VeniceProvider())
+    preview = service.prepare("lantern", model="fictional-model")
+    result = service.run(preview["approval_id"])
+
+    catalog_call, stream_call = factory.return_value.request.call_args_list
+    assert catalog_call.args == ("GET", "/api/v1/models?type=text")
+    assert stream_call.args == ("POST", "/api/v1/chat/completions")
+    assert json.loads(stream_call.kwargs["body"]) == preview["request_preview"]
+    assert result["status"] == "incomplete"
+    assert result["resolved_model"] is None
+    assert result["finish_reason"] is None
+    directory = workspace / "runs" / result["run_id"]
+    assert all(b"fictional-provider-key" not in path.read_bytes() for path in directory.iterdir())
 
 
 @pytest.mark.parametrize("failure", ["disconnect", "event", "payload"])

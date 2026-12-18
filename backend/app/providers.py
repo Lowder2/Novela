@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.utils import format_datetime, parsedate_to_datetime
@@ -214,11 +214,11 @@ class OpenAIProvider:
             raise ProviderError("The provider returned an invalid model catalog.")
         return [self._catalog_entry(entry) for entry in entries]
 
-    def stream_completion(self, request: PreparedCompletion) -> Iterator[TextDelta | CompletionResult]:
+    def stream_completion(self, request: PreparedCompletion) -> Generator[TextDelta | CompletionResult, None, None]:
         if request.url != self._base_url + "/chat/completions":
             raise ProviderError("This request was prepared for a different provider endpoint.")
 
-        resolved_model = finish_reason = request_id = inference_request_id = None
+        resolved_model = finish_reason = request_id = inference_request_id = key = None
         usage = None
         error = None
         emitted_text = False
@@ -274,6 +274,10 @@ class OpenAIProvider:
             status = "incomplete" if emitted_text else "failed"
         else:
             status = "completed" if finish_reason in {None, "stop"} else "incomplete"
+        if key and resolved_model and key in resolved_model:
+            resolved_model = None
+        if key and finish_reason and key in finish_reason:
+            finish_reason = None
         yield CompletionResult(status, request.requested_model, resolved_model, finish_reason, usage,
                                request_id, inference_request_id, error)
 
