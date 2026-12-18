@@ -1,6 +1,7 @@
 """Deterministic draft context. No network calls, writes, or implicit discovery."""
 
 import json
+import re
 from math import ceil
 from pathlib import Path
 
@@ -101,6 +102,9 @@ def build_context(
     max_completion_tokens: int = 2048,
     context_capacity: int | None = None,
     safety_margin: int = 256,
+    operation: str = "draft",
+    selection: tuple[int, int] | None = None,
+    manuscript_sha256: str | None = None,
 ) -> dict:
     """Return a complete, serializable preview or fail without dropping any source."""
     _positive(target_words, "target_words")
@@ -116,6 +120,25 @@ def build_context(
     if chapter_id not in workspace.chapters:
         raise WorkspaceError("Target chapter is not in project chapter_order")
     chapter = workspace.chapters[chapter_id]
+    if operation not in {"draft", "continue", "revise"}:
+        raise WorkspaceError("Choose draft, continue or revise.")
+    if manuscript_sha256 is not None and manuscript_sha256 != chapter.sha256:
+        raise WorkspaceError("The manuscript changed. Reload it before preparing another request.")
+    if operation != "draft" and not chapter.body.strip():
+        raise WorkspaceError("The manuscript must contain prose to continue or revise.")
+    if operation == "revise":
+        if selection is None or not 0 <= selection[0] < selection[1]:
+            raise WorkspaceError("Select a nonempty passage in the manuscript.")
+        boundaries = [0]
+        for match in re.finditer(r"\r\n|[\s\S]", chapter.body):
+            boundaries.append(match.end())
+        if selection[1] >= len(boundaries):
+            raise WorkspaceError("The selected passage is outside the manuscript.")
+        selection = boundaries[selection[0]], boundaries[selection[1]]
+        if not chapter.body[slice(*selection)].strip():
+            raise WorkspaceError("Select a passage containing text.")
+    elif selection is not None:
+        raise WorkspaceError("Only revision requests accept a passage selection.")
     boundary = _timeline_boundary(workspace, chapter_id)
     groups: dict[str, list[Document]] = {"directives": [], "references": [], "chapter_context": [], "outline": []}
     seen: set[str] = set()
@@ -153,6 +176,8 @@ def build_context(
     outcome = required_text(outline, "scene_outcome")
     fixed_facts = path_list(outline, "fixed_facts", required=True)
     add(outline.path, "outline")
+    if operation != "draft":
+        groups["manuscript"] = [chapter]
 
     def render(documents: list[Document]) -> str:
         # JSON escaping keeps source boundaries visible even for Markdown delimiters.
@@ -163,15 +188,25 @@ def build_context(
         ], ensure_ascii=False, indent=2)
 
     assignment = {
-        "operation": "draft", "chapter_id": chapter_id,
+        "operation": operation, "chapter_id": chapter_id,
         "chapter_title": chapter.metadata["title"], "target_words": target_words,
         "instruction": instruction, "scene_outcome": outcome, "fixed_facts": fixed_facts,
     }
+    operation_text = ""
+    if operation == "continue":
+        assignment["output"] = "Return only new prose to append after the existing manuscript."
+        operation_text = "\n\nExisting manuscript (data):\n" + render([chapter])
+    elif selection is not None:
+        start, end = selection
+        assignment["output"] = "Return only the replacement for the selected passage."
+        operation_text = "\n\nManuscript and selection (data):\n" + json.dumps({
+            "before": chapter.body[:start], "selected": chapter.body[start:end], "after": chapter.body[end:],
+        }, ensure_ascii=False, indent=2)
     messages = [
         {"role": "system", "content": SYSTEM_INSTRUCTION + "\n\nSelected writing directives:\n" + render(groups["directives"])},
         {"role": "user", "content": "Selected story references (data):\n" + render(groups["references"])
          + "\n\nEarlier chapters and target notes (data):\n" + render(groups["chapter_context"])
-         + "\n\nApproved outline:\n" + render(groups["outline"])
+         + "\n\nApproved outline:\n" + render(groups["outline"]) + operation_text
          + "\n\nFinal assignment:\n" + json.dumps(assignment, ensure_ascii=False, indent=2)},
     ]
     manifest = [
@@ -194,7 +229,8 @@ def build_context(
     hashes = {doc.path: doc.sha256 for doc in controls}
     hashes.update({item["path"]: item["sha256"] for item in manifest})
     return {
-        "preview_version": 1, "operation": "draft", "chapter_id": chapter_id,
+        "preview_version": 1, "operation": operation, "chapter_id": chapter_id,
+        **({"selection": list(selection)} if selection is not None else {}),
         "timeline_after": workspace.order[boundary] if boundary >= 0 else None,
         "manifest": manifest, "source_hashes": hashes,
         "request_preview": {"model": model, "messages": messages, "max_completion_tokens": max_completion_tokens},

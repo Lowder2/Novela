@@ -1,10 +1,12 @@
 """Workspace validation, portable path boundaries, and atomic file replacement."""
 
+from os import walk
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
-from .metadata import Document, WorkspaceError, parse_markdown, path_list, required_text
+from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list, required_text
 
 
 def validate_id(value: str) -> str:
@@ -64,7 +66,7 @@ class Workspace:
                 if anchor not in self.order or self.order.index(anchor) >= self.order.index(chapter_id):
                     raise WorkspaceError(f"{chapter.path}: timeline_after must name an earlier chapter")
 
-    def resolve(self, relative: str) -> Path:
+    def resolve(self, relative: str, *, missing_ok: bool = False) -> Path:
         """Accept canonical POSIX Markdown paths only, including on Windows."""
         if not isinstance(relative, str) or not relative:
             raise WorkspaceError("Reference must be a nonempty relative path")
@@ -73,18 +75,19 @@ class Workspace:
         if (posix.is_absolute() or windows.drive or windows.root
                 or any(c in relative for c in '\\:*?"<>|')
                 or any(ord(c) < 32 for c in relative)
-                or any(p in {"", ".", ".."} or p.endswith((" ", ".")) for p in parts)
+                or any(p in {"", ".", ".."} or p.endswith((" ", ".")) or PureWindowsPath(p).is_reserved() for p in parts)
                 or posix.suffix != ".md"):
             raise WorkspaceError(f"Invalid workspace Markdown path: {relative!r}")
+        direct = self.root / relative
         try:
-            target = (self.root / relative).resolve(strict=True)
+            target = direct.resolve(strict=not missing_ok)
         except (OSError, RuntimeError) as exc:
             raise WorkspaceError(f"Missing or unresolvable reference: {relative}") from exc
         if not target.is_relative_to(self.root):
             raise WorkspaceError(f"Reference escapes workspace root: {relative}")
         if target != self.root / relative:
             raise WorkspaceError(f"Redirected references are not supported: {relative}")
-        if not target.is_file():
+        if (not missing_ok or target.exists()) and not target.is_file():
             raise WorkspaceError(f"Reference is not a file: {relative}")
         return target
 
@@ -97,3 +100,104 @@ class Workspace:
                 raise WorkspaceError(f"Cannot read UTF-8 Markdown: {relative}") from exc
             self.documents[relative] = parse_markdown(text, relative)
         return self.documents[relative]
+
+
+    def document_paths(self) -> list[str]:
+        """List author documents without traversing redirected directories or run storage."""
+        paths = []
+        for section in ("bible", "directives", "memory"):
+            base = self.root / section
+            if base.resolve() != base:
+                continue
+            for directory, subfolders, files in walk(base):
+                folder = Path(directory)
+                subfolders[:] = [name for name in subfolders if (folder / name).resolve() == folder / name]
+                paths.extend((folder / name).relative_to(self.root).as_posix() for name in files if name.endswith(".md"))
+        paths.extend(
+            f"chapters/{chapter_id}/{name}.md"
+            for chapter_id in self.order
+            for name in ("manuscript", "outline", "notes", "original")
+            if (self.root / "chapters" / chapter_id / f"{name}.md").exists()
+        )
+        safe_paths = []
+        for path in sorted(paths):
+            try:
+                self.resolve(path)
+            except WorkspaceError:
+                continue
+            safe_paths.append(path)
+        return safe_paths
+
+    def author_document(self, path: str, *, missing_ok: bool = False) -> Path:
+        parts = path.split("/")
+        if (len(parts) >= 2 and parts[0] in {"bible", "directives", "memory"}
+                or len(parts) == 3 and parts[0] == "chapters" and parts[1] in self.chapters
+                and parts[2] in {"outline.md", "notes.md", "original.md"}):
+            return self.resolve(path, missing_ok=missing_ok)
+        raise WorkspaceError("Select a Story Bible, directive, memory, outline, notes or original document.")
+
+
+    def save_order(self, order: list[str]) -> None:
+        if len(order) != len(self.order) or set(order) != set(self.order):
+            raise WorkspaceError("Chapter order must include every chapter once.")
+        for chapter_id, chapter in self.chapters.items():
+            anchor = chapter.metadata.get("timeline_after")
+            if anchor is not None and order.index(anchor) >= order.index(chapter_id):
+                raise WorkspaceError(f"{chapter.path}: timeline_after must still name an earlier chapter.")
+        self.update_project({"chapter_order": order})
+
+    def insert_chapter(self, title: str, position: int) -> str:
+        if not title.strip() or not 0 <= position <= len(self.order):
+            raise WorkspaceError("Provide a chapter title and a valid insertion position.")
+        chapter_id = "ch-" + uuid4().hex
+        manuscript = self.resolve(f"chapters/{chapter_id}/manuscript.md", missing_ok=True)
+        outline = manuscript.with_name("outline.md")
+        manuscript.parent.mkdir()
+        try:
+            manuscript.write_bytes(new_markdown({"id": chapter_id, "title": title.strip(), "status": "draft",
+                                                 "canon_status": "canonical", "context": []}))
+            outline.write_bytes(new_markdown({"status": "planned", "scene_outcome": "", "fixed_facts": []}))
+            order = self.order[:position] + [chapter_id] + self.order[position:]
+            self.update_project({"chapter_order": order})
+        except BaseException:
+            for file in (outline, manuscript):
+                file.unlink(missing_ok=True)
+            manuscript.parent.rmdir()
+            raise
+        return chapter_id
+
+    def update_project(self, fields: dict) -> None:
+        target = self.resolve("project.md")
+        original = target.read_bytes()
+        current = parse_markdown(original.decode("utf-8"), "project.md")
+        if current.sha256 != self.project.sha256:
+            raise WorkspaceError("Project metadata changed. Reload the workspace.")
+        replace_file(target, edit_markdown(original, current, current.body, fields))
+
+
+def create_workspace(parent: Path, title: str) -> Path:
+    if not title.strip():
+        raise WorkspaceError("Provide a workspace title.")
+    if parent.resolve(strict=True) != parent or not parent.is_dir():
+        raise WorkspaceError("The configured workspace directory is unavailable or redirected.")
+    root = parent / ("novel-" + uuid4().hex)
+    root.mkdir()
+    chapters = root / "chapters"
+    chapter = chapters / "ch-001"
+    manuscript, outline = chapter / "manuscript.md", chapter / "outline.md"
+    project = root / "project.md"
+    try:
+        chapter.mkdir(parents=True)
+        manuscript.write_bytes(new_markdown({"id": "ch-001", "title": "Chapter 1", "status": "draft",
+                                             "canon_status": "canonical", "context": []}))
+        outline.write_bytes(new_markdown({"status": "planned", "scene_outcome": "", "fixed_facts": []}))
+        replace_file(project, new_markdown({"schema_version": 1, "id": root.name, "title": title.strip(),
+                                            "chapter_order": ["ch-001"], "shared_directives": []}))
+    except BaseException:
+        for file in (project, outline, manuscript):
+            file.unlink(missing_ok=True)
+        for folder in (chapter, chapters, root):
+            if folder.exists():
+                folder.rmdir()
+        raise
+    return root

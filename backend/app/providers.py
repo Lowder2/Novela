@@ -31,6 +31,7 @@ class ModelInfo:
     context_capacity: int | None = None
     offline: bool | None = None
     metadata: dict = field(default_factory=dict, repr=False)
+    pricing_usd_per_million: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -144,7 +145,8 @@ class OpenAIProvider:
 
     def __init__(
         self, base_url: str, *, api_key_env: str | None, timeout: float = 180,
-        request_usage: bool = True,
+        request_usage: bool = True, manual_model: ModelInfo | None = None,
+        completion_token_field: Literal["max_tokens", "max_completion_tokens"] = "max_completion_tokens",
     ) -> None:
         try:
             url = urlsplit(base_url)
@@ -165,6 +167,12 @@ class OpenAIProvider:
         self._api_key_env = api_key_env
         self._timeout = timeout
         self._request_usage = request_usage
+        self._manual_model = manual_model
+        self._completion_token_field = completion_token_field
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
 
     def prepare_completion(
         self, model: str | None, messages: Sequence[Mapping[str, str]], max_completion_tokens: int,
@@ -185,7 +193,7 @@ class OpenAIProvider:
         payload = {
             "model": model,
             "messages": [dict(message) for message in messages],
-            "max_completion_tokens": max_completion_tokens,
+            self._completion_token_field: max_completion_tokens,
             "stream": True,
             **self._completion_extensions(model),
         }
@@ -204,6 +212,8 @@ class OpenAIProvider:
         return ModelInfo(id=entry["id"], metadata=entry)
 
     def list_models(self) -> list[ModelInfo]:
+        if self._manual_model is not None:
+            return [self._manual_model]
         with self._request("GET", self._models_path, accept="application/json") as (response, _):
             catalog = _json_object(response.read())
         entries = catalog.get("data")

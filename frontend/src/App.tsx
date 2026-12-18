@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  api, errorMessage, saveChapter, streamDraft,
-  type Candidate, type Chapter, type ChapterEdit, type DraftOptions, type Model, type Preview,
-  type Project, type Result, type WorkspaceList,
+  api, documentRoute, errorMessage, put, saveChapter, streamDraft,
+  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
+  type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
 } from './api';
 
 const defaultOptions: DraftOptions = {
+  operation: 'draft',
   model: '',
   instruction: 'Draft the chapter from its approved outline.',
   target_words: 1000,
@@ -16,17 +17,19 @@ const defaultOptions: DraftOptions = {
 type Draft = {
   runId: string;
   text: string;
-  targetWords: number;
+  targetWords?: number;
   result: Result | null;
 };
 
 type DocumentView = 'Manuscript' | 'Outline' | 'Candidate' | 'Compare';
 
-type ManuscriptEditor = { body: string; context: string };
+type ManuscriptEditor = { body: string; context: string; title: string; canon: string };
 
 function editorValues(chapter: Chapter): ManuscriptEditor {
   const context = chapter.manuscript.metadata.context;
   return {
+    title: String(chapter.manuscript.metadata.title ?? ''),
+    canon: String(chapter.manuscript.metadata.canon_status ?? 'canonical'),
     body: chapter.manuscript.body.replace(/\r\n?/g, '\n'),
     context: Array.isArray(context) ? context.join('\n') : '',
   };
@@ -39,7 +42,7 @@ function DraftStatus({ result }: { result: Result }) {
   return (
     <>
       <p className="run-status">
-        {result.status}{elapsed === null ? '' : ' · ' + elapsed + ' s'}
+        {result.rejected_at ? 'Rejected' : result.accepted_at ? 'Accepted' : result.status}{elapsed === null ? '' : ' · ' + elapsed + ' s'}
         {result.finish_reason ? ' · ' + result.finish_reason : ''}
       </p>
       {result.error && <p className="notice">{result.error.message}</p>}
@@ -48,6 +51,7 @@ function DraftStatus({ result }: { result: Result }) {
         <dl>
           <dt>Requested model</dt><dd>{result.requested_model}</dd>
           <dt>Returned model</dt><dd>{result.resolved_model ?? 'Unknown'}</dd>
+          <dt>Estimated cost</dt><dd>{result.estimated_cost_usd == null ? 'Unknown' : 'USD ' + result.estimated_cost_usd.toFixed(8)}</dd>
           {Object.entries(result.usage ?? {}).map(([name, count]) => count !== null && (
             <div key={name}><dt>{name.replaceAll('_', ' ')}</dt><dd>{count.toLocaleString()}</dd></div>
           ))}
@@ -70,6 +74,7 @@ function RequestPreview({ preview }: { preview: Preview }) {
         <div><dt>Total estimate</dt><dd>{budget.estimated_total_tokens.toLocaleString()}</dd></div>
         <div><dt>Model capacity</dt><dd>{budget.context_capacity?.toLocaleString() ?? 'Unknown'}</dd></div>
       </dl>
+      {budget.estimated_cost_usd != null && <p className="hint">Estimated request budget at standard rates: USD {budget.estimated_cost_usd.toFixed(8)}</p>}
       <details open>
         <summary>Ordered context sources</summary>
         <ol className="sources">
@@ -93,22 +98,50 @@ function RequestPreview({ preview }: { preview: Preview }) {
   );
 }
 
+const librarySections = [
+  ['bible', 'Story Bible'], ['directives', 'Directives'], ['memory', 'Memory'], ['chapters', 'Chapter files'],
+];
+
+function FileGroups({ entries, render }: { entries: LibraryEntry[]; render: (entry: LibraryEntry) => React.ReactNode }) {
+  return librarySections.map(([key, title]) => {
+    const files = entries.filter(entry => entry.path.startsWith(key + '/'));
+    return files.length > 0 && (
+      <details key={key} className="file-group">
+        <summary>{title} ({files.length})</summary>
+        <ul>{files.map(entry => <li key={entry.path}>{render(entry)}</li>)}</ul>
+      </details>
+    );
+  });
+}
+
 export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceList['workspaces']>([]);
+  const [canCreate, setCanCreate] = useState(false);
+  const [workspaceTitle, setWorkspaceTitle] = useState('');
+  const [chapterTitle, setChapterTitle] = useState('');
+  const [documentPath, setDocumentPath] = useState('');
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
   const [chapter, setChapter] = useState<Chapter | null>(null);
+  const [outlineEdit, setOutlineEdit] = useState<{ body: string; outcome: string; facts: string; approved: boolean } | null>(null);
+  const [files, setFiles] = useState<LibraryEntry[]>([]);
+  const [file, setFile] = useState<LibraryDocument | null>(null);
+  const [fileEdit, setFileEdit] = useState<string | null>(null);
   const [editor, setEditor] = useState<ManuscriptEditor | null>(null);
   const [view, setView] = useState<DocumentView>('Manuscript');
   const [options, setOptions] = useState(defaultOptions);
+  const [provider, setProvider] = useState<{ name: string; base_url: string } | null>(null);
   const [models, setModels] = useState<Model[] | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [runs, setRuns] = useState<Result[]>([]);
+  const [selection, setSelection] = useState<[number, number] | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [accepted, setAccepted] = useState(false);
   const stream = useRef<AbortController | null>(null);
+  const stopping = useRef(false);
   const activeAction = useRef(false);
 
   async function perform(label: string, action: () => Promise<void>) {
@@ -129,6 +162,12 @@ export default function App() {
 
   function resetChapter() {
     setChapter(null);
+    setOutlineEdit(null);
+    setFiles([]);
+    setRuns([]);
+    setSelection(null);
+    setFile(null);
+    setFileEdit(null);
     setEditor(null);
     setView('Manuscript');
     setPreview(null);
@@ -136,26 +175,47 @@ export default function App() {
     setAccepted(false);
   }
 
+  async function loadFiles(id: string, workspaceId: string) {
+    const listing = await api<{ documents: LibraryEntry[] }>(
+      '/documents?chapter_id=' + encodeURIComponent(id), undefined, workspaceId);
+    setFiles(listing.documents);
+  }
+
+  async function loadRuns(id: string, workspaceId: string) {
+    const listing = await api<{ runs: Result[] }>('/generations?chapter_id=' + encodeURIComponent(id), undefined, workspaceId);
+    setRuns(listing.runs);
+  }
+
   async function loadChapter(id: string, workspaceId: string) {
     resetChapter();
     setChapterId(id);
-    setChapter(await api<Chapter>('/chapters/' + encodeURIComponent(id), undefined, workspaceId));
+    const [loaded] = await Promise.all([
+      api<Chapter>('/chapters/' + encodeURIComponent(id), undefined, workspaceId),
+      loadFiles(id, workspaceId),
+      loadRuns(id, workspaceId),
+    ]);
+    setChapter(loaded);
   }
 
-  async function loadProject(expectedId: string) {
+  async function loadProject(expectedId: string, preferredId?: string) {
     setProject(null);
     setChapterId('');
     resetChapter();
     const next = await api<Project>('/project', undefined, expectedId);
     if (next.workspace_id !== expectedId) throw new Error('The active workspace changed. Reload the workspace list.');
     setProject(next);
-    if (next.chapters[0]) await loadChapter(next.chapters[0].id, expectedId);
+    if (next.chapters[0]) await loadChapter(preferredId ?? next.chapters[0].id, expectedId);
   }
 
   function loadWorkspaces() {
     void perform('Loading workspaces…', async () => {
-      const listing = await api<WorkspaceList>('/workspaces');
+      const [listing, configuredProvider] = await Promise.all([
+        api<WorkspaceList>('/workspaces'),
+        api<{ name: string; base_url: string }>('/providers'),
+      ]);
+      setProvider(configuredProvider);
       setWorkspaces(listing.workspaces);
+      setCanCreate(listing.can_create);
       if (listing.active_workspace_id) await loadProject(listing.active_workspace_id);
       else {
         setProject(null);
@@ -166,6 +226,65 @@ export default function App() {
   }
 
   useEffect(loadWorkspaces, []);
+
+  function createWorkspace() {
+    void perform('Creating workspace…', async () => {
+      const created = await api<{ workspace_id: string }>('/workspaces/create', { title: workspaceTitle });
+      const listing = await api<WorkspaceList>('/workspaces');
+      setWorkspaces(listing.workspaces);
+      setWorkspaceTitle('');
+      await loadProject(created.workspace_id);
+    });
+  }
+
+  function insertChapter() {
+    if (!project) return;
+    void perform('Inserting chapter…', async () => {
+      const created = await api<{ chapter_id: string }>('/chapters', {
+        title: chapterTitle,
+        position: project.chapters.findIndex(item => item.id === chapterId) + 1,
+        project_sha256: project.sha256,
+      }, project.workspace_id);
+      setChapterTitle('');
+      await loadProject(project.workspace_id, created.chapter_id);
+    });
+  }
+
+  function moveChapter(direction: number) {
+    if (!project) return;
+    const order = project.chapters.map(item => item.id);
+    const index = order.indexOf(chapterId);
+    const destination = index + direction;
+    if (index < 0 || destination < 0 || destination >= order.length) return;
+    [order[index], order[destination]] = [order[destination], order[index]];
+    void perform('Moving chapter…', async () => {
+      await put('/project/order', { order, project_sha256: project.sha256 }, project.workspace_id);
+      await loadProject(project.workspace_id, chapterId);
+    });
+  }
+
+  function setDirective(path: string, checked: boolean) {
+    if (!project) return;
+    const paths = checked ? [...project.shared_directives, path] : project.shared_directives.filter(item => item !== path);
+    void perform('Saving shared directives…', async () => {
+      await put('/project/directives', { paths, project_sha256: project.sha256 }, project.workspace_id);
+      setProject(await api<Project>('/project', undefined, project.workspace_id));
+      setPreview(null);
+      setDraft(null);
+    });
+  }
+
+  function newDocument() {
+    if (!project) return;
+    void perform('Creating document…', async () => {
+      const created = await api<LibraryDocument>('/documents', { path: documentPath.trim() }, project.workspace_id);
+      setDocumentPath('');
+      setFile(created);
+      setFileEdit(created.markdown);
+      setPreview(null);
+      await loadFiles(chapterId, project.workspace_id);
+    });
+  }
 
   function changeOption<K extends keyof DraftOptions>(key: K, value: DraftOptions[K]) {
     setOptions(previous => ({ ...previous, [key]: value }));
@@ -186,21 +305,75 @@ export default function App() {
   const locked = String(chapter?.manuscript.metadata.status ?? '').trim().toLowerCase() === 'locked';
   const wordCount = draft?.text.match(/\S+/gu)?.length ?? 0;
   const editorBase = editor && chapter ? editorValues(chapter) : null;
-  const hasEdits = !!editor && !!editorBase && (editor.body !== editorBase.body || editor.context !== editorBase.context);
+  const hasEdits = !!editor && !!editorBase && (editor.body !== editorBase.body || editor.context !== editorBase.context
+    || editor.title !== editorBase.title || editor.canon !== editorBase.canon);
 
   useEffect(() => {
-    if (!hasEdits) return;
+    if (!hasEdits && fileEdit === null && !outlineEdit) return;
     function warnBeforeLeaving(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = '';
     }
     window.addEventListener('beforeunload', warnBeforeLeaving);
     return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
-  }, [hasEdits]);
+  }, [hasEdits, fileEdit, outlineEdit]);
+
+  function openFile(path: string) {
+    if (!project) return;
+    void perform('Opening document…', async () => {
+      setFile(await api<LibraryDocument>(documentRoute(path), undefined, project.workspace_id));
+    });
+  }
+
+  function saveFile() {
+    if (!file || fileEdit === null || !project) return;
+    const markdown = file.markdown.includes('\r\n') && !file.markdown.replaceAll('\r\n', '').includes('\n')
+      ? fileEdit.replaceAll('\n', '\r\n') : fileEdit;
+    void perform('Saving document…', async () => {
+      setFile(await put<LibraryDocument>(documentRoute(file.path), { markdown, sha256: file.sha256 }, project.workspace_id));
+      setFileEdit(null);
+      setPreview(null);
+      const [updated] = await Promise.all([
+        api<Chapter>('/chapters/' + encodeURIComponent(chapterId), undefined, project.workspace_id),
+        loadFiles(chapterId, project.workspace_id),
+      ]);
+      setChapter(updated);
+      setNotice('Document saved.');
+    });
+  }
+
+  function saveOutline() {
+    if (!chapter || !outlineEdit || !project) return;
+    const original = chapter.outline.body;
+    const body = original.includes('\r\n') && !original.replaceAll('\r\n', '').includes('\n')
+      ? outlineEdit.body.replaceAll('\n', '\r\n') : outlineEdit.body;
+    void perform('Saving outline…', async () => {
+      const outline = await put<Document>('/chapters/' + encodeURIComponent(chapterId) + '/outline', {
+        sha256: chapter.outline.sha256, body, status: outlineEdit.approved ? 'approved' : 'planned',
+        scene_outcome: outlineEdit.outcome, fixed_facts: outlineEdit.facts.split('\n').filter(line => line.trim()),
+      }, project.workspace_id);
+      setChapter({ ...chapter, outline });
+      setOutlineEdit(null);
+      setPreview(null);
+      setNotice('Outline saved.');
+    });
+  }
+
+  function toggleLock() {
+    if (!chapter || !project) return;
+    void perform(locked ? 'Unlocking chapter…' : 'Locking chapter…', async () => {
+      setChapter(await saveChapter(chapterId, { sha256: chapter.manuscript.sha256, status: locked ? 'draft' : 'locked' }, project.workspace_id));
+      setProject(await api<Project>('/project', undefined, project.workspace_id));
+      setPreview(null);
+      setDraft(null);
+    });
+  }
 
   function submitEdit() {
     if (!chapter || !project || !editor || !editorBase || !hasEdits) return;
     const edit: ChapterEdit = { sha256: chapter.manuscript.sha256 };
+    if (editor.title !== editorBase.title) edit.title = editor.title;
+    if (editor.canon !== editorBase.canon) edit.canon_status = editor.canon;
     if (editor.body !== editorBase.body) {
       const original = chapter.manuscript.body;
       edit.body = original.includes('\r\n') && !original.replaceAll('\r\n', '').includes('\n')
@@ -211,7 +384,9 @@ export default function App() {
     }
     void perform('Saving chapter…', async () => {
       setChapter(await saveChapter(chapterId, edit, project.workspace_id));
+      setProject(await api<Project>('/project', undefined, project.workspace_id));
       setEditor(null);
+      setSelection(null);
       setPreview(null);
       setDraft(null);
       setAccepted(false);
@@ -225,6 +400,8 @@ export default function App() {
       setPreview(await api<Preview>('/context/preview', {
         ...options,
         chapter_id: chapterId,
+        manuscript_sha256: chapter?.manuscript.sha256,
+        selection: options.operation === 'revise' ? selection : null,
         model: options.model.trim(),
         model_profile: options.model_profile.trim() || null,
         context_capacity: model?.context_capacity ?? null,
@@ -232,12 +409,14 @@ export default function App() {
     });
   }
 
-  async function readCandidate(runId: string, targetWords: number) {
+  async function readCandidate(runId: string, targetWords?: number) {
     const saved = await api<Candidate>('/generations/' + encodeURIComponent(runId), undefined, project?.workspace_id);
     if (saved.result.chapter_id !== chapterId) {
       throw new Error('This candidate belongs to another chapter.');
     }
-    setDraft({ runId, text: saved.candidate, result: saved.result, targetWords });
+    setDraft({ runId, text: saved.candidate, result: saved.result, targetWords: saved.result.target_words ?? targetWords });
+    setAccepted(!!saved.result.accepted_at);
+    setView('Candidate');
   }
 
   function generate(approval: Preview, workspaceId: string) {
@@ -246,6 +425,7 @@ export default function App() {
       const targetWords = options.target_words;
       let runId = '';
       stream.current = controller;
+      stopping.current = false;
       setPreview(null);
       setDraft(null);
       setAccepted(false);
@@ -257,7 +437,7 @@ export default function App() {
             runId = event.data.run_id;
             setDraft({ runId, text: '', result: null, targetWords });
           } else if (event.kind === 'delta') {
-            setBusy('Streaming candidate…');
+            if (!stopping.current) setBusy('Streaming candidate…');
             setDraft(current => current && { ...current, text: current.text + event.data.text });
           } else {
             setDraft(current => current && { ...current, result: event.data });
@@ -265,6 +445,7 @@ export default function App() {
         });
         if (!runId) throw new Error('The server did not return a run ID.');
         await readCandidate(runId, targetWords);
+        await loadRuns(chapterId, workspaceId);
       } catch (failure) {
         if (controller.signal.aborted) {
           setNotice(runId
@@ -275,24 +456,54 @@ export default function App() {
         }
       } finally {
         stream.current = null;
+        stopping.current = false;
       }
     });
+  }
+
+  async function stop() {
+    if (!stream.current || stopping.current) return;
+    const controller = stream.current;
+    stopping.current = true;
+    setBusy('Stopping stream…');
+    if (!draft?.runId || !project) {
+      controller.abort();
+      return;
+    }
+    try {
+      await api('/generations/' + encodeURIComponent(draft.runId) + '/cancel', {}, project.workspace_id);
+    } catch {
+      if (stream.current === controller) controller.abort();
+    }
   }
 
   function accept(candidate: Draft) {
     void perform('Accepting candidate…', async () => {
       await api('/generations/' + encodeURIComponent(candidate.runId) + '/accept', {}, project?.workspace_id);
       setAccepted(true);
+      setSelection(null);
+      setPreview(null);
       setNotice('Candidate accepted. The previous manuscript was saved with this run.');
       setView('Manuscript');
       setChapter(null);
       setChapter(await api<Chapter>('/chapters/' + encodeURIComponent(chapterId), undefined, project?.workspace_id));
+      if (project) await loadRuns(chapterId, project.workspace_id);
+    });
+  }
+
+  function reject(candidate: Draft) {
+    if (!project) return;
+    void perform('Rejecting candidate…', async () => {
+      const result = await api<Result>('/generations/' + encodeURIComponent(candidate.runId) + '/reject', {}, project.workspace_id);
+      setDraft({ ...candidate, result });
+      await loadRuns(chapterId, project.workspace_id);
     });
   }
 
   const title = chapter?.manuscript.metadata.title ?? project?.chapters.find(item => item.id === chapterId)?.title;
+  const chapterPosition = project?.chapters.findIndex(item => item.id === chapterId) ?? -1;
   const context = chapter?.manuscript.metadata.context;
-  const canAccept = draft?.result?.status === 'completed' && wordCount > 0 && !locked && !accepted && !!chapter;
+  const canAccept = draft?.result?.status === 'completed' && wordCount > 0 && !locked && !accepted && !draft?.result?.rejected_at && !!chapter;
   const views: DocumentView[] = ['Manuscript', 'Outline', 'Candidate', 'Compare'];
 
   return (
@@ -301,7 +512,7 @@ export default function App() {
         <a className="brand" href="/" aria-label="Novela home">Novela<span>.</span></a>
         <div className="workspace-picker">
           <label htmlFor="workspace">Workspace</label>
-          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || !workspaces.length}
+          <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null || !workspaces.length}
             onChange={event => {
               const id = event.target.value;
               void perform('Opening workspace…', async () => {
@@ -313,6 +524,15 @@ export default function App() {
             {workspaces.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
           </select>
         </div>
+        {canCreate && <details className="optional">
+          <summary>New workspace</summary>
+          <form onSubmit={event => { event.preventDefault(); createWorkspace(); }}>
+            <label htmlFor="workspace-title">Novel title</label>
+            <input id="workspace-title" required maxLength={240} value={workspaceTitle}
+              onChange={event => setWorkspaceTitle(event.target.value)} />
+            <button disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>Create workspace</button>
+          </form>
+        </details>}
       </header>
 
       {(busy || error || notice) && (
@@ -328,7 +548,7 @@ export default function App() {
           <h1>Open a novel</h1>
           {workspaces.length > 0
             ? <p>Choose a workspace to read its chapters and prepare a draft.</p>
-            : <p>Start the local API with a novel folder in <code>NOVELA_WORKSPACES</code>, then reload the list.</p>}
+            : <p>Start the local API with a novel folder in <code>NOVELA_WORKSPACES</code>, then reload the list. Set <code>NOVELA_WORKSPACE_HOME</code> to an existing folder to create a novel here.</p>}
           <button disabled={!!busy} onClick={loadWorkspaces}>Reload workspaces</button>
         </main>
       ) : (
@@ -344,9 +564,79 @@ export default function App() {
                 </button>
               ))}
             </nav>
+            <details className="optional">
+              <summary>Manage chapters</summary>
+              <form onSubmit={event => { event.preventDefault(); insertChapter(); }}>
+                <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                  <label htmlFor="new-chapter-title">Chapter title</label>
+                  <input id="new-chapter-title" required maxLength={240} value={chapterTitle}
+                    onChange={event => setChapterTitle(event.target.value)} />
+                  <button type="submit">Insert after selected chapter</button>
+                  <div className="actions">
+                    <button type="button" disabled={chapterPosition <= 0} onClick={() => moveChapter(-1)}>Move earlier</button>
+                    <button type="button" disabled={chapterPosition >= project.chapters.length - 1} onClick={() => moveChapter(1)}>Move later</button>
+                  </div>
+                </fieldset>
+              </form>
+            </details>
+            <nav aria-label="Workspace files">
+              <FileGroups entries={files.filter(entry => entry.editable)} render={entry => (
+                <button disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}
+                  aria-current={file?.path === entry.path ? 'true' : undefined}
+                  onClick={() => openFile(entry.path)}>{entry.path}</button>
+              )} />
+            </nav>
+            <details className="optional">
+              <summary>New document</summary>
+              <form onSubmit={event => { event.preventDefault(); newDocument(); }}>
+                <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                  <label htmlFor="new-document-path">Workspace-relative Markdown path</label>
+                  <input id="new-document-path" required placeholder="bible/lore/new-note.md"
+                    value={documentPath} onChange={event => setDocumentPath(event.target.value)} />
+                  <button type="submit">Create document</button>
+                </fieldset>
+              </form>
+            </details>
+            <details className="optional">
+              <summary>Shared writing directives</summary>
+              <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                {[...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
+                  .map(path => <label className="context-choice" key={path}>
+                    <input type="checkbox" checked={project.shared_directives.includes(path)}
+                      onChange={event => setDirective(path, event.target.checked)} />{path}
+                  </label>)}
+              </fieldset>
+            </details>
           </aside>
 
           <main className="writing">
+            {file ? (
+              <section className="chapter-editor">
+                <h1>{file.path}</h1>
+                {fileEdit === null ? (
+                  <>
+                    <div className="actions">
+                      <button disabled={!!busy} onClick={() => setFile(null)}>Back to chapter</button>
+                      <button disabled={!!busy || project.chapters.some(item => item.status.trim().toLowerCase() === 'locked'
+                        && file.path.startsWith('chapters/' + item.id + '/'))}
+                        onClick={() => setFileEdit(file.markdown.replace(/\r\n?/g, '\n'))}>Edit Markdown</button>
+                    </div>
+                    <pre className="prose">{file.markdown}</pre>
+                  </>
+                ) : (
+                  <form onSubmit={event => { event.preventDefault(); saveFile(); }}>
+                    <fieldset disabled={!!busy}>
+                      <label htmlFor="file-edit">Markdown including YAML front matter</label>
+                      <textarea id="file-edit" rows={19} value={fileEdit} onChange={event => setFileEdit(event.target.value)} />
+                      <div className="actions">
+                        <button className="primary" type="submit">Save document</button>
+                        <button type="button" onClick={() => setFileEdit(null)}>Discard edits</button>
+                      </div>
+                    </fieldset>
+                  </form>
+                )}
+              </section>
+            ) : <>
             <div className="chapter-heading">
               <h1>{typeof title === 'string' ? title : 'Choose a chapter'}</h1>
               {locked && <span className="locked">Locked</span>}
@@ -354,7 +644,7 @@ export default function App() {
             <nav className="document-nav" aria-label="Chapter views">
               {views.map(item => (
                 <button key={item} aria-pressed={item === view}
-                  disabled={!!editor || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
+                  disabled={!!editor || !!outlineEdit || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
                   onClick={() => setView(item)}>{item}</button>
               ))}
             </nav>
@@ -362,13 +652,38 @@ export default function App() {
             {view === 'Manuscript' && (editor ? (
               <form className="chapter-editor" onSubmit={event => { event.preventDefault(); submitEdit(); }}>
                 <fieldset disabled={!!busy}>
+                  <label htmlFor="chapter-title">Chapter title</label>
+                  <input id="chapter-title" required maxLength={240} value={editor.title}
+                    onChange={event => setEditor({ ...editor, title: event.target.value })} />
+                  <label htmlFor="chapter-canon">Canon status</label>
+                  <select id="chapter-canon" value={editor.canon} onChange={event => setEditor({ ...editor, canon: event.target.value })}>
+                    <option value="canonical">Canonical</option><option value="noncanonical">Noncanonical</option>
+                  </select>
                   <label htmlFor="manuscript-edit">Manuscript Markdown</label>
                   <textarea id="manuscript-edit" rows={15} value={editor.body}
                     onChange={event => setEditor({ ...editor, body: event.target.value })} />
-                  <label htmlFor="context-edit">Context paths</label>
-                  <p id="context-help" className="hint">Enter one workspace-relative Markdown path per line, in the order you want it used within each section.</p>
-                  <textarea id="context-edit" rows={6} spellCheck={false} aria-describedby="context-help" value={editor.context}
-                    onChange={event => setEditor({ ...editor, context: event.target.value })} />
+                  <h3>Choose chapter context</h3>
+                  <FileGroups entries={files.filter(entry => !entry.issue || editor.context.split('\n').includes(entry.path))}
+                    render={entry => {
+                      const selected = editor.context.split('\n').filter(Boolean);
+                      const checked = selected.includes(entry.path);
+                      return <>
+                        <label className="context-choice">
+                          <input type="checkbox" checked={checked} onChange={() => setEditor({ ...editor,
+                            context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
+                          })} />
+                          {entry.path}
+                        </label>
+                        {entry.issue && <small className="hint">{entry.issue}</small>}
+                        {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
+                      </>;
+                    }} />
+                  <details className="optional">
+                    <summary>Selected paths and order</summary>
+                    <label htmlFor="context-edit">One workspace-relative path per line</label>
+                    <textarea id="context-edit" rows={6} spellCheck={false} value={editor.context}
+                      onChange={event => setEditor({ ...editor, context: event.target.value })} />
+                  </details>
                   <div className="actions">
                     <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
                     <button type="button" onClick={() => { setEditor(null); setError(''); }}>
@@ -385,10 +700,74 @@ export default function App() {
                   setNotice('');
                   setError('');
                 }}>Edit chapter</button>}
-                <pre className="prose">{chapter?.manuscript.body || 'The manuscript is empty.'}</pre>
+                {chapter && <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>}
+                {options.operation === 'revise' && chapter ? (
+                  <>
+                    <label htmlFor="passage">Select the passage to revise</label>
+                    <textarea id="passage" rows={15} readOnly value={chapter.manuscript.body.replace(/\r\n?/g, '\n')}
+                      onSelect={event => {
+                        const { value, selectionStart, selectionEnd } = event.currentTarget;
+                        if (selectionStart === selectionEnd) return;
+                        const next: [number, number] = [Array.from(value.slice(0, selectionStart)).length,
+                          Array.from(value.slice(0, selectionEnd)).length];
+                        if (next[0] === selection?.[0] && next[1] === selection?.[1]) return;
+                        setSelection(next);
+                        setPreview(null);
+                      }} />
+                    <p className="hint">{selection ? (selection[1] - selection[0]) + ' characters selected' : 'No passage selected'}</p>
+                  </>
+                ) : <pre className="prose">{chapter?.manuscript.body || 'The manuscript is empty.'}</pre>}
               </>
             ))}
-            {view === 'Outline' && <pre className="prose">{chapter?.outline.body || 'The outline is empty.'}</pre>}
+            {view === 'Outline' && chapter && (outlineEdit ? (
+              <form className="chapter-editor" onSubmit={event => { event.preventDefault(); saveOutline(); }}>
+                <fieldset disabled={!!busy}>
+                  <label htmlFor="outline-body">Outline Markdown</label>
+                  <textarea id="outline-body" rows={12} value={outlineEdit.body}
+                    onChange={event => setOutlineEdit({ ...outlineEdit, body: event.target.value })} />
+                  <label htmlFor="scene-outcome">Scene outcome</label>
+                  <input id="scene-outcome" value={outlineEdit.outcome}
+                    onChange={event => setOutlineEdit({ ...outlineEdit, outcome: event.target.value })} />
+                  <label htmlFor="fixed-facts">Fixed facts, one per line</label>
+                  <textarea id="fixed-facts" rows={4} value={outlineEdit.facts}
+                    onChange={event => setOutlineEdit({ ...outlineEdit, facts: event.target.value })} />
+                  <label className="context-choice">
+                    <input type="checkbox" checked={outlineEdit.approved}
+                      onChange={event => setOutlineEdit({ ...outlineEdit, approved: event.target.checked })} />
+                    Approve outline for generation
+                  </label>
+                  <div className="actions">
+                    <button type="submit" className="primary">Save outline</button>
+                    <button type="button" onClick={() => setOutlineEdit(null)}>Discard edits</button>
+                  </div>
+                </fieldset>
+              </form>
+            ) : <>
+              {!locked && <button disabled={!!busy} onClick={() => {
+                const { body, metadata } = chapter.outline;
+                setOutlineEdit({ body: body.replace(/\r\n?/g, '\n'), outcome: String(metadata.scene_outcome ?? ''),
+                  facts: Array.isArray(metadata.fixed_facts) ? metadata.fixed_facts.join('\n') : '',
+                  approved: metadata.status === 'approved' });
+                setPreview(null);
+              }}>Edit outline</button>}
+              <p className="hint">{chapter.outline.metadata.status === 'approved' ? 'Approved' : 'Planned'}</p>
+              <pre className="prose">{chapter.outline.body || 'The outline is empty.'}</pre>
+            </>)}
+            {view === 'Candidate' && (
+              <label htmlFor="saved-candidates">Saved candidates
+                <select id="saved-candidates" value={draft?.runId ?? ''} disabled={!!busy}
+                  onFocus={() => { if (project && !busy) void loadRuns(chapterId, project.workspace_id).catch(() => undefined); }}
+                  onChange={event => {
+                    const id = event.target.value;
+                    if (id) void perform('Reading saved candidate…', () => readCandidate(id));
+                  }}>
+                  <option value="">Choose a run</option>
+                  {runs.map(run => <option key={run.run_id} value={run.run_id}>
+                    {new Date(run.started_at).toLocaleString()} · {run.operation ?? 'draft'} · {run.rejected_at ? 'rejected' : run.accepted_at ? 'accepted' : run.status}
+                  </option>)}
+                </select>
+              </label>
+            )}
             {view === 'Candidate' && <pre className="prose">{draft?.text || 'Candidate prose will appear here.'}</pre>}
             {view === 'Compare' && (
               <div className="comparison">
@@ -400,8 +779,8 @@ export default function App() {
             {(view === 'Candidate' || view === 'Compare') && draft && (
               <div className="review">
                 {draft.result && <DraftStatus result={draft.result} />}
-                <p className="hint">{wordCount.toLocaleString()} words · target {draft.targetWords.toLocaleString()} · counted as whitespace-separated groups</p>
-                {draft.result?.status === 'completed' && wordCount !== draft.targetWords && (
+                <p className="hint">{wordCount.toLocaleString()} words{draft.targetWords ? ' · target ' + draft.targetWords.toLocaleString() : ''} · counted as whitespace-separated groups</p>
+                {draft.result?.status === 'completed' && draft.targetWords && wordCount !== draft.targetWords && (
                   <p className="hint">The candidate differs from the requested length.</p>
                 )}
                 <div className="actions">
@@ -409,17 +788,36 @@ export default function App() {
                     () => readCandidate(draft.runId, draft.targetWords))}>Reload candidate</button>
                   <button className="primary" disabled={!!busy || !canAccept}
                     onClick={() => accept(draft)}>{accepted ? 'Accepted' : 'Accept into manuscript'}</button>
+                  {draft.result && !accepted && !draft.result.rejected_at && draft.result.status !== 'running' &&
+                    <button disabled={!!busy} onClick={() => reject(draft)}>Reject candidate</button>}
                 </div>
               </div>
             )}
+            </>}
           </main>
 
           <aside className="draft-panel" aria-label="Draft settings and context">
             <h2>Draft settings</h2>
+            {provider && <details className="optional"><summary>Provider · {provider.name}</summary>
+              <p className="hint">{provider.base_url}</p>
+            </details>}
             {chapter ? (
               <>
                 <form onSubmit={event => { event.preventDefault(); prepare(); }}>
-                  <fieldset disabled={!!busy || !!editor}>
+                  <fieldset disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>
+                    <label htmlFor="operation">Writing action</label>
+                    <select id="operation" value={options.operation} onChange={event => {
+                      const operation = event.target.value as Operation;
+                      setOptions(previous => ({ ...previous, operation, instruction: operation === 'continue'
+                        ? 'Continue the manuscript from its ending.' : operation === 'revise'
+                          ? 'Revise the selected passage while preserving its events.' : defaultOptions.instruction }));
+                      setPreview(null);
+                      if (operation === 'revise') { setView('Manuscript'); setFile(null); }
+                    }}>
+                      <option value="draft">Draft chapter</option>
+                      <option value="continue">Continue manuscript</option>
+                      <option value="revise">Revise a passage</option>
+                    </select>
                     <label htmlFor="model">Model ID</label>
                     <input id="model" required list="models" value={options.model} autoComplete="off"
                       onChange={event => changeOption('model', event.target.value)} />
@@ -450,7 +848,7 @@ export default function App() {
                       <input id="profile" value={options.model_profile} placeholder="memory/model-profiles/…"
                         onChange={event => changeOption('model_profile', event.target.value)} />
                     </details>
-                    <button type="submit" className="primary">Preview request</button>
+                    <button type="submit" className="primary" disabled={options.operation === 'revise' && !selection}>Preview request</button>
                   </fieldset>
                 </form>
 
@@ -466,12 +864,12 @@ export default function App() {
                 {preview && (
                   <div className="approval">
                     <p className="hint">Generation sends this request to the provider and may incur charges.</p>
-                    <button className="primary" disabled={!!busy || preview.budget.status === 'exceeded' || !!model?.offline}
+                    <button className="primary" disabled={!!busy || !!outlineEdit || fileEdit !== null || preview.budget.status === 'exceeded' || !!model?.offline}
                       onClick={() => generate(preview, project.workspace_id)}>Approve and generate</button>
                   </div>
                 )}
-                {stream.current && <button className="stop" disabled={stream.current.signal.aborted}
-                  onClick={() => { stream.current?.abort(); setBusy('Stopping stream…'); }}>Stop stream</button>}
+                {stream.current && <button className="stop" disabled={stopping.current}
+                  onClick={() => void stop()}>Stop stream</button>}
               </>
             ) : <p className="hint">Load a chapter to prepare a request.</p>}
           </aside>

@@ -1,4 +1,5 @@
 export type WorkspaceList = {
+  can_create: boolean;
   active_workspace_id: string | null;
   workspaces: { id: string; name: string }[];
 };
@@ -13,12 +14,14 @@ export type ChapterSummary = {
 export type Project = {
   workspace_id: string;
   title: string;
+  sha256: string;
+  shared_directives: string[];
   chapters: ChapterSummary[];
 };
 
-type Document = { body: string; metadata: Record<string, unknown>; sha256: string };
+export type Document = { body: string; metadata: Record<string, unknown>; sha256: string };
 export type Chapter = { manuscript: Document; outline: Document };
-export type ChapterEdit = { sha256: string; body?: string; context?: string[] };
+export type ChapterEdit = { sha256: string; body?: string; context?: string[]; title?: string; status?: 'draft' | 'locked'; canon_status?: string };
 
 export type Model = {
   id: string;
@@ -26,7 +29,10 @@ export type Model = {
   offline: boolean | null;
 };
 
+export type Operation = 'draft' | 'continue' | 'revise';
+
 export type DraftOptions = {
+  operation: Operation;
   model: string;
   instruction: string;
   target_words: number;
@@ -47,6 +53,7 @@ export type Preview = {
     estimated_total_tokens: number;
     context_capacity: number | null;
     status: string;
+    estimated_cost_usd?: number | null;
   };
 };
 
@@ -54,6 +61,12 @@ export type Result = {
   run_id: string;
   chapter_id: string;
   status: 'running' | 'completed' | 'incomplete' | 'failed' | 'cancelled';
+  operation?: Operation;
+  target_words?: number;
+  word_count?: number;
+  estimated_cost_usd?: number | null;
+  accepted_at?: string;
+  rejected_at?: string;
   requested_model: string;
   resolved_model: string | null;
   finish_reason: string | null;
@@ -142,4 +155,16 @@ export async function streamDraft(
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+}
+
+
+export type LibraryEntry = { path: string; issue: string | null; warnings: string[]; editable: boolean };
+export type LibraryDocument = { path: string; markdown: string; sha256: string };
+
+export function documentRoute(path: string) {
+  return '/documents/' + path.split('/').map(encodeURIComponent).join('/');
+}
+
+export async function put<T>(path: string, data: object, workspaceId: string): Promise<T> {
+  return (await request(path, jsonRequest(data, 'PUT'), workspaceId)).json();
 }
