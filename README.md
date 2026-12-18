@@ -6,7 +6,7 @@ Novela is an open-source writing workspace being built for authors who want to c
 
 The author directs the plot and owns the canon. The model drafts prose. Novela assembles context and manages documents.
 
-> **Status: Backend draft workflow implemented.** The local API opens configured workspaces, previews draft requests, streams and saves candidates, and accepts completed drafts on explicit approval. The writing frontend is planned. The draft workflow has been verified with mocked provider responses.
+> **Status: First writing view implemented.** Open a configured workspace, read chapters and outlines, preview draft requests, review streamed candidates, and explicitly accept a completed draft. The workflow uses the local FastAPI backend.
 
 ## Why Novela?
 
@@ -83,7 +83,7 @@ Keep private novel folders outside this public repository. Git will be optional 
 
 ## Getting started
 
-Requires Python 3.11 or newer. No Node.js setup, API key, or provider account is needed for this milestone. From the repository root on Windows PowerShell:
+The offline CLI preview requires Python 3.11 or newer. From the repository root on Windows PowerShell:
 
 ```powershell
 python -m venv .venv
@@ -107,7 +107,7 @@ Add `--provider venice --model YOUR_MODEL_ID` to the preview command for the Ven
 
 Exit codes: `0` means a valid preview was produced (review warnings), `1` means the estimated budget exceeds capacity (the complete preview is still printed), and `2` means validation or argument failure. Unknown capacity is prominently warned about. Token estimates use UTF-8 bytes divided by four and are not a model-specific guarantee. No text is silently truncated.
 
-### Local backend API
+### Local writing view and API
 
 Set `NOVELA_WORKSPACES` to existing novel folders outside the repository. Separate multiple paths with a semicolon on Windows or a colon on Linux and macOS. Use a private workspace or a copy of the fictional sample when testing acceptance.
 
@@ -118,6 +118,17 @@ $env:NOVELA_WORKSPACES = 'D:\Novels\MyNovel'
 ```
 
 `GET /api/workspaces` lists configured folders. Open one with its returned ID using `POST /api/workspaces` and a JSON body containing `workspace_id`. Workspace reads and preview work offline. Catalog refresh and approved generation use the configured provider and require `VENICE_API_KEY` for Venice. The [API contract](docs/TechDoc.md#implemented-local-api) describes review and acceptance.
+
+In a second terminal, use Node.js 20.19+ on the 20.x line or Node.js 22.12 and newer. Run the frontend from the repository root.
+
+```sh
+npm --prefix frontend ci
+npm --prefix frontend run dev
+```
+
+Open [Novela on loopback](http://127.0.0.1:5173). Vite forwards the app's API requests to FastAPI on port 8001. Choose a workspace and chapter, then enter an exact model ID or use **Refresh models**. **Preview request** works offline and shows the ordered context sources and full outbound JSON. **Approve and generate** sends the request to the configured provider. Use **Compare** to review the candidate next to the manuscript, then **Accept into manuscript** to replace the text and preserve its previous version. **Stop stream** closes the local stream on a best-effort basis. Use **Reload candidate** to check the saved status of a run already shown in the view.
+
+Chapter and outline views display Markdown source. Edit the selected references in the chapter's front matter, then prepare a new preview. Keep `VENICE_API_KEY` in the backend environment. The frontend does not need a key for workspace reads or preview. Run `npm --prefix frontend run build` to type-check and bundle the frontend.
 
 With the `dev` and `server` extras installed, run tests from `backend/`.
 
@@ -142,7 +153,7 @@ docs/
   Progress.md   # Implementation status and verification evidence
 examples/
   sample-novel/ # Fictional Markdown/YAML workspace
-frontend/       # Empty placeholder; no frontend implementation
+frontend/       # React writing view and Vite development configuration
 .env.example    # No keys or configuration needed for offline preview
 AGENTS.md       # Repository contributor instructions
 README.md

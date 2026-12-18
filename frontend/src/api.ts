@@ -1,0 +1,139 @@
+export type WorkspaceList = {
+  active_workspace_id: string | null;
+  workspaces: { id: string; name: string }[];
+};
+
+export type ChapterSummary = {
+  id: string;
+  title: string;
+  status: string;
+  canon_status: string;
+};
+
+export type Project = {
+  workspace_id: string;
+  title: string;
+  chapters: ChapterSummary[];
+};
+
+type Document = { body: string; metadata: Record<string, unknown> };
+export type Chapter = { manuscript: Document; outline: Document };
+
+export type Model = {
+  id: string;
+  context_capacity: number | null;
+  offline: boolean | null;
+};
+
+export type DraftOptions = {
+  model: string;
+  instruction: string;
+  target_words: number;
+  max_completion_tokens: number;
+  model_profile: string;
+};
+
+export type Preview = {
+  approval_id: string;
+  provider_url: string;
+  request_preview: Record<string, unknown>;
+  manifest: { path: string; estimated_tokens: number }[];
+  warnings: string[];
+  budget: {
+    estimated_input_tokens: number;
+    reserved_completion_tokens: number;
+    safety_margin: number;
+    estimated_total_tokens: number;
+    context_capacity: number | null;
+    status: string;
+  };
+};
+
+export type Result = {
+  run_id: string;
+  chapter_id: string;
+  status: 'running' | 'completed' | 'incomplete' | 'failed' | 'cancelled';
+  requested_model: string;
+  resolved_model: string | null;
+  finish_reason: string | null;
+  started_at: string;
+  finished_at: string | null;
+  usage: Record<string, number | null> | null;
+  error: { message: string } | null;
+};
+
+export type Candidate = { result: Result; candidate: string };
+type DraftEvent =
+  | { kind: 'start'; data: { run_id: string; chapter_id: string } }
+  | { kind: 'delta'; data: { text: string } }
+  | { kind: 'done'; data: Result };
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'An unexpected error occurred.';
+}
+
+function jsonPost(body: object): RequestInit {
+  return {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+}
+
+async function request(path: string, init?: RequestInit, workspaceId?: string): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  if (workspaceId) headers.set('X-Novela-Workspace', workspaceId);
+  const response = await fetch('/api' + path, { ...init, headers, cache: 'no-store' });
+  if (response.ok) return response;
+
+  const error = await response.json().catch(() => null);
+  if (typeof error?.detail === 'string') throw new Error(error.detail);
+  if (Array.isArray(error?.detail)) {
+    throw new Error(error.detail.map((issue: { loc: string[]; msg: string }) =>
+      issue.loc.slice(1).join('.') + ': ' + issue.msg).join(' '));
+  }
+  throw new Error('The local API returned HTTP ' + response.status + '.');
+}
+
+export async function api<T>(path: string, body?: object, workspaceId?: string): Promise<T> {
+  const response = await request(path, body === undefined ? undefined : jsonPost(body), workspaceId);
+  return response.json();
+}
+
+export async function streamDraft(
+  approvalId: string, workspaceId: string, signal: AbortSignal, onEvent: (event: DraftEvent) => void,
+): Promise<void> {
+  const response = await request('/generations', {
+    ...jsonPost({ approval_id: approvalId }), signal,
+  }, workspaceId);
+  if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+    throw new Error('The local API did not return a draft stream.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('The draft stream closed before reporting its result.');
+      buffer += decoder.decode(value, { stream: true });
+
+      for (let boundary = buffer.indexOf('\n\n'); boundary >= 0; boundary = buffer.indexOf('\n\n')) {
+        const lines = buffer.slice(0, boundary).split('\n');
+        buffer = buffer.slice(boundary + 2);
+        const kind = lines.find(line => line.startsWith('event: '))?.slice(7);
+        if (kind !== 'start' && kind !== 'delta' && kind !== 'done' && kind !== 'error') continue;
+        const data = JSON.parse(lines.filter(line => line.startsWith('data: '))
+          .map(line => line.slice(6)).join('\n'));
+        if (kind === 'error') throw new Error(data.message);
+        onEvent({ kind, data });
+        if (kind === 'done') return;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}

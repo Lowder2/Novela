@@ -139,9 +139,12 @@ def create_app(
     async def storage_failed(_request, _error):
         return JSONResponse({"detail": "Novela could not access local workspace storage."}, status_code=500)
 
-    def require_active() -> tuple[Path, DraftGeneration]:
+    def require_active(request: Request) -> tuple[Path, DraftGeneration]:
         if active_id is None or active_service is None:
             raise HTTPException(409, "Open a configured workspace first.")
+        expected = request.headers.get("x-novela-workspace")
+        if expected is not None and expected != active_id:
+            raise HTTPException(409, "The active workspace changed. Reopen your workspace.")
         return workspaces[active_id], active_service
 
     def require_idle() -> None:
@@ -182,9 +185,9 @@ def create_app(
             return {"workspace_id": active_id, "title": project.project.metadata["title"]}
 
     @app.get("/api/project")
-    def get_project():
+    def get_project(request: Request):
         with guard:
-            root, _ = require_active()
+            root, _ = require_active(request)
             workspace = load_workspace(root)
             return {
                 "workspace_id": active_id,
@@ -197,9 +200,9 @@ def create_app(
             }
 
     @app.get("/api/chapters/{chapter_id}")
-    def get_chapter(chapter_id: str):
+    def get_chapter(chapter_id: str, request: Request):
         with guard:
-            root, _ = require_active()
+            root, _ = require_active(request)
             workspace = load_workspace(root)
             chapter = workspace.chapters.get(chapter_id)
             if chapter is None:
@@ -208,9 +211,9 @@ def create_app(
             return {"manuscript": chapter, "outline": outline}
 
     @app.post("/api/models/refresh")
-    def refresh_models():
+    def refresh_models(request: Request):
         with guard:
-            require_active()
+            require_active(request)
             require_idle()
             return {"models": [
                 {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline}
@@ -218,35 +221,35 @@ def create_app(
             ]}
 
     @app.post("/api/context/preview")
-    def preview_draft(options: PreviewDraft):
+    def preview_draft(options: PreviewDraft, request: Request):
         with guard:
-            _, service = require_active()
+            _, service = require_active(request)
             require_idle()
             return service.prepare(**options.model_dump())
 
     @app.post("/api/generations")
-    def generate(approval: ApproveDraft):
+    def generate(approval: ApproveDraft, request: Request):
         nonlocal busy
         with guard:
-            _, service = require_active()
+            _, service = require_active(request)
             require_idle()
             response = _DraftResponse(service, approval.approval_id, release)
             busy = True
             return response
 
     @app.get("/api/generations/{run_id}")
-    def get_generation(run_id: str):
+    def get_generation(run_id: str, request: Request):
         with guard:
-            _, service = require_active()
+            _, service = require_active(request)
             try:
                 return service.read_candidate(run_id)
             except FileNotFoundError:
                 raise HTTPException(404, "Run not found.") from None
 
     @app.post("/api/generations/{run_id}/accept")
-    def accept_generation(run_id: str):
+    def accept_generation(run_id: str, request: Request):
         with guard:
-            _, service = require_active()
+            _, service = require_active(request)
             require_idle()
             try:
                 return service.accept(run_id)
