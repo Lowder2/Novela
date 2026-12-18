@@ -330,6 +330,8 @@ The planned workspace layout includes the following controls.
 
 Use plain text editing first. Make metadata selection a file tree with checkboxes. Context Preview should list exact sources and allow reading the payload. Generation status distinguishes waiting for provider, streaming prose and terminal status; elapsed time is observed, not a fabricated completion estimate. Show word count based on a documented local counting rule, and warn when a completed draft misses the requested length. Add a simple workspace picker and provider settings screen. No need for a chat interface, multiple collaborators or elaborate rich text in the MVP.
 
+When `NOVELA_WORKSPACE_HOME` is configured and the workspace list is empty, open the create-novel dialog on load. The author can dismiss it or enter a title and create the first novel. With existing workspaces, the picker remains available and the New workspace button opens the same dialog on demand.
+
 ## 8. Cost, error handling and privacy
 
 At this stage $20/month is a proposed inference budget, not an established monthly cost. The model catalog's published prices and returned usage are the inputs to a local estimate. [3, 7, 8, 9]

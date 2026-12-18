@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import novelaLogo from './assets/novela-logo.svg';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
@@ -118,6 +119,8 @@ export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceList['workspaces']>([]);
   const [canCreate, setCanCreate] = useState(false);
   const [workspaceTitle, setWorkspaceTitle] = useState('');
+  const [workspaceError, setWorkspaceError] = useState('');
+  const workspaceDialog = useRef<HTMLDialogElement>(null);
   const [chapterTitle, setChapterTitle] = useState('');
   const [documentPath, setDocumentPath] = useState('');
   const [project, setProject] = useState<Project | null>(null);
@@ -227,12 +230,31 @@ export default function App() {
 
   useEffect(loadWorkspaces, []);
 
+  useEffect(() => {
+    if (canCreate && workspaces.length === 0) workspaceDialog.current?.showModal();
+  }, [canCreate, workspaces.length]);
+
+  function showWorkspaceDialog() {
+    setWorkspaceError('');
+    workspaceDialog.current?.showModal();
+  }
+
   function createWorkspace() {
+    const title = workspaceTitle.trim();
+    if (!title) return;
     void perform('Creating workspace…', async () => {
-      const created = await api<{ workspace_id: string }>('/workspaces/create', { title: workspaceTitle });
+      setWorkspaceError('');
+      let created: { workspace_id: string };
+      try {
+        created = await api('/workspaces/create', { title });
+      } catch (failure) {
+        setWorkspaceError(errorMessage(failure));
+        return;
+      }
+      workspaceDialog.current?.close();
+      setWorkspaceTitle('');
       const listing = await api<WorkspaceList>('/workspaces');
       setWorkspaces(listing.workspaces);
-      setWorkspaceTitle('');
       await loadProject(created.workspace_id);
     });
   }
@@ -509,7 +531,9 @@ export default function App() {
   return (
     <>
       <header className="masthead">
-        <a className="brand" href="/" aria-label="Novela home">Novela<span>.</span></a>
+        <a className="brand" href="/" aria-label="Novela home">
+          <img src={novelaLogo} alt="" width={200} height={72} />
+        </a>
         <div className="workspace-picker">
           <label htmlFor="workspace">Workspace</label>
           <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null || !workspaces.length}
@@ -524,16 +548,26 @@ export default function App() {
             {workspaces.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
           </select>
         </div>
-        {canCreate && <details className="optional">
-          <summary>New workspace</summary>
-          <form onSubmit={event => { event.preventDefault(); createWorkspace(); }}>
-            <label htmlFor="workspace-title">Novel title</label>
-            <input id="workspace-title" required maxLength={240} value={workspaceTitle}
-              onChange={event => setWorkspaceTitle(event.target.value)} />
-            <button disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>Create workspace</button>
-          </form>
-        </details>}
+        {canCreate && <button className="new-workspace" type="button" onClick={showWorkspaceDialog}
+          disabled={!!busy || !!editor || !!outlineEdit || fileEdit !== null}>New workspace</button>}
       </header>
+
+      {canCreate && <dialog className="workspace-dialog" ref={workspaceDialog} aria-labelledby="workspace-dialog-title"
+        onCancel={event => { if (busy) event.preventDefault(); }}>
+        <form onSubmit={event => { event.preventDefault(); createWorkspace(); }}>
+          <h2 id="workspace-dialog-title">{workspaces.length ? 'Create a novel' : 'Create your first novel'}</h2>
+          <label htmlFor="workspace-title">Novel title</label>
+          <input id="workspace-title" autoFocus required maxLength={240} value={workspaceTitle}
+            disabled={!!busy} onChange={event => setWorkspaceTitle(event.target.value)} />
+          {workspaceError && <p role="alert">{workspaceError}</p>}
+          <div className="actions">
+            <button type="button" disabled={!!busy} onClick={() => workspaceDialog.current?.close()}>Cancel</button>
+            <button className="primary" disabled={!!busy || !workspaceTitle.trim()}>
+              {busy ? 'Creating…' : 'Create novel'}
+            </button>
+          </div>
+        </form>
+      </dialog>}
 
       {(busy || error || notice) && (
         <div className="feedback">
@@ -545,11 +579,13 @@ export default function App() {
 
       {!project ? (
         <main className="welcome">
-          <h1>Open a novel</h1>
+          <h1>{canCreate && !workspaces.length ? 'No novels yet' : 'Open a novel'}</h1>
           {workspaces.length > 0
             ? <p>Choose a workspace to read its chapters and prepare a draft.</p>
-            : <p>Start the local API with a novel folder in <code>NOVELA_WORKSPACES</code>, then reload the list. Set <code>NOVELA_WORKSPACE_HOME</code> to an existing folder to create a novel here.</p>}
-          <button disabled={!!busy} onClick={loadWorkspaces}>Reload workspaces</button>
+            : !canCreate && <p>Start the local API with a novel folder in <code>NOVELA_WORKSPACES</code>, then reload the list. Set <code>NOVELA_WORKSPACE_HOME</code> to an existing folder to create a novel here.</p>}
+          {canCreate && !workspaces.length
+            ? <button className="primary" type="button" disabled={!!busy} onClick={showWorkspaceDialog}>Create a novel</button>
+            : <button disabled={!!busy} onClick={loadWorkspaces}>Reload workspaces</button>}
         </main>
       ) : (
         <div className="workspace-layout">

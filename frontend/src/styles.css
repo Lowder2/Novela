@@ -1,10 +1,11 @@
 :root {
-  color: #232822;
+  color: var(--ink);
   background: #f8f6f0;
   font: 15px/1.5 system-ui, sans-serif;
   --paper: #f8f6f0;
   --panel: #f0eee5;
   --line: #d9d7cb;
+  --ink: #232822;
   --ink-muted: #575d50;
   --green: #304c3c;
   --accent: #a35c38;
@@ -42,11 +43,24 @@ textarea { display: block; resize: vertical; }
   color: #fcf7e8;
   padding: 0.65rem clamp(1rem, 3.5vw, 3.75rem);
 }
-.brand { font: 2.15rem/1 var(--serif); text-decoration: none; color: inherit; }
-.brand span { color: #e5a476; }
+.brand { flex: 0 1 8.75rem; min-width: 0; }
+.brand img { display: block; width: 100%; height: auto; }
 .workspace-picker { display: flex; align-items: center; gap: 0.65rem; min-width: 0; }
 .workspace-picker label { font-size: 0.82rem; font-weight: 500; margin: 0; }
 .workspace-picker select { min-width: 0; max-width: min(18rem, 45vw); background: #2b4538; border-color: #627b6d; }
+.new-workspace { color: var(--ink); }
+.workspace-dialog {
+  width: min(28rem, calc(100% - 2rem));
+  padding: clamp(1.25rem, 4vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.workspace-dialog::backdrop { background: rgb(30 48 40 / 55%); }
+.workspace-dialog h2 { margin-bottom: 1.25rem; }
+.workspace-dialog [role='alert'] { margin-top: 0.55rem; }
+.workspace-dialog .actions { justify-content: flex-end; margin-top: 1.25rem; }
 
 .feedback {
   display: grid;
