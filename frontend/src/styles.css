@@ -109,6 +109,17 @@ textarea { display: block; resize: vertical; }
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.markdown-prose { white-space: normal; }
+.markdown-prose > * + * { margin-top: 1em; }
+.markdown-prose > :last-child { margin-bottom: 0; }
+.markdown-prose h1,
+.markdown-prose h2,
+.markdown-prose h3,
+.markdown-prose h4,
+.markdown-prose h5,
+.markdown-prose h6 { line-height: 1.25; }
+.markdown-prose pre { overflow-x: auto; }
+.manuscript-actions { margin-bottom: 1rem; }
 .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .comparison section + section { border-left: 1px solid var(--line); padding-left: 1rem; margin-left: 1rem; }
 .review { margin-top: 1.5rem; border-top: 1px solid var(--line); padding-top: 1rem; }
@@ -129,7 +140,9 @@ fieldset > button { margin-top: 0.85rem; }
 .catalog small { text-align: right; }
 .catalog button { font-size: 0.85rem; }
 .target-words { max-width: 10rem; margin-top: 0.7rem; }
-.target-words input { margin-top: 0.25rem; }
+.target-words input { margin-top: 0.25rem; appearance: textfield; }
+.target-words input::-webkit-inner-spin-button,
+.target-words input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 details summary { cursor: pointer; font-weight: 600; }
 .optional { margin-top: 0.55rem; }
 .optional label { margin-top: 0.5rem; }

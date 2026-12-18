@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import Markdown from 'react-markdown';
 import novelaLogo from './assets/novela-logo.svg';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
@@ -32,6 +33,16 @@ type Draft = {
 type DocumentView = 'Manuscript' | 'Outline' | 'Candidate' | 'Compare';
 
 type ManuscriptEditor = { body: string; context: string; title: string; canon: string };
+
+function MarkdownProse({ text, empty }: { text?: string; empty: string }) {
+  return (
+    <div className="prose markdown-prose">
+      {text
+        ? <Markdown skipHtml components={{ img: ({ alt }) => <span>{alt}</span> }}>{text}</Markdown>
+        : <p>{empty}</p>}
+    </div>
+  );
+}
 
 function editorValues(chapter: Chapter): ManuscriptEditor {
   const context = chapter.manuscript.metadata.context;
@@ -173,6 +184,17 @@ export default function App() {
     } finally {
       activeAction.current = false;
       setBusy('');
+    }
+  }
+
+  async function copyManuscript(body: string) {
+    try {
+      await navigator.clipboard.writeText(body);
+      setError('');
+      setNotice('Manuscript copied.');
+    } catch {
+      setNotice('');
+      setError('Could not copy the manuscript. Check your browser’s clipboard permissions.');
     }
   }
 
@@ -768,6 +790,9 @@ export default function App() {
                   </details>
                   <div className="actions">
                     <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
+                    <button type="button" disabled={!editor.body} onClick={() => void copyManuscript(editor.body)}>
+                      Copy manuscript
+                    </button>
                     <button type="button" onClick={() => { setEditor(null); setError(''); }}>
                       {hasEdits ? 'Discard edits' : 'Cancel editing'}
                     </button>
@@ -776,13 +801,17 @@ export default function App() {
               </form>
             ) : (
               <>
-                {chapter && !locked && <button disabled={!!busy} onClick={() => {
-                  setEditor(editorValues(chapter));
-                  setPreview(null);
-                  setNotice('');
-                  setError('');
-                }}>Edit chapter</button>}
-                {chapter && <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>}
+                {chapter && <div className="actions manuscript-actions">
+                  {!locked && <button disabled={!!busy} onClick={() => {
+                    setEditor(editorValues(chapter));
+                    setPreview(null);
+                    setNotice('');
+                    setError('');
+                  }}>Edit chapter</button>}
+                  <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>
+                  <button disabled={!chapter.manuscript.body}
+                    onClick={() => void copyManuscript(chapter.manuscript.body)}>Copy manuscript</button>
+                </div>}
                 {options.operation === 'revise' && chapter ? (
                   <>
                     <label htmlFor="passage">Select the passage to revise</label>
@@ -798,7 +827,7 @@ export default function App() {
                       }} />
                     <p className="hint">{selection ? (selection[1] - selection[0]) + ' characters selected' : 'No passage selected'}</p>
                   </>
-                ) : <pre className="prose">{chapter?.manuscript.body || 'The manuscript is empty.'}</pre>}
+                ) : <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." />}
               </>
             ))}
             {view === 'Outline' && chapter && (outlineEdit ? (
@@ -851,11 +880,15 @@ export default function App() {
                 </select>
               </label>
             )}
-            {view === 'Candidate' && <pre className="prose">{draft?.text || 'Candidate prose will appear here.'}</pre>}
+            {view === 'Candidate' && (stream.current
+              ? <pre className="prose">{draft?.text || 'Candidate prose will appear here.'}</pre>
+              : <MarkdownProse text={draft?.text} empty="Candidate prose will appear here." />)}
             {view === 'Compare' && (
               <div className="comparison">
-                <section><h3>Manuscript</h3><pre className="prose">{chapter?.manuscript.body || 'The manuscript is empty.'}</pre></section>
-                <section><h3>Candidate</h3><pre className="prose">{draft?.text || 'The candidate is empty.'}</pre></section>
+                <section><h3>Manuscript</h3><MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." /></section>
+                <section><h3>Candidate</h3>{stream.current
+                  ? <pre className="prose">{draft?.text || 'The candidate is empty.'}</pre>
+                  : <MarkdownProse text={draft?.text} empty="The candidate is empty." />}</section>
               </div>
             )}
 

@@ -170,7 +170,7 @@ novel-workspaces/                # outside public repository
         result.json
 ```
 
-Markdown is the story database. YAML front matter is part of each Markdown file, not a separate database. Small JSON run records represent operational data only. Each workspace is independently portable. A local configuration file outside the repository remembers approved workspace roots and provider settings (never keys); the user can open another folder without a database. Use one active workspace at a time. Restrict file operations to its approved root and bind all run IDs to that root. Do not switch workspaces while a generation is active.
+Markdown is the story database. YAML front matter lives in each Markdown file, and small JSON records store operational run data. Each workspace is independently portable. The author configures approved workspace roots and provider settings through backend environment variables. Novela discovers generated novel folders under `NOVELA_WORKSPACE_HOME`. The application uses one active workspace at a time, binds file operations and runs to its approved root, and blocks workspace switching during generation.
 
 Git is optional for version history; keep private workspaces, credentials, local settings and run logs outside the public repository and exclude them in `.gitignore` as a second precaution. Save snapshots before accepting replacement text even if Git is not enabled. The public sample must contain no real novel text or personal information.
 
@@ -238,7 +238,9 @@ Show the ordered file manifest, each file's text size, estimated tokens, chosen 
 
 In all modes, the author selects the chapter and operation. The provider is never asked to select a target file. Generate into a candidate, not `manuscript.md`. Locked chapters cannot be changed through accept/save until explicitly unlocked. Revision acceptance checks the base manuscript hash and original selected text; if the source changed, reject stale acceptance. The author can copy, reject or accept the candidate. Acceptance uses an atomic temporary-file replacement and preserves a previous version.
 
-### Suggested local routes (not Venice endpoints)
+### Original local API sketch
+
+See [Implemented local API](#implemented-local-api) for the current routes.
 
 | Method and route | Function |
 | --- | --- |
@@ -305,9 +307,9 @@ Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WO
 
 Continuation appends at a paragraph boundary. Revision offsets are Unicode code-point positions in newline-normalized text. The backend maps them to original Markdown, shows the passage and surrounding text in the payload, and checks the whole manuscript hash and operation before replacing the range. The full target manuscript contributes to the request estimate. Cancellation stops between provider reads and can wait on an in-flight read.
 
-Chapter saves check the workspace and manuscript hash, reject locked chapters and active generation, and atomically save changes to the manuscript. Context changes use the same explicit reference, timeline and canon checks as the draft preview. A body-only edit keeps the exact front matter. A context edit rewrites the YAML context list and preserves the other fields and surrounding formatting. The first manual editor has no revision history.
+Chapter saves check the workspace and manuscript hash, reject locked chapters and active generation, and atomically save changes to the manuscript. Context changes use the same explicit reference, timeline and canon checks as the draft preview. A body-only edit keeps the exact front matter. A context edit rewrites the YAML context list and preserves the other fields and surrounding formatting. Manual saves keep the prior manuscript under `.novela-revisions/`, keyed by its content hash.
 
-Acceptance checks the project and manuscript hashes from the approved preview and rejects locked chapters. It keeps the exact manuscript front matter, writes the prior version to `runs/<id>/previous.md`, and atomically replaces the manuscript body. In-process writes are serialized. The final source check and replacement are separate filesystem operations, so an external editor can still race the replacement. Close the generation connection to stop the local stream on a best-effort basis. Partial text already flushed is preserved. Workspace creation, broader editing routes and a separate cancel endpoint remain planned.
+Acceptance checks the project and manuscript hashes from the approved preview and rejects locked chapters. It keeps the exact manuscript front matter, writes the prior version to `runs/<id>/previous.md`, and atomically replaces the manuscript body. In-process writes are serialized. The final source check and replacement are separate filesystem operations, so an external editor can still race the replacement. The Stop stream button calls the cancel endpoint once the run ID is available. It closes the local stream directly if the run has yet to start or the cancel request fails. Partial text already flushed is preserved.
 
 ### Drafting modes
 
@@ -321,7 +323,7 @@ New workspaces store `draft_mode: quick` in `project.md`. Workspaces without the
 
 The writing view provides a workspace picker, chapter insertion and ordering, lock controls, an outline form, and a file browser for Story Bible, directives, memory and chapter documents. The editor includes an eligibility-filtered context picker with ordered path editing for missing or stale references. The generation panel shows the exact provider payload, ordered manifest and token budget. Candidate review shows status, elapsed time, word count, available usage and known cost estimates.
 
-The planned workspace layout includes the following controls.
+The workspace layout groups the following controls.
 
 ```text
 +------------------+----------------------------+-------------------+
@@ -341,6 +343,8 @@ Use plain text editing first. Make metadata selection a file tree with checkboxe
 When `NOVELA_WORKSPACE_HOME` is configured and the workspace list is empty, open the create-novel dialog on load. The author can dismiss it or enter a title and create the first novel. With existing workspaces, the picker remains available and the New workspace button opens the same dialog on demand.
 
 The draft panel attempts to load the model catalog when an active workspace opens. The author can retry the catalog request and type an exact model ID. Target words sets the requested prose length. The panel defaults the completion budget to two tokens per target word with a minimum of 2,048, and exposes a manual override in Advanced draft settings. The actual budget appears in the request preview, where the existing capacity check accounts for both prompt and completion tokens.
+
+The manuscript, completed candidate, and comparison reading views render Markdown headings, emphasis, lists and scene breaks. The renderer ignores raw HTML and displays image alt text without fetching embedded images. Editing and range selection for revision use the original Markdown so source offsets remain exact. Copy manuscript writes the complete chapter body as Markdown to the clipboard.
 
 ## 8. Cost, error handling and privacy
 
@@ -366,7 +370,9 @@ Retain the existing project process: old draft → current-canon skeleton → au
 
 ## 10. Implementation order and acceptance criteria
 
-### Phase A: first vertical slice (start here)
+### Phase A: first vertical slice
+
+The vertical slice is implemented and one authorized Venice draft was streamed and reconciled with the billing dashboard. The controlled comparison against the earlier writing workflow remains open.
 
 - Initialize `novela` repository, backend and frontend directories, `.gitignore`, `.env.example` and this TechDoc under `docs/`.
 - Create a generic workspace fixture with a short original non-graphic fantasy scene, lore files and outline.
@@ -377,11 +383,15 @@ Retain the existing project process: old draft → current-canon skeleton → au
 
 ### Phase B: usable editor
 
+The core editor is implemented. Provider configuration currently uses backend environment variables. An editable provider settings screen remains open.
+
 - Workspace picker, file tree, chapter editor, chapter insertion, metadata checkboxes, provider and model settings.
 - Candidate accept/reject, continue/revise, lock protection and local revisions.
 - Import existing text deliberately; keep original source material separate from approved canon.
 
 ### Phase C: release candidate (after private pilot)
+
+The private writing pilot is underway. Completing it and finishing release review remain separate milestones.
 
 - Complete an ordinary-fiction production pilot; track actual cost, manuscript survival, author review time and continuity blockers versus the existing workflow.
 - Document installation with Python and Node.js, environment configuration, provider compatibility, backup/restore and the workspace format.
@@ -402,7 +412,7 @@ Retain the existing project process: old draft → current-canon skeleton → au
 - [x] Model-specific configuration is editable without code changes, and unavailable models fail visibly.
 - [x] All manuscripts and Story Bible entries remain readable in a normal text editor if the application is removed.
 
-Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked stream with empty choices/usage/failure, and one authorized live inference smoke test. The engineering work starts with the vertical slice; no database or secondary infrastructure is needed.
+Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked streams with empty choices, usage and failures, and one authorized live inference smoke test. See [Progress.md](Progress.md#verification-actual-commands-and-results) for recorded results.
 
 ### Open decisions
 
@@ -412,7 +422,7 @@ Verification covers context ordering and eligibility, file traversal, atomic sav
 - React/Vite and FastAPI are selected working defaults for this design; they can be changed without altering the Markdown contract.
 - MIT is selected and the documentation repository is public. Application release timing and name availability remain open. No existing repository code has been imported.
 - Exact provider compatibility beyond Venice requires testing; OpenAI-compatible does not mean every parameter or endpoint is universally implemented.
-- No API credentials were provided or used for this design; no live request, charge or deployment has been performed.
+- An authorized Venice smoke test completed and the author reconciled the recorded token counts against their billing dashboard. Ongoing pilot costs and the effect of disabling Venice's system prompt on billed tokens remain open.
 
 ## 11. Initial implementation checklist
 
@@ -454,7 +464,7 @@ Architecture and file formats in this document are proposed application decision
 
 ## Phase A implementation contract (17 December 2026)
 
-This addendum records the concrete schema choices for the first implementation under v0.2. The author's current milestone is limited to repository setup, Markdown parsing, deterministic context assembly, tests and a CLI. Provider discovery, generation, persistence, HTTP routes and frontend implementation from the broader Phase A remain deferred.
+This addendum started with the schema choices for the first v0.2 implementation, which covered repository setup, Markdown parsing, deterministic context assembly, tests and the CLI. Later work added provider discovery, generation, persistence, HTTP routes and the frontend. See [Implemented local API](#implemented-local-api) for the current application.
 
 ### Implemented file contract
 
@@ -478,6 +488,6 @@ All document paths must be canonical workspace-relative POSIX paths ending in `.
 
 `novela preview <workspace> <chapter-id>` is a read-only draft-context command. Its JSON contains the full proposed messages and visible parameters, ordered source manifest, per-source body character/byte/token estimates, source SHA-256 hashes, and warnings. Hashes also cover the project and chapter metadata used for selection and eligibility. Messages separate writing instructions, story data, approved outline and final assignment; all source bodies are included without summarization or truncation.
 
-Token estimates use `ceil(UTF-8 bytes / 4)`. The total estimate includes the serialized messages, reserved completion budget and configurable safety margin. Unknown capacity warns; exceeding an author-supplied capacity warns and returns exit code 1 while preserving the complete output. Invalid workspaces return code 2 without a partial preview. Successful previews return code 0, which is not generation approval. Model ID/capacity remain author-supplied and unverified; no model ID or pricing is hardcoded. This is a context preview, not a complete provider transport payload: streaming flags, provider-specific validation, confirmation, fresh-hash verification and exact preview-to-request matching belong to the future provider milestone.
+Token estimates use `ceil(UTF-8 bytes / 4)`. The total estimate includes the serialized messages, reserved completion budget and configurable safety margin. Unknown capacity produces a warning. Exceeding an author-supplied capacity warns and returns exit code 1 while preserving the complete output. Invalid workspaces return code 2 without a partial preview. Exit code 0 indicates a successful offline preview. The CLI accepts author-supplied model and capacity values and can show the Venice streaming payload with `--provider venice`. The application additionally provides explicit approval, matches the serialized request to the preview, verifies source hashes and checks the model against the catalog before generation.
 
 Python 3.11+ is required. PyYAML is the only runtime dependency for this slice; pytest is the development extra. FastAPI/Uvicorn are declared in an optional `server` extra, without implementing HTTP routes. The frontend contains only a directory placeholder. No OpenAI SDK, database, embeddings, agents, worker service or network client is installed as part of this slice.
