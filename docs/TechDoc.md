@@ -10,7 +10,7 @@
 | Frontend | React + TypeScript + Vite (Node.js tooling) |
 | Storage | Markdown collections with YAML front matter |
 | Inference | Bring your own API key; Venice first, custom OpenAI-compatible endpoints |
-| Status | v0.2 architecture baseline. Local draft API and first chapter editor implemented. |
+| Status | v0.2 architecture baseline. Local MVP implemented for hands-on evaluation. |
 | Distribution | Public open-source repository; MIT license selected |
 
 ## 1. Objective
@@ -290,18 +290,20 @@ The instance method `recover_interrupted()` marks persisted running records inco
 
 ### Implemented local API
 
-Start a single Uvicorn process on IPv4 loopback with the `app.main:create_app` factory. Pass existing approved workspace directories through `NOVELA_WORKSPACES` using the platform path separator. A client opens a configured workspace by ID. Requests cannot supply new filesystem roots. The active selection lasts for the server process. The writing view sends `X-Novela-Workspace` with its selected ID on workspace-scoped requests. The API compares it with the active workspace under the same lock used by the operation and returns HTTP 409 on a mismatch. The chapter save route requires the header. The API accepts local Hosts and same-origin browser requests. POST and PUT requests require the JSON content type, and responses use `Cache-Control: no-store`.
+Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WORKSPACES` lists explicitly configured roots. An optional existing `NOVELA_WORKSPACE_HOME` authorizes creation beneath that directory. The server assigns opaque directory names to new workspaces and discovers these folders again at startup. HTTP clients specify workspace IDs. File edits require `X-Novela-Workspace`. The API serializes writes, validates workspace selection and same-origin JSON requests, and disables response caching. FastAPI serves the compiled Vite build when present.
 
-| Endpoint | Implemented behavior |
+| Endpoint | Behavior |
 | --- | --- |
-| `GET /api/workspaces`, `POST /api/workspaces` | List configured roots by name and ID. Open one with `{"workspace_id": "..."}`. |
-| `GET /api/project`, `GET /api/chapters/{chapter_id}` | Read project details, ordered chapter metadata, manuscript and outline. |
-| `PUT /api/chapters/{chapter_id}` | Save an existing manuscript using its last-read `sha256` and optional `body` and `context` values. Omitted values keep their existing contents. Returns the saved manuscript and current outline. |
-| `POST /api/models/refresh` | Explicitly fetch the provider catalog. Returns model ID, context capacity and offline status. |
-| `POST /api/context/preview` | Prepare an offline preview with `chapter_id`, `model` and optional draft settings. |
-| `POST /api/generations` | After author approval, submit `{"approval_id": "..."}`. Read `start`, `delta`, `done` or `error` events. The terminal `done` event carries the persisted status and available usage. A validation failure before a run starts arrives as an `error` event. |
-| `GET /api/generations/{run_id}` | Read the candidate text and persisted result from the active workspace. |
-| `POST /api/generations/{run_id}/accept` | Explicitly accept a completed, nonempty candidate with a JSON request. The saved run determines the target chapter. |
+| `GET/POST /api/workspaces`, `POST /api/workspaces/create` | List, open or create a workspace. |
+| `GET /api/project`, `PUT /api/project/order`, `PUT /api/project/directives` | Read project metadata, save chapter order or select shared directives. Stable IDs and explicit timeline anchors are preserved. A new order can make old references ineligible, which the preview reports. |
+| `POST /api/chapters`, `GET/PUT /api/chapters/{id}`, `PUT /api/chapters/{id}/outline` | Insert chapters, edit manuscripts and outlines, select context and explicitly lock or unlock a chapter. Manual manuscript saves keep content-addressed snapshots under `.novela-revisions/`. |
+| `GET/POST /api/documents`, `GET/PUT /api/documents/{path}` | List available Markdown and chapter eligibility, or create, read and save author documents. Project and manuscript edits use dedicated routes. Run logs are excluded. |
+| `GET /api/providers`, `POST /api/models/refresh` | Inspect the active provider and explicitly fetch its model catalog. Use backend environment variables to configure one compatible custom model instead of Venice. |
+| `POST /api/context/preview`, `POST /api/generations` | Prepare an offline preview and approve a one-use request. Stream persisted candidate text. |
+| `GET /api/generations`, `GET /api/generations/{id}` | List a chapter's run history or read a persisted candidate. |
+| `POST /api/generations/{id}/accept`, `/reject`, `/cancel` | Apply a completed candidate, reject while retaining the candidate in history, or request cooperative cancellation. |
+
+Continuation appends at a paragraph boundary. Revision offsets are Unicode code-point positions in newline-normalized text. The backend maps them to original Markdown, shows the passage and surrounding text in the payload, and checks the whole manuscript hash and operation before replacing the range. The full target manuscript contributes to the request estimate. Cancellation stops between provider reads and can wait on an in-flight read.
 
 Chapter saves check the workspace and manuscript hash, reject locked chapters and active generation, and atomically save changes to the manuscript. Context changes use the same explicit reference, timeline and canon checks as the draft preview. A body-only edit keeps the exact front matter. A context edit rewrites the YAML context list and preserves the other fields and surrounding formatting. The first manual editor has no revision history.
 
@@ -309,7 +311,7 @@ Acceptance checks the project and manuscript hashes from the approved preview an
 
 ## 7. Frontend design
 
-The writing view uses the Vite development proxy and the loopback API. **Edit chapter** lets the author edit an unlocked manuscript and list its selected context paths one per line. The next request preview uses the saved selection. The view displays the outline, refreshes the catalog on demand, and shows the ordered manifest and full provider payload before approval. It uses a streaming POST, can close the local stream, and reloads the persisted candidate for review and explicit acceptance. The comparison presents the manuscript and candidate together. Word counts use whitespace-separated groups. The UI shows the run status, observed elapsed time and available usage counts.
+The writing view provides a workspace picker, chapter insertion and ordering, lock controls, an outline form, and a file browser for Story Bible, directives, memory and chapter documents. The editor includes an eligibility-filtered context picker with ordered path editing for missing or stale references. The generation panel shows the exact provider payload, ordered manifest and token budget. Candidate review shows status, elapsed time, word count, available usage and known cost estimates.
 
 The planned workspace layout includes the following controls.
 
@@ -339,6 +341,8 @@ estimated USD = (input_tokens * input_rate + output_tokens * output_rate) / 1_00
 ```
 
 Adjust for cache reads/writes and other billed fields only when the model's actual billing schema and pricing support them. Do not double-count reasoning when it is already included in total completion tokens. Store pricing snapshot at request time; report missing usage/cost as unknown, not zero. Compare with the billing dashboard or permitted billing endpoints. For example, at hypothetical $2/$10 per million input/output tokens, a 15,000-input and 8,000-output request costs $0.11 before other charges; $20 covers roughly 181 such requests in theory. This is illustrative only. A broad 50,000-input request with the same output would cost $0.18. Savings depend on actual rates, length, retries and caching.
+
+The Venice adapter snapshots the documented USD per-million-token rates at generation time. It estimates cost from reported input, output and cache counts. Cost stays unknown when the necessary prices or usage are missing or the returned model differs. After the catalog is refreshed, the offline preview can show a standard-rate input and output budget estimate. A monthly spending threshold remains a follow-up.
 
 Preflight estimate: warn if the configured monthly budget or per-run cap would be exceeded. A local budget is not a provider-enforced spending limit. Do not automatically retry billable requests. Handle 400 (fix request), 401/403 (credentials or access), 402 (check funding), 429 (respect Retry-After if present), and transient 5xx (show failure, allow deliberate retry). [10]
 
@@ -374,19 +378,19 @@ Retain the existing project process: old draft → current-canon skeleton → au
 
 ### Definition of done
 
-- [ ] Can create and switch between two separate workspace folders without leaking context or run records.
-- [ ] Can insert a chapter after another chapter without modifying the surrounding manuscript.
-- [ ] A selected context file appears in the preview; an unselected file does not.
-- [ ] Missing, future and noncanonical references are blocked or explicitly surfaced according to the author's configured eligibility rules.
-- [ ] Preview and actual request match; no hidden app-generated instructions or silent truncation.
-- [ ] Can stream a long ordinary-fiction draft and preserve partial text on failure.
-- [ ] Locked chapters remain unchanged; stale replacement is rejected.
-- [ ] Local logs report known usage, model ID, finish status and estimated cost without storing secrets.
-- [ ] Venice works through the same completion interface as a mocked custom endpoint; unknown provider prices/capabilities are shown explicitly.
-- [ ] Model-specific configuration is editable without code changes, and unavailable models fail visibly.
-- [ ] All manuscripts and Story Bible entries remain readable in a normal text editor if the application is removed.
+- [x] Can create and switch between two separate workspace folders without leaking context or run records.
+- [x] Can insert a chapter after another chapter without modifying the surrounding manuscript.
+- [x] A selected context file appears in the preview; an unselected file does not.
+- [x] Missing, future and noncanonical references are blocked or explicitly surfaced according to the author's configured eligibility rules.
+- [x] Preview and actual request match; no hidden app-generated instructions or silent truncation.
+- [x] Can stream a long ordinary-fiction draft and preserve partial text on failure.
+- [x] Locked chapters remain unchanged; stale replacement is rejected.
+- [x] Local logs report known usage, model ID, finish status and estimated cost without storing secrets.
+- [x] Venice and the configured OpenAI-compatible endpoint use the shared completion client. Local and mocked tests cover custom settings, while absent prices remain unknown.
+- [x] Model-specific configuration is editable without code changes, and unavailable models fail visibly.
+- [x] All manuscripts and Story Bible entries remain readable in a normal text editor if the application is removed.
 
-Tests: context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked stream with empty choices/usage/failure, and one authorized live inference smoke test. The engineering work starts with the vertical slice; no database or secondary infrastructure is needed.
+Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked stream with empty choices/usage/failure, and one authorized live inference smoke test. The engineering work starts with the vertical slice; no database or secondary infrastructure is needed.
 
 ### Open decisions
 

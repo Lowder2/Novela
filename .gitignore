@@ -238,3 +238,6 @@ node_modules/
 /runs/
 **/runs/
 /local-settings.json
+
+# Local manuscript snapshots
+**/.novela-revisions/

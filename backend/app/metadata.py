@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from typing import Any
 
 import yaml
@@ -75,23 +76,46 @@ def path_list(document: Document, field: str, *, required: bool = False) -> list
 
 def manuscript_bytes(original: bytes, document: Document, body: str, context: list[str] | None = None) -> bytes:
     """Keep exact front matter on prose-only edits and retain metadata on context edits."""
+    changes = {} if context is None or context == path_list(document, "context", required=True) else {"context": context}
+    return edit_markdown(original, document, body, changes)
+
+
+def new_markdown(metadata: dict, body: str = "") -> bytes:
+    front = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
+    return ("---\n" + front + "---\n" + body).encode("utf-8")
+
+
+def edit_markdown(original: bytes, document: Document, body: str, changes: dict) -> bytes:
     original_body = document.body.encode("utf-8")
     front = original[:-len(original_body)] if original_body else original
     newline = b"\r\n" if b"\r\n" in front else b"\n"
-    if context is not None and context != path_list(document, "context", required=True):
+    if changes:
         opening, *lines, closing = front.decode("utf-8").splitlines(keepends=True)
         metadata = "".join(lines)
-        mapping = yaml.compose(metadata, Loader=FrontMatterLoader)
-        key, sequence = next((key, value) for key, value in mapping.value if key.value == "context")
-        start = sequence.start_mark
-        # A block sequence's end mark can include comments before the next field.
-        end = sequence.end_mark if sequence.flow_style else sequence.value[-1].end_mark
-        replacement = yaml.safe_dump(context, default_flow_style=True, allow_unicode=True, width=float("inf")).rstrip("\n")
-        if start.line > key.end_mark.line:
-            replacement = " " * max(0, key.start_mark.column + 2 - start.column) + replacement
-        if end.column == 0 and end.index > start.index and metadata[end.index - 1] == "\n":
-            replacement += newline.decode("ascii")
-        front = (opening + metadata[:start.index] + replacement + metadata[end.index:] + closing).encode("utf-8")
+        line_break = newline.decode("ascii")
+        for field, value in changes.items():
+            mapping = yaml.compose(metadata, Loader=FrontMatterLoader)
+            if mapping.flow_style:
+                metadata = yaml.safe_dump(document.metadata | changes, allow_unicode=True, sort_keys=False)
+                metadata = metadata.replace("\n", line_break)
+                break
+            pair = next(((key, node) for key, node in mapping.value if key.value == field), None)
+            if pair is None:
+                addition = yaml.safe_dump({field: value}, allow_unicode=True)
+                metadata += addition.replace("\n", line_break)
+                continue
+            key, node = pair
+            start = node.start_mark
+            # The end mark for a block sequence can include comments before the next field.
+            end = node.value[-1].end_mark if isinstance(node, yaml.SequenceNode) and not node.flow_style else node.end_mark
+            replacement = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=float("inf"))
+            replacement = json.dumps(value, ensure_ascii=False) if isinstance(value, str) else replacement.rstrip("\n")
+            if start.line > key.end_mark.line:
+                replacement = " " * max(0, key.start_mark.column + 2 - start.column) + replacement
+            if end.column == 0 and end.index > start.index and metadata[end.index - 1] == "\n":
+                replacement += line_break
+            metadata = metadata[:start.index] + replacement + metadata[end.index:]
+        front = (opening + metadata + closing).encode("utf-8")
     if body and not front.endswith(b"\n"):
         front += newline
     return front + body.encode("utf-8")

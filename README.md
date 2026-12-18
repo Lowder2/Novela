@@ -6,7 +6,7 @@ Novela is an open-source writing workspace being built for authors who want to c
 
 The author directs the plot and owns the canon. The model drafts prose. Novela assembles context and manages documents.
 
-> **Status: First writing view implemented.** Open a configured workspace, read chapters and outlines, preview draft requests, review streamed candidates, and explicitly accept a completed draft. The workflow uses the local FastAPI backend.
+> **Status: Local writing MVP.** Create or open a novel, edit chapters and story references, and review streamed drafts, continuations and passage revisions. The private writing pilot is the next step.
 
 ## Why Novela?
 
@@ -20,9 +20,9 @@ Novela is designed around a few clear principles:
 - **Deliberate edits.** Drafts are saved as candidates. The author decides whether to accept, reject, or copy them.
 - **Explicit model and spending choices.** Bring your own API key, choose a model, and inspect available usage and estimated costs. No silent model substitution or automatic paid retries.
 
-## Planned MVP
+## MVP features
 
-| Area | Planned behavior |
+| Area | Behavior |
 | --- | --- |
 | Workspaces | Open or create independent novel folders, with one active workspace and one generation at a time. |
 | Chapter editor | Write Markdown, edit outlines, insert and reorder chapters, and lock approved manuscripts. |
@@ -31,7 +31,7 @@ Novela is designed around a few clear principles:
 | Drafting | Generate a new draft from an approved outline, continue a manuscript, or revise a selected passage. |
 | Candidate review | Accept or reject generated text; preserve previous versions and reject stale replacements. |
 | Run tracking | Stream output, preserve partial drafts on failure, and record status, elapsed time, model, usage, and estimated cost when available. |
-| Providers | Start with Venice and a manually configured OpenAI-compatible endpoint through a small shared client. Compatibility will be verified during implementation. |
+| Providers | Start with Venice and a manually configured OpenAI-compatible endpoint through a small shared client. Custom endpoints use manually configured model capabilities. |
 
 The MVP targets a single author working locally. It does not include autonomous agents, automated lore extraction, a vector database, cloud accounts, collaborative editing, or image, audio, and video generation.
 
@@ -47,7 +47,7 @@ The MVP targets a single author working locally. It does not include autonomous 
 
 Context validation supports the author's decisions; it does not guarantee prose quality or eliminate continuity errors. Editorial review remains part of the workflow.
 
-## Planned architecture
+## Architecture
 
 | Layer | Design |
 | --- | --- |
@@ -57,7 +57,7 @@ Context validation supports the author's decisions; it does not guarantee prose 
 | Run storage | Small local JSON records and candidate Markdown files. |
 | Inference | Author-configured API providers, with secrets resolved only in the Python process. |
 
-During development, Vite and FastAPI will run as separate local processes. The planned production setup can serve the compiled frontend through FastAPI. The application is intended to bind to localhost by default.
+Run FastAPI on loopback to serve the compiled frontend and API in one process. For frontend development, Vite can run separately with an API proxy.
 
 The proposed novel folder format is independent of the application repository:
 
@@ -109,28 +109,35 @@ Exit codes: `0` means a valid preview was produced (review warnings), `1` means 
 
 ### Local writing view and API
 
-Set `NOVELA_WORKSPACES` to existing novel folders outside the repository. Separate multiple paths with a semicolon on Windows or a colon on Linux and macOS. Use a private workspace or a copy of the fictional sample when testing acceptance.
+Install Python 3.11+ and Node.js 20.19+ on the 20.x line or Node.js 22.12 and newer. From the repository root on Windows, after creating the virtual environment:
 
-```powershell
+~~~powershell
 .\.venv\Scripts\python.exe -m pip install -e './backend[dev,server]'
-$env:NOVELA_WORKSPACES = 'D:\Novels\MyNovel'
-.\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8001
-```
-
-`GET /api/workspaces` lists configured folders. Open one with its returned ID using `POST /api/workspaces` and a JSON body containing `workspace_id`. Workspace reads and preview work offline. Catalog refresh and approved generation use the configured provider and require `VENICE_API_KEY` for Venice. The [API contract](docs/TechDoc.md#implemented-local-api) describes review and acceptance.
-
-In a second terminal, use Node.js 20.19+ on the 20.x line or Node.js 22.12 and newer. Run the frontend from the repository root.
-
-```sh
 npm --prefix frontend ci
-npm --prefix frontend run dev
-```
+npm --prefix frontend run build
+$env:NOVELA_WORKSPACE_HOME = 'D:\Novels'
+.\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8001
+~~~
 
-Open [Novela on loopback](http://127.0.0.1:5173). Vite forwards the app's API requests to FastAPI on port 8001. Choose a workspace and chapter. In **Manuscript**, use **Edit chapter** to change the Markdown and enter one workspace-relative context path per line. **Save chapter** updates the manuscript and its context selection. Locked chapters are read-only.
+Use an existing private directory for `NOVELA_WORKSPACE_HOME`. Novela creates separate novel folders there and discovers them again at startup. Set `NOVELA_WORKSPACES` to open existing Markdown folders. Separate multiple paths with semicolons on Windows or colons on Linux and macOS. On Linux and macOS use `.venv/bin/python` and `export NOVELA_WORKSPACE_HOME=/path/to/novels`. Use a copy of the sample for testing.
 
-Enter an exact model ID or use **Refresh models**. **Preview request** works offline and shows the ordered context sources and full outbound JSON. **Approve and generate** sends the request to the configured provider. Use **Compare** to review the candidate next to the manuscript, then **Accept into manuscript** to replace the text and preserve its previous version. **Stop stream** closes the local stream on a best-effort basis. Use **Reload candidate** to check the saved status of a run already shown in the view.
+Open [Novela on loopback](http://127.0.0.1:8001). For frontend development, run `npm --prefix frontend run dev` with the API running on port 8001, then open [the Vite development view](http://127.0.0.1:5173).
 
-Chapter and outline views display Markdown source. Edit the selected references in the chapter's front matter, then prepare a new preview. Keep `VENICE_API_KEY` in the backend environment. The frontend does not need a key for workspace reads or preview. Run `npm --prefix frontend run build` to type-check and bundle the frontend.
+1. Select **New workspace** or open an existing novel. Use **Manage chapters** to insert a chapter or move it in the reading order.
+2. Edit the manuscript and use **Choose chapter context** to select eligible files. **Selected paths and order** lets you adjust the order and remove missing references. The file browser opens Markdown and YAML front matter for the Story Bible, notes, originals, directives and memory. Mark directives `status: approved` before selecting them as shared writing directives.
+3. In **Outline**, enter the outcome, fixed facts and outline. Select **Approve outline for generation** and save. Lock a manuscript to protect it from edits and candidate acceptance.
+4. Choose **Draft chapter**, **Continue manuscript** or **Revise a passage**. For revision, highlight the passage in the manuscript field. Choose the exact model and select **Preview request** to inspect the sources, size and full provider payload.
+5. **Approve and generate** sends the displayed request and may incur charges. In **Compare**, review the candidate and explicitly accept or reject it. **Stop stream** requests cancellation and can wait until the provider sends data or times out. Previous runs appear under **Saved candidates**.
+
+### Provider configuration
+
+Set `VENICE_API_KEY` in the backend environment to use Venice. Workspace editing and request preview work offline.
+
+For a custom endpoint, set `NOVELA_PROVIDER_URL` to its base URL including its API version path, `NOVELA_PROVIDER_MODEL` to the exact model ID, and `NOVELA_PROVIDER_CONTEXT_TOKENS` to its documented context capacity. `NOVELA_PROVIDER_KEY_ENV` names the environment variable holding the key. Remote endpoints require HTTPS and a configured key variable. A loopback HTTP endpoint can run without authentication. Set `NOVELA_PROVIDER_TOKEN_FIELD=max_tokens` if the endpoint uses the older token field, and `NOVELA_PROVIDER_STREAM_USAGE=true` if it accepts the streaming usage option. Restart FastAPI after changing settings.
+
+### Backups
+
+Back up the entire novel directory separately from the code repository. Manuscript saves keep previous versions under `chapters/<id>/.novela-revisions/`, and accepted generations keep the previous version at `runs/<id>/previous.md`. To restore a version, close Novela, keep a copy of the current manuscript, and copy the desired snapshot to the chapter's `manuscript.md`. Run directories can contain manuscript text and optionally retained request payloads.
 
 With the `dev` and `server` extras installed, run tests from `backend/`.
 

@@ -2,24 +2,27 @@
 
 import json
 import os
+import re
 from collections.abc import Sequence
 from hashlib import sha256
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
+from typing import Literal
 
 from anyio import CancelScope, to_thread
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.staticfiles import StaticFiles
 
 from .context import select_chapter_context
 from .generation import DraftGeneration, GenerationError
-from .metadata import WorkspaceError, manuscript_bytes, parse_markdown, path_list
-from .providers import OpenAIProvider, ProviderError
+from .metadata import WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
+from .providers import ModelInfo, OpenAIProvider, ProviderError
 from .venice import VeniceProvider
-from .workspace import Workspace, replace_file
+from .workspace import Workspace, create_workspace, replace_file
 
 
 class OpenWorkspace(BaseModel):
@@ -38,6 +41,9 @@ class PreviewDraft(BaseModel):
     context_capacity: int | None = Field(default=None, gt=0)
     safety_margin: int = Field(default=256, ge=0)
     retain_prompt: bool = False
+    operation: Literal["draft", "continue", "revise"] = "draft"
+    selection: list[int] | None = Field(default=None, min_length=2, max_length=2)
+    manuscript_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class ApproveDraft(BaseModel):
@@ -50,6 +56,51 @@ class EditChapter(BaseModel):
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     body: str | None = None
     context: list[str] | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    canon_status: Literal["canonical", "noncanonical"] | None = None
+    status: Literal["draft", "locked"] | None = None
+
+
+class WorkspaceTitle(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str = Field(min_length=1, max_length=240)
+
+
+class InsertChapter(WorkspaceTitle):
+    project_sha256: str
+    position: int = Field(ge=0)
+
+
+class ProjectOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_sha256: str
+    order: list[str]
+
+
+class SharedDirectives(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_sha256: str
+    paths: list[str]
+
+
+class CreateDocument(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(min_length=1, max_length=240)
+
+
+class EditOutline(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    body: str
+    status: Literal["planned", "approved"]
+    scene_outcome: str
+    fixed_facts: list[str]
+
+
+class EditDocument(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    markdown: str
 
 
 def _event(kind: str, data: dict) -> str:
@@ -58,13 +109,17 @@ def _event(kind: str, data: dict) -> str:
 
 class _DraftResponse(StreamingResponse):
     def __init__(self, service: DraftGeneration, approval_id: str, release):
-        self._events = service.stream(approval_id)
+        self.cancelled = Event()
+        self.run_id: str | None = None
+        self._events = service.stream(approval_id, self.cancelled)
         self._release = release
         super().__init__(self._stream_events(), media_type="text/event-stream")
 
     async def _stream_events(self):
         try:
             while (event := await to_thread.run_sync(next, self._events, None)) is not None:
+                if event[0] == "start":
+                    self.run_id = event[1]["run_id"]
                 yield _event(*event)
         except (GenerationError, WorkspaceError, ProviderError) as error:
             yield _event("error", {"message": str(error)})
@@ -110,20 +165,58 @@ def _validate_local_request(request: Request) -> None:
             raise HTTPException(415, f"{request.method} requests require application/json.")
 
 
+def provider_from_environment() -> OpenAIProvider:
+    url = os.environ.get("NOVELA_PROVIDER_URL")
+    if not url:
+        return VeniceProvider()
+    model = os.environ.get("NOVELA_PROVIDER_MODEL", "")
+    capacity = os.environ.get("NOVELA_PROVIDER_CONTEXT_TOKENS", "")
+    if not model or any(char.isspace() for char in model) or not re.fullmatch(r"[1-9][0-9]{0,9}", capacity):
+        raise ProviderError("Configure an exact custom model ID and a positive context capacity.")
+    key_env = os.environ.get("NOVELA_PROVIDER_KEY_ENV") or None
+    if key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
+        raise ProviderError("Configure the custom API key by environment variable name.")
+    if key_env is None and not url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+        raise ProviderError("Configure an API key environment variable for remote providers.")
+    if key_env is None and not re.match(r"^http://(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)", url):
+        raise ProviderError("Keyless custom providers must use a loopback HTTP endpoint.")
+    token_field = os.environ.get("NOVELA_PROVIDER_TOKEN_FIELD") or "max_completion_tokens"
+    if token_field not in {"max_tokens", "max_completion_tokens"}:
+        raise ProviderError("Configure max_tokens or max_completion_tokens for the custom provider.")
+    return OpenAIProvider(
+        url, api_key_env=key_env, manual_model=ModelInfo(model, int(capacity)),
+        request_usage=os.environ.get("NOVELA_PROVIDER_STREAM_USAGE") == "true", completion_token_field=token_field,
+    )
+
+
 def create_app(
     roots: Sequence[Path | str] | None = None,
-    *, provider: OpenAIProvider | None = None,
+    *, provider: OpenAIProvider | None = None, workspace_home: Path | str | None = None,
 ) -> FastAPI:
     """Create the local API. Only startup-configured roots can become active."""
     if roots is None:
         roots = [path for path in os.environ.get("NOVELA_WORKSPACES", "").split(os.pathsep) if path]
     configured = dict.fromkeys(Path(path).resolve(strict=True) for path in roots)
     workspaces = {str(index): path for index, path in enumerate(configured, start=1)}
-    provider = provider if provider is not None else VeniceProvider()
+    workspace_home = workspace_home or os.environ.get("NOVELA_WORKSPACE_HOME")
+    home = Path(workspace_home).resolve(strict=True) if workspace_home else None
+    if home is not None:
+        for root in sorted(home.iterdir()):
+            if (re.fullmatch(r"novel-[0-9a-f]{32}", root.name) and root.is_dir()
+                    and root.resolve() == root and root not in configured and (root / "project.md").is_file()):
+                workspaces[root.name] = root
+    provider = provider if provider is not None else provider_from_environment()
     guard = Lock()
     active_id: str | None = None
     active_service: DraftGeneration | None = None
-    busy = False
+    active_response: _DraftResponse | None = None
+    workspace_names = {}
+    for key, path in workspaces.items():
+        if key.startswith("novel-"):
+            try:
+                workspace_names[key] = Workspace(path).project.metadata["title"]
+            except WorkspaceError:
+                pass
 
     app = FastAPI(
         title="Novela", dependencies=[Depends(_validate_local_request)],
@@ -156,14 +249,24 @@ def create_app(
             raise HTTPException(409, "The active workspace changed. Reopen your workspace.")
         return workspaces[active_id], active_service
 
+    def writable_workspace(request: Request, project_sha256: str | None = None) -> Workspace:
+        root, _ = require_active(request)
+        require_idle()
+        if request.headers.get("x-novela-workspace") is None:
+            raise HTTPException(409, "A workspace ID is required to save changes.")
+        workspace = load_workspace(root)
+        if project_sha256 is not None and workspace.project.sha256 != project_sha256:
+            raise HTTPException(409, "Project metadata changed. Reload the workspace.")
+        return workspace
+
     def require_idle() -> None:
-        if busy:
+        if active_response is not None:
             raise HTTPException(409, "A generation is active.")
 
     def release() -> None:
-        nonlocal busy
+        nonlocal active_response
         with guard:
-            busy = False
+            active_response = None
 
     def load_workspace(root: Path) -> Workspace:
         if root.resolve() != root:
@@ -175,7 +278,8 @@ def create_app(
         with guard:
             return {
                 "active_workspace_id": active_id,
-                "workspaces": [{"id": key, "name": path.name} for key, path in workspaces.items()],
+                "can_create": home is not None,
+                "workspaces": [{"id": key, "name": workspace_names.get(key, path.name)} for key, path in workspaces.items()],
             }
 
     @app.post("/api/workspaces")
@@ -193,6 +297,20 @@ def create_app(
                 active_id, active_service = selection.workspace_id, service
             return {"workspace_id": active_id, "title": project.project.metadata["title"]}
 
+    @app.post("/api/workspaces/create", status_code=201)
+    def create_new_workspace(options: WorkspaceTitle):
+        nonlocal active_id, active_service
+        with guard:
+            require_idle()
+            if home is None:
+                raise HTTPException(409, "Configure NOVELA_WORKSPACE_HOME to create workspaces.")
+            root = create_workspace(home, options.title)
+            active_service = DraftGeneration(root, provider)
+            workspaces[root.name] = root
+            workspace_names[root.name] = options.title.strip()
+            active_id = root.name
+            return {"workspace_id": active_id}
+
     @app.get("/api/project")
     def get_project(request: Request):
         with guard:
@@ -202,11 +320,37 @@ def create_app(
                 "workspace_id": active_id,
                 "id": workspace.project.metadata["id"],
                 "title": workspace.project.metadata["title"],
+                "sha256": workspace.project.sha256,
+                "shared_directives": path_list(workspace.project, "shared_directives"),
                 "chapters": [
                     {key: chapter.metadata[key] for key in ("id", "title", "status", "canon_status")}
                     for chapter in workspace.chapters.values()
                 ],
             }
+
+    @app.post("/api/chapters", status_code=201)
+    def insert_chapter(options: InsertChapter, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            return {"chapter_id": workspace.insert_chapter(options.title, options.position)}
+
+    @app.put("/api/project/order")
+    def save_order(options: ProjectOrder, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            workspace.save_order(options.order)
+            return {"order": options.order}
+
+    @app.put("/api/project/directives")
+    def save_directives(options: SharedDirectives, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            paths = list(dict.fromkeys(options.paths))
+            for path in paths:
+                if not path.startswith("directives/") or workspace.read(path).metadata.get("status") != "approved":
+                    raise WorkspaceError("Select approved Markdown files from directives/.")
+            workspace.update_project({"shared_directives": paths})
+            return {"paths": paths}
 
     @app.get("/api/chapters/{chapter_id}")
     def get_chapter(chapter_id: str, request: Request):
@@ -222,16 +366,17 @@ def create_app(
     @app.put("/api/chapters/{chapter_id}")
     def save_chapter(chapter_id: str, edit: EditChapter, request: Request):
         with guard:
-            root, _ = require_active(request)
-            require_idle()
-            if request.headers.get("x-novela-workspace") is None:
-                raise HTTPException(409, "A workspace ID is required to save a chapter.")
-            workspace = load_workspace(root)
+            workspace = writable_workspace(request)
             chapter = workspace.chapters.get(chapter_id)
             if chapter is None:
                 raise HTTPException(404, "Chapter not found.")
+            changes = {key: value for key in ("status", "title", "canon_status")
+                       if (value := getattr(edit, key)) is not None and value != chapter.metadata[key]}
             if chapter.metadata["status"].strip().casefold() == "locked":
-                raise HTTPException(409, "The chapter is locked.")
+                if changes != {"status": "draft"} or edit.body is not None or edit.context is not None:
+                    raise HTTPException(409, "The chapter is locked. Unlock it before editing.")
+            if edit.title is not None and not edit.title.strip():
+                raise WorkspaceError("Provide a chapter title.")
             stale = "The manuscript changed. Reload the chapter before saving."
             if edit.sha256 != chapter.sha256:
                 raise HTTPException(409, stale)
@@ -242,22 +387,138 @@ def create_app(
             if sha256(original).hexdigest() != edit.sha256:
                 raise HTTPException(409, stale)
             body = chapter.body if edit.body is None else edit.body
-            updated = manuscript_bytes(original, chapter, body, edit.context)
+            if edit.context is not None and edit.context != path_list(chapter, "context", required=True):
+                changes["context"] = edit.context
+            updated = edit_markdown(original, chapter, body, changes)
             saved = parse_markdown(updated.decode("utf-8"), chapter.path)
             if updated != original:
                 if workspace.resolve(chapter.path).read_bytes() != original:
                     raise HTTPException(409, stale)
+                revisions = target.parent / ".novela-revisions"
+                revisions.mkdir(exist_ok=True)
+                if revisions.resolve(strict=True) != revisions:
+                    raise WorkspaceError("The manuscript revision directory was redirected.")
+                snapshot = revisions / (chapter.sha256 + ".md")
+                if snapshot.exists() or snapshot.is_symlink():
+                    if snapshot.resolve(strict=True) != snapshot or snapshot.read_bytes() != original:
+                        raise WorkspaceError("The existing manuscript snapshot does not match.")
+                else:
+                    replace_file(snapshot, original)
                 replace_file(target, updated)
             return {"manuscript": saved, "outline": workspace.read(f"chapters/{chapter_id}/outline.md")}
+
+    @app.put("/api/chapters/{chapter_id}/outline")
+    def save_outline(chapter_id: str, edit: EditOutline, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            chapter = workspace.chapters.get(chapter_id)
+            if chapter is None:
+                raise HTTPException(404, "Chapter not found.")
+            if chapter.metadata["status"].strip().casefold() == "locked":
+                raise HTTPException(409, "The chapter is locked.")
+            if edit.status == "approved" and (not edit.body.strip() or not edit.scene_outcome.strip()):
+                raise WorkspaceError("Write an outline and scene outcome before approving the outline.")
+            outline = workspace.read(f"chapters/{chapter_id}/outline.md")
+            target = workspace.resolve(outline.path)
+            original = target.read_bytes()
+            if outline.sha256 != edit.sha256 or sha256(original).hexdigest() != edit.sha256:
+                raise HTTPException(409, "The outline changed. Reopen the chapter before saving.")
+            updated = edit_markdown(original, outline, edit.body, {
+                key: value for key, value in edit.model_dump(exclude={"body", "sha256"}).items()
+                if value != outline.metadata.get(key)
+            })
+            saved = parse_markdown(updated.decode("utf-8"), outline.path)
+            if updated != original:
+                replace_file(target, updated)
+            return saved
+
+    @app.get("/api/documents")
+    def list_documents(request: Request, chapter_id: str):
+        with guard:
+            root, _ = require_active(request)
+            workspace = load_workspace(root)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            documents = []
+            for path in workspace.document_paths():
+                issue = None
+                warnings = []
+                try:
+                    _, _, warnings = select_chapter_context(workspace, chapter_id, [path])
+                except WorkspaceError as error:
+                    issue = str(error)
+                documents.append({"path": path, "issue": issue, "warnings": warnings,
+                                  "editable": not path.startswith("chapters/") or not path.endswith("/manuscript.md")})
+            return {"documents": documents}
+
+    @app.post("/api/documents", status_code=201)
+    def create_document(options: CreateDocument, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            target = workspace.author_document(options.path, missing_ok=True)
+            parts = options.path.split("/")
+            if parts[0] == "chapters":
+                chapter = workspace.chapters[parts[1]]
+                if chapter.metadata["status"].strip().casefold() == "locked":
+                    raise HTTPException(409, "The chapter is locked.")
+                if parts[2] == "outline.md":
+                    raise WorkspaceError("Use the existing outline for this chapter.")
+                status = "historical" if parts[2] == "original.md" else "planned"
+            else:
+                status = "draft"
+            if target.exists() or target.is_symlink():
+                raise HTTPException(409, "A document already exists at that path.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if workspace.author_document(options.path, missing_ok=True) != target:
+                raise WorkspaceError("The destination changed.")
+            data = new_markdown({"status": status})
+            with target.open("xb") as stream:
+                stream.write(data)
+            return {"path": options.path, "markdown": data.decode("utf-8"), "sha256": sha256(data).hexdigest()}
+
+    @app.get("/api/documents/{path:path}")
+    def get_document(path: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            workspace = load_workspace(root)
+            target = workspace.author_document(path)
+            original = target.read_bytes()
+            try:
+                markdown = original.decode("utf-8")
+            except UnicodeError as error:
+                raise WorkspaceError("This file is not UTF-8 Markdown.") from error
+            return {"path": path, "markdown": markdown, "sha256": sha256(original).hexdigest()}
+
+    @app.put("/api/documents/{path:path}")
+    def save_document(path: str, edit: EditDocument, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            target = workspace.author_document(path)
+            parts = path.split("/")
+            if parts[0] == "chapters" and workspace.chapters[parts[1]].metadata["status"].strip().casefold() == "locked":
+                raise HTTPException(409, "The chapter is locked.")
+            original = target.read_bytes()
+            if sha256(original).hexdigest() != edit.sha256:
+                raise HTTPException(409, "The document changed. Reopen it before saving.")
+            document = parse_markdown(edit.markdown, path)
+            updated = edit.markdown.encode("utf-8")
+            if updated != original:
+                replace_file(target, updated)
+            return {"path": path, "markdown": edit.markdown, "sha256": document.sha256}
+
+    @app.get("/api/providers")
+    def get_provider():
+        return {"name": "Venice" if isinstance(provider, VeniceProvider) else "OpenAI-compatible",
+                "base_url": provider.base_url}
 
     @app.post("/api/models/refresh")
     def refresh_models(request: Request):
         with guard:
-            require_active(request)
+            _, service = require_active(request)
             require_idle()
             return {"models": [
                 {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline}
-                for model in provider.list_models()
+                for model in service.refresh_models()
             ]}
 
     @app.post("/api/context/preview")
@@ -269,13 +530,39 @@ def create_app(
 
     @app.post("/api/generations")
     def generate(approval: ApproveDraft, request: Request):
-        nonlocal busy
+        nonlocal active_response
         with guard:
             _, service = require_active(request)
             require_idle()
-            response = _DraftResponse(service, approval.approval_id, release)
-            busy = True
-            return response
+            active_response = _DraftResponse(service, approval.approval_id, release)
+            return active_response
+
+    @app.post("/api/generations/{run_id}/cancel", status_code=202)
+    def cancel_generation(run_id: str, request: Request):
+        with guard:
+            require_active(request)
+            if active_response is None or active_response.run_id != run_id:
+                raise HTTPException(409, "This run is no longer active.")
+            active_response.cancelled.set()
+            return {"run_id": run_id}
+
+    @app.get("/api/generations")
+    def list_generations(chapter_id: str, request: Request):
+        with guard:
+            root, service = require_active(request)
+            if chapter_id not in load_workspace(root).chapters:
+                raise HTTPException(404, "Chapter not found.")
+            return {"runs": service.list_candidates(chapter_id)}
+
+    @app.post("/api/generations/{run_id}/reject")
+    def reject_generation(run_id: str, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            try:
+                return service.reject(run_id)
+            except FileNotFoundError:
+                raise HTTPException(404, "Run not found.") from None
 
     @app.get("/api/generations/{run_id}")
     def get_generation(run_id: str, request: Request):
@@ -295,5 +582,13 @@ def create_app(
                 return service.accept(run_id)
             except FileNotFoundError:
                 raise HTTPException(404, "Run not found.") from None
+
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if (frontend / "index.html").is_file() and (frontend / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        def writing_view():
+            return FileResponse(frontend / "index.html")
 
     return app

@@ -162,6 +162,7 @@ def test_workspace_to_accepted_draft_through_http(api, workspace):
     assert status == 200
     assert listing == {
         "active_workspace_id": None,
+        "can_create": False,
         "workspaces": [{"id": "1", "name": "novel"}, {"id": "2", "name": "other-novel"}],
     }
     assert headers["Cache-Control"] == "no-store"
@@ -282,4 +283,194 @@ def test_generation_sends_deltas_before_finishing_and_blocks_switch(api, monkeyp
         assert request(port, f"/api/generations/{run_id}/accept", {})[0] == 409
     finally:
         allow_finish.set()
+        connection.close()
+
+
+def test_workspace_library_and_context_picker(api, workspace):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    (workspace / "runs").mkdir()
+    (workspace / "runs" / "private.md").write_text("private", encoding="utf-8")
+    status, response, _ = request(port, f"/api/documents?chapter_id={CHAPTER}", headers=headers)
+    assert status == 200
+    entries = {item["path"]: item for item in response["documents"]}
+    assert entries["bible/characters/mira.md"]["issue"] is None
+    assert "timeline" in entries["bible/lore/later-discovery.md"]["issue"]
+    assert not entries[f"chapters/{CHAPTER}/manuscript.md"]["editable"]
+    assert "runs/private.md" not in entries
+
+    route = "/api/documents/bible/characters/mira.md"
+    status, original, _ = request(port, route, headers=headers)
+    assert status == 200
+    edit = {"markdown": original["markdown"] + "\nMira checks the tide.\n", "sha256": original["sha256"]}
+    assert request(port, route, edit, method="PUT")[0] == 409
+    assert request(port, route, edit | {"markdown": "invalid"}, method="PUT", headers=headers)[0] == 422
+    assert request(port, route, edit, method="PUT", headers=headers)[0] == 200
+    assert request(port, route, edit, method="PUT", headers=headers)[0] == 409
+    assert request(port, "/api/documents/runs/private.md", headers=headers)[0] == 422
+    assert request(port, "/api/documents/chapters/arrival/outline.md", edit, method="PUT", headers=headers)[0] == 409
+    assert "Mira checks the tide." in preview(port)["request_preview"]["messages"][1]["content"]
+
+
+def test_author_can_insert_reorder_lock_and_create_documents(api, workspace):
+    port, _ = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    project = request(port, "/api/project", headers=headers)[1]
+    insertion = {"title": "The Arrival of Snow", "position": 1, "project_sha256": project["sha256"]}
+    status, response, _ = request(port, "/api/chapters", insertion, headers=headers)
+    assert status == 201
+    new_id = response["chapter_id"]
+    assert request(port, "/api/chapters", insertion, headers=headers)[0] == 409
+    project = request(port, "/api/project", headers=headers)[1]
+    ids = [chapter["id"] for chapter in project["chapters"]]
+    assert ids[1] == new_id
+    bad_order = {"order": ids[:-1], "project_sha256": project["sha256"]}
+    assert request(port, "/api/project/order", bad_order, method="PUT", headers=headers)[0] == 422
+    move = {"order": ids[:1] + ids[2:] + [new_id], "project_sha256": project["sha256"]}
+    assert request(port, "/api/project/order", move, method="PUT", headers=headers)[0] == 200
+    assert request(port, "/api/project/directives", {"paths": [], "project_sha256": project["sha256"]},
+                   method="PUT", headers=headers)[0] == 409
+
+    route = f"/api/chapters/{new_id}"
+    chapter = request(port, route, headers=headers)[1]
+    raw = (workspace / "chapters" / new_id / "manuscript.md").read_bytes()
+    change = {"sha256": chapter["manuscript"]["sha256"], "status": "locked", "body": "Snow fell."}
+    status, locked, _ = request(port, route, change, method="PUT", headers=headers)
+    assert status == 200
+    assert locked["manuscript"]["metadata"]["status"] == "locked"
+    snapshots = workspace / "chapters" / new_id / ".novela-revisions"
+    assert (snapshots / (change["sha256"] + ".md")).read_bytes() == raw
+    unlock = {"sha256": locked["manuscript"]["sha256"], "status": "draft"}
+    assert request(port, route, unlock | {"body": "changed"}, method="PUT", headers=headers)[0] == 409
+    assert request(port, route, unlock, method="PUT", headers=headers)[0] == 200
+
+    note = {"path": f"chapters/{new_id}/notes.md"}
+    assert request(port, "/api/documents", note, headers=headers)[0] == 201
+    assert request(port, "/api/documents", note, headers=headers)[0] == 409
+    assert request(port, "/api/documents", {"path": "bible/../../escape.md"}, headers=headers)[0] == 422
+
+
+def test_created_workspaces_are_discovered_on_restart(tmp_path):
+    from app.workspace import Workspace, create_workspace
+    root = create_workspace(tmp_path.resolve(), "A new novel")
+    assert Workspace(root).project.metadata["title"] == "A new novel"
+    assert Workspace(root).order == ["ch-001"]
+    app = create_app([], workspace_home=tmp_path, provider=MockVenice())
+    listing = next(route.endpoint for route in app.routes if route.path == "/api/workspaces" and "GET" in route.methods)
+    assert listing()["workspaces"] == [{"id": root.name, "name": "A new novel"}]
+
+
+@pytest.mark.parametrize("operation", ["continue", "revise"])
+def test_generation_modes_and_history(api, workspace, operation):
+    port, _ = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    path = f"/api/chapters/{CHAPTER}"
+    chapter = request(port, path, headers=headers)[1]["manuscript"]
+    body = "First.\r\nSelected prose. Last."
+    edit = {"sha256": chapter["sha256"], "body": body}
+    status, response, _ = request(port, path, edit, method="PUT", headers=headers)
+    assert status == 200
+    options = {"chapter_id": CHAPTER, "model": MODEL, "operation": operation,
+               "manuscript_sha256": response["manuscript"]["sha256"]}
+    if operation == "revise":
+        start = body.replace("\r\n", "\n").index("Selected")
+        options["selection"] = [start, start + len("Selected prose.")]
+    status, proposed, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 200, proposed
+    assert proposed["operation"] == operation
+    assert "Selected prose." in proposed["request_preview"]["messages"][1]["content"]
+    status, values, _ = request(port, "/api/generations", {"approval_id": proposed["approval_id"]}, headers=headers)
+    assert status == 200
+    result = stream_events(values)[-1][1]
+    run = f"/api/generations/{result['run_id']}"
+    candidate = request(port, run, headers=headers)[1]["candidate"]
+    assert request(port, path, headers=headers)[1]["manuscript"]["body"] == body
+    assert request(port, run + "/accept", {}, headers=headers)[0] == 200
+    expected = body + "\r\n\r\n" + candidate if operation == "continue" else body.replace("Selected prose.", candidate)
+    assert request(port, path, headers=headers)[1]["manuscript"]["body"] == expected
+    history = request(port, f"/api/generations?chapter_id={CHAPTER}", headers=headers)[1]["runs"]
+    assert len(history) == 1 and history[0]["accepted_at"] and history[0]["operation"] == operation
+
+
+def test_rejected_candidate_is_retained_and_cannot_be_accepted(api):
+    port, _ = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    run_id, _ = generate(port)
+    run = "/api/generations/" + run_id
+    assert request(port, run + "/reject", {})[0] == 200
+    assert request(port, run + "/accept", {})[0] == 409
+    saved = request(port, run)[1]
+    assert saved["candidate"] and saved["result"]["rejected_at"]
+
+
+def test_outline_edit_validates_approval_and_stale_hash(api):
+    port, _ = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    chapter = request(port, f"/api/chapters/{CHAPTER}", headers=headers)[1]
+    route = f"/api/chapters/{CHAPTER}/outline"
+    options = {"sha256": chapter["outline"]["sha256"], "status": "approved",
+               "body": "Mira checks the western pier.", "scene_outcome": "", "fixed_facts": []}
+    assert request(port, route, options, method="PUT", headers=headers)[0] == 422
+    options["scene_outcome"] = "Mira finds the tide marker."
+    assert request(port, route, options, method="PUT", headers=headers)[0] == 200
+    assert request(port, route, options, method="PUT", headers=headers)[0] == 409
+    assert "Mira finds the tide marker." in preview(port)["request_preview"]["messages"][1]["content"]
+
+
+def test_custom_provider_and_token_pricing(monkeypatch):
+    from app.main import provider_from_environment
+    from app.generation import _estimated_cost
+    from app.providers import TokenUsage
+    monkeypatch.setenv("NOVELA_PROVIDER_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("NOVELA_PROVIDER_MODEL", "fictional-model")
+    monkeypatch.setenv("NOVELA_PROVIDER_CONTEXT_TOKENS", "32768")
+    monkeypatch.setenv("NOVELA_PROVIDER_TOKEN_FIELD", "max_tokens")
+    monkeypatch.delenv("NOVELA_PROVIDER_KEY_ENV", raising=False)
+    provider = provider_from_environment()
+    assert [(model.id, model.context_capacity) for model in provider.list_models()] == [("fictional-model", 32768)]
+    payload = provider.prepare_completion("fictional-model", [{"role": "user", "content": "Write a line."}], 100).payload()
+    assert payload["max_tokens"] == 100 and "stream_options" not in payload and "venice_parameters" not in payload
+    rates = {"input": 2.0, "output": 10.0, "cache_input": 0.5, "cache_write": 3.0, "cache_write_1h": 4.0}
+    usage = TokenUsage(prompt_tokens=1000, completion_tokens=100, cache_read_tokens=500, cache_write_tokens=100,
+                       cache_write_5m_tokens=25, cache_write_1h_tokens=75)
+    assert _estimated_cost(rates, usage) == pytest.approx((800 + 1000 + 250 + 75 + 300) / 1e6)
+    assert _estimated_cost(rates, TokenUsage(prompt_tokens=1000)) is None
+
+
+def test_cancel_route_saves_text_flushed_before_stop(api, monkeypatch):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    ready = Event()
+
+    def stream(_prepared):
+        yield TextDelta("Already saved.")
+        assert ready.wait(4)
+        yield TextDelta("Read after the stop.")
+
+    monkeypatch.setattr(provider, "stream_completion", stream)
+    approval = preview(port)["approval_id"]
+    connection = HTTPConnection("127.0.0.1", port, timeout=6)
+    try:
+        connection.request("POST", "/api/generations", body=json.dumps({"approval_id": approval}),
+                           headers={"Content-Type": "application/json", "X-Novela-Workspace": "1"})
+        response = connection.getresponse()
+        start = b"".join(response.readline() for _ in range(3)).decode("utf-8")
+        run_id = stream_events(start)[0][1]["run_id"]
+        delta = b"".join(response.readline() for _ in range(3)).decode("utf-8")
+        assert stream_events(delta)[0] == ("delta", {"text": "Already saved."})
+        assert request(port, f"/api/generations/{run_id}/cancel", {},
+                       headers={"X-Novela-Workspace": "2"})[0] == 409
+        assert request(port, f"/api/generations/{run_id}/cancel", {},
+                       headers={"X-Novela-Workspace": "1"})[0] == 202
+        ready.set()
+        done = stream_events(response.read().decode("utf-8"))[0][1]
+        assert done["status"] == "cancelled" and done["word_count"] == 2
+        saved = request(port, f"/api/generations/{run_id}")[1]
+        assert saved["candidate"] == "Already saved."
+    finally:
+        ready.set()
         connection.close()

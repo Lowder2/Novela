@@ -8,12 +8,12 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import re
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 
 from .context import build_context, estimate_tokens
 from .metadata import WorkspaceError, manuscript_bytes
-from .providers import OpenAIProvider, PreparedCompletion, ProviderError, TextDelta
+from .providers import ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage
 from .workspace import Workspace, replace_file
 
 
@@ -30,6 +30,9 @@ class _PendingDraft:
     estimated_total_tokens: int
     capacity_limit: int | None
     retain_prompt: bool
+    operation: str
+    selection: list[int] | None
+    target_words: int
 
 
 _generation_lock = Lock()
@@ -70,6 +73,28 @@ def _provider_diagnostic(error: ProviderError) -> dict:
     }
 
 
+def _estimated_cost(rates: dict[str, float] | None, usage: TokenUsage | None) -> float | None:
+    if not rates or usage is None or usage.prompt_tokens is None or usage.completion_tokens is None:
+        return None
+    cache_reads = usage.cache_read_tokens or 0
+    short_writes, long_writes = usage.cache_write_5m_tokens or 0, usage.cache_write_1h_tokens or 0
+    writes = usage.cache_write_tokens if usage.cache_write_tokens is not None else short_writes + long_writes
+    if short_writes + long_writes > writes or cache_reads + writes > usage.prompt_tokens:
+        return None
+    if "cache_write_1h" in rates and writes and short_writes + long_writes != writes:
+        return None
+    if ((cache_reads and "cache_input" not in rates) or (long_writes and "cache_write_1h" not in rates)):
+        return None
+    write_rate = rates.get("cache_write", rates["input"])
+    return (
+        (usage.prompt_tokens - cache_reads - writes) * rates["input"]
+        + usage.completion_tokens * rates["output"]
+        + cache_reads * rates.get("cache_input", 0)
+        + (writes - long_writes) * write_rate
+        + long_writes * rates.get("cache_write_1h", 0)
+    ) / 1_000_000
+
+
 class DraftGeneration:
     """A backend service bound to one explicitly opened workspace and provider."""
 
@@ -82,6 +107,11 @@ class DraftGeneration:
             raise GenerationError("The workspace root must be a directory.")
         self._provider = provider
         self._pending: _PendingDraft | None = None
+        self._catalog: list[ModelInfo] = []
+
+    def refresh_models(self) -> list[ModelInfo]:
+        self._catalog = self._provider.list_models()
+        return self._catalog
 
     def prepare(
         self, chapter_id: str, *, model: str,
@@ -89,6 +119,8 @@ class DraftGeneration:
         target_words: int = 1000, model_profile: str | None = None,
         max_completion_tokens: int = 2048, context_capacity: int | None = None,
         safety_margin: int = 256, retain_prompt: bool = False,
+        operation: str = "draft", selection: tuple[int, int] | None = None,
+        manuscript_sha256: str | None = None,
     ) -> dict:
         """Preview offline. A new preview replaces the previous pending approval."""
         with _exclusive_generation():
@@ -99,20 +131,26 @@ class DraftGeneration:
                 self._root, chapter_id, model=model, instruction=instruction,
                 target_words=target_words, model_profile=model_profile,
                 max_completion_tokens=max_completion_tokens, safety_margin=safety_margin,
-                context_capacity=context_capacity,
+                context_capacity=context_capacity, operation=operation, selection=selection,
+                manuscript_sha256=manuscript_sha256,
             )
             request = self._provider.prepare_completion(**preview["request_preview"])
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
             total_tokens = input_tokens + max_completion_tokens + safety_margin
             budget = preview["budget"]
             budget.update(estimated_input_tokens=input_tokens, estimated_total_tokens=total_tokens)
+            catalog_model = next((item for item in self._catalog if item.id == model), None)
+            if catalog_model is not None:
+                budget["estimated_cost_usd"] = _estimated_cost(
+                    catalog_model.pricing_usd_per_million, TokenUsage(input_tokens, max_completion_tokens)
+                )
             if context_capacity is not None and total_tokens > context_capacity:
                 if budget["status"] != "exceeded":
                     preview["warnings"].append("The full request estimate exceeds the supplied capacity.")
                 budget["status"] = "exceeded"
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, tuple(preview["source_hashes"].items()),
-                total_tokens, context_capacity, retain_prompt,
+                total_tokens, context_capacity, retain_prompt, operation, preview.get("selection"), target_words,
             )
             return preview | {
                 "approval_id": self._pending.approval_id,
@@ -129,7 +167,7 @@ class DraftGeneration:
                     return data
         raise GenerationError("The generation ended without a result.")
 
-    def stream(self, approval_id: str) -> Generator[tuple[str, dict], None, None]:
+    def stream(self, approval_id: str, cancelled: Event | None = None) -> Generator[tuple[str, dict], None, None]:
         """Yield run events as durable progress is made. Close to stop a partial run."""
         with _exclusive_generation():
             draft = self._pending
@@ -137,10 +175,10 @@ class DraftGeneration:
                 raise GenerationError("Approve the current draft preview before generating.")
             self._pending = None
             self._verify_sources(draft)
-            capacity = self._verify_catalog(draft)
+            model = self._verify_catalog(draft)
             self._verify_sources(draft)
             try:
-                yield from self._save_run(draft, capacity)
+                yield from self._save_run(draft, model, cancelled)
             except OSError:
                 raise GenerationError("The generation run could not be saved.") from None
 
@@ -154,10 +192,10 @@ class DraftGeneration:
         except WorkspaceError:
             raise GenerationError("Workspace sources changed or became invalid. Prepare a new preview.") from None
 
-    def _verify_catalog(self, draft: _PendingDraft) -> int:
+    def _verify_catalog(self, draft: _PendingDraft) -> ModelInfo:
         if draft.capacity_limit is not None and draft.estimated_total_tokens > draft.capacity_limit:
             raise GenerationError("The estimated request exceeds the supplied context limit.")
-        matches = [model for model in self._provider.list_models()
+        matches = [model for model in self.refresh_models()
                    if model.id == draft.request.requested_model]
         if len(matches) != 1 or matches[0].offline is True:
             raise GenerationError("The selected model is unavailable in the provider catalog.")
@@ -166,9 +204,11 @@ class DraftGeneration:
             raise GenerationError("The provider catalog does not specify this model's context capacity.")
         if draft.estimated_total_tokens > capacity:
             raise GenerationError("The estimated request exceeds the selected model's context capacity.")
-        return capacity
+        return matches[0]
 
-    def _save_run(self, draft: _PendingDraft, capacity: int) -> Generator[tuple[str, dict], None, None]:
+    def _save_run(
+        self, draft: _PendingDraft, model: ModelInfo, cancelled: Event | None,
+    ) -> Generator[tuple[str, dict], None, None]:
         runs = self._root / "runs"
         runs.mkdir(exist_ok=True)
         _require_direct_path(runs)
@@ -179,13 +219,15 @@ class DraftGeneration:
             "schema_version": 1,
             "run_id": run_id,
             "chapter_id": draft.chapter_id,
-            "operation": "draft",
+            "operation": draft.operation,
+            "selection": draft.selection,
             "provider_url": draft.request.url,
             "requested_model": draft.request.requested_model,
             "payload_sha256": sha256(draft.request.body).hexdigest(),
             "source_hashes": dict(draft.source_hashes),
             "estimated_total_tokens": draft.estimated_total_tokens,
-            "catalog_context_capacity": capacity,
+            "catalog_context_capacity": model.context_capacity,
+            "pricing_usd_per_million": model.pricing_usd_per_million,
         }
         if draft.retain_prompt:
             request["payload"] = draft.request.payload()
@@ -194,6 +236,9 @@ class DraftGeneration:
             "run_id": run_id,
             "chapter_id": draft.chapter_id,
             "status": "running",
+            "operation": draft.operation,
+            "target_words": draft.target_words,
+            "word_count": 0,
             "started_at": _now(),
             "finished_at": None,
             "requested_model": draft.request.requested_model,
@@ -207,6 +252,8 @@ class DraftGeneration:
         }
         _write_result(directory, result)
         has_text = False
+        words = 0
+        inside_word = False
         try:
             with (directory / "request.json").open("x", encoding="utf-8") as stream:
                 json.dump(request, stream, ensure_ascii=False, indent=2)
@@ -214,8 +261,19 @@ class DraftGeneration:
             with (directory / "candidate.md").open("x", encoding="utf-8", newline="\n") as candidate:
                 yield "start", {"run_id": run_id, "chapter_id": draft.chapter_id}
                 with closing(self._provider.stream_completion(draft.request)) as events:
-                    for event in events:
+                    while cancelled is None or not cancelled.is_set():
+                        event = next(events, None)
+                        if cancelled is not None and cancelled.is_set():
+                            result.update(status="cancelled")
+                            break
+                        if event is None:
+                            raise ProviderError("The stream ended without a terminal result.")
                         if isinstance(event, TextDelta):
+                            words += len(re.findall(r"\S+", event.text))
+                            if inside_word and event.text and not event.text[0].isspace():
+                                words -= 1
+                            if event.text:
+                                inside_word = not event.text[-1].isspace()
                             candidate.write(event.text)
                             candidate.flush()
                             has_text = has_text or bool(event.text)
@@ -228,11 +286,14 @@ class DraftGeneration:
                                 request_id=event.request_id,
                                 inference_request_id=event.inference_request_id,
                                 usage=asdict(event.usage) if event.usage is not None else None,
+                                estimated_cost_usd=_estimated_cost(
+                                    model.pricing_usd_per_million, event.usage
+                                ) if event.resolved_model in (None, model.id) else None,
                                 error=_provider_diagnostic(event.error) if event.error is not None else None,
                             )
                             break
                     else:
-                        raise ProviderError("The stream ended without a terminal result.")
+                        result.update(status="cancelled")
         except ProviderError as error:
             result.update(
                 status="incomplete" if has_text else "failed",
@@ -251,6 +312,7 @@ class DraftGeneration:
         finally:
             if result["status"] != "running":
                 result["finished_at"] = _now()
+                result["word_count"] = words
                 _write_result(directory, result)
         yield "done", result
 
@@ -278,21 +340,53 @@ class DraftGeneration:
             text = ""
         return {"result": result, "candidate": text}
 
+    def list_candidates(self, chapter_id: str) -> list[dict]:
+        runs = self._root / "runs"
+        if not runs.exists() and not runs.is_symlink():
+            return []
+        _require_direct_path(runs)
+        results = []
+        for directory in runs.iterdir():
+            if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
+                continue
+            _require_direct_path(directory)
+            path = directory / "result.json"
+            if not path.exists():
+                continue
+            _require_direct_path(path)
+            result = json.loads(path.read_text(encoding="utf-8"))
+            if result["chapter_id"] == chapter_id:
+                results.append(result)
+        return sorted(results, key=lambda result: result["started_at"], reverse=True)
+
+    def reject(self, run_id: str) -> dict:
+        with _exclusive_generation():
+            directory = self._run_directory(run_id)
+            result = self.read_candidate(run_id)["result"]
+            if result["status"] == "running" or result.get("accepted_at") or (directory / "previous.md").exists():
+                raise GenerationError("This candidate cannot be rejected.")
+            if not result.get("rejected_at"):
+                result["rejected_at"] = _now()
+                _write_result(directory, result)
+            return result
+
     def accept(self, run_id: str) -> dict:
         """Replace the approved chapter body while preserving its exact front matter."""
         with _exclusive_generation():
             directory = self._run_directory(run_id)
             review = self.read_candidate(run_id)
             result, candidate = review["result"], review["candidate"]
-            if result["status"] != "completed" or not candidate.strip():
+            if result["status"] != "completed" or result.get("rejected_at") or not candidate.strip():
                 raise GenerationError("Only a completed run with draft text can be accepted.")
             request_path = directory / "request.json"
             _require_direct_path(request_path)
             with request_path.open(encoding="utf-8") as stream:
                 request = json.load(stream)
             chapter_id = request["chapter_id"]
+            operation = request["operation"]
             if (request["run_id"] != run_id or result["run_id"] != run_id
-                    or result["chapter_id"] != chapter_id or request["operation"] != "draft"):
+                    or result["chapter_id"] != chapter_id or operation not in {"draft", "continue", "revise"}
+                    or result.get("operation", "draft") != operation):
                 raise GenerationError("The draft run records do not agree.")
             workspace = Workspace(self._root)
             if workspace.project.sha256 != request["source_hashes"].get(workspace.project.path):
@@ -308,7 +402,20 @@ class DraftGeneration:
             original = target.read_bytes()
             if sha256(original).hexdigest() != chapter.sha256:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
-            updated = manuscript_bytes(original, chapter, candidate)
+            body = candidate
+            if operation == "continue":
+                newline = "\r\n" if "\r\n" in chapter.body and "\n" not in chapter.body.replace("\r\n", "") else "\n"
+                separator = "" if chapter.body.endswith(newline * 2) else newline if chapter.body.endswith(newline) else newline * 2
+                body = chapter.body + separator + candidate
+            elif operation == "revise":
+                selection = request.get("selection")
+                if (not isinstance(selection, list) or len(selection) != 2
+                        or any(type(index) is not int for index in selection)
+                        or not 0 <= selection[0] < selection[1] <= len(chapter.body)):
+                    raise GenerationError("The saved revision selection is invalid.")
+                start, end = selection
+                body = chapter.body[:start] + candidate + chapter.body[end:]
+            updated = manuscript_bytes(original, chapter, body)
             backup = directory / "previous.md"
             if backup.exists() or backup.is_symlink():
                 _require_direct_path(backup)
@@ -319,6 +426,8 @@ class DraftGeneration:
             if workspace.resolve(chapter.path).read_bytes() != original:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
             replace_file(target, updated)
+            result["accepted_at"] = _now()
+            _write_result(directory, result)
             return {"run_id": run_id, "chapter_id": chapter_id, "sha256": sha256(updated).hexdigest()}
 
     def recover_interrupted(self) -> int:
