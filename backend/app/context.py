@@ -31,22 +31,30 @@ def _positive(value: int, name: str, *, zero: bool = False) -> None:
         raise WorkspaceError(f"{name} must be {'nonnegative' if zero else 'positive'}")
 
 
-def _timeline_boundary(workspace: Workspace, chapter_id: str) -> int:
-    anchor = workspace.chapters[chapter_id].metadata.get("timeline_after")
-    return workspace.order.index(anchor) if anchor is not None else workspace.order.index(chapter_id) - 1
+def _timeline_boundary(chapter: Document, chapter_id: str, order: list[str]) -> int:
+    anchor = chapter.metadata.get("timeline_after")
+    return order.index(anchor) if anchor is not None else order.index(chapter_id) - 1
 
 
-def previous_chapter_id(workspace: Workspace, chapter_id: str) -> str | None:
-    boundary = _timeline_boundary(workspace, chapter_id)
-    return workspace.order[boundary] if boundary >= 0 else None
+def previous_chapter_id(
+    workspace: Workspace, chapter_id: str, *, order: list[str] | None = None,
+) -> str | None:
+    order = workspace.order if order is None else order
+    boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, order)
+    return order[boundary] if boundary >= 0 else None
 
 
-def _check_timeline(workspace: Workspace, document: Document, boundary: int) -> None:
+def _check_earlier_chapter(path: str, chapter_id: str, boundary: int, order: list[str]) -> None:
+    if order.index(chapter_id) > boundary:
+        raise WorkspaceError(f"{path}: only earlier timeline chapters are eligible")
+
+
+def _check_timeline(document: Document, boundary: int, order: list[str]) -> None:
     if "available_after" in document.metadata:
         after = required_text(document, "available_after")
-        if after not in workspace.order:
+        if after not in order:
             raise WorkspaceError(f"{document.path}: unknown available_after chapter")
-        if workspace.order.index(after) > boundary:
+        if order.index(after) > boundary:
             raise WorkspaceError(f"{document.path}: not eligible at the target timeline")
 
 
@@ -65,7 +73,7 @@ def select_chapter_context(
     workspace: Workspace, chapter_id: str, paths: list[str],
 ) -> tuple[list[Document], list[Document], list[str]]:
     """Validate explicit references for both chapter saves and draft previews."""
-    boundary = _timeline_boundary(workspace, chapter_id)
+    boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
     warnings: list[str] = []
     references: list[Document] = []
     chapter_context: list[Document] = []
@@ -83,8 +91,7 @@ def select_chapter_context(
             if filename == "notes.md" and reference_id == chapter_id:
                 required_text(document, "status")
             elif filename in {"manuscript.md", "original.md", "summary.md"}:
-                if workspace.order.index(reference_id) > boundary:
-                    raise WorkspaceError(f"{path}: only earlier timeline chapters are eligible")
+                _check_earlier_chapter(path, reference_id, boundary, workspace.order)
                 if workspace.chapters[reference_id].metadata["canon_status"] != "canonical":
                     raise WorkspaceError(f"{path}: noncanonical chapter is blocked")
                 if is_summary:
@@ -104,9 +111,32 @@ def select_chapter_context(
             group = chapter_context
         else:
             raise WorkspaceError(f"{path}: unsupported context source")
-        _check_timeline(workspace, document, boundary)
+        _check_timeline(document, boundary, workspace.order)
         group.append(document)
     return references, chapter_context, warnings
+
+
+def validate_reordered_context(workspace: Workspace, order: list[str]) -> None:
+    for chapter_id, chapter in workspace.chapters.items():
+        boundary = _timeline_boundary(chapter, chapter_id, order)
+        for path in dict.fromkeys(path_list(chapter, "context", required=True)):
+            try:
+                references, chapter_context, _ = select_chapter_context(workspace, chapter_id, [path])
+            except WorkspaceError:
+                # Existing problems still surface during context saves and previews.
+                continue
+            document = (references or chapter_context)[0]
+            parts = path.split("/")
+            try:
+                if parts[0] == "chapters" and parts[2] != "notes.md":
+                    _check_earlier_chapter(path, parts[1], boundary, order)
+                _check_timeline(document, boundary, order)
+            except WorkspaceError as error:
+                title = chapter.metadata["title"]
+                raise WorkspaceError(
+                    f"The proposed order would put '{path}' in the future for '{title}' ({chapter_id}). "
+                    f"Remove that reference from '{title}' or choose a different position."
+                ) from error
 
 
 def suggest_bible_context(workspace: Workspace, chapter_id: str, instruction: str, summaries: list[str]) -> list[dict]:
@@ -204,13 +234,13 @@ def build_context(
             raise WorkspaceError("Select a passage containing text.")
     elif selection is not None:
         raise WorkspaceError("Only revision requests accept a passage selection.")
-    boundary = _timeline_boundary(workspace, chapter_id)
+    boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
     groups: dict[str, list[Document]] = {"directives": [], "references": [], "chapter_context": [], "outline": []}
     seen: set[str] = set()
 
     def add(path: str, group: str) -> None:
         document = workspace.read(path)
-        _check_timeline(workspace, document, boundary)
+        _check_timeline(document, boundary, workspace.order)
         if path not in seen:
             seen.add(path)
             groups[group].append(document)

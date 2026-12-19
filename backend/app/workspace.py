@@ -75,7 +75,12 @@ class Workspace:
             if required_text(chapter, "id") != chapter_id:
                 raise WorkspaceError(f"{chapter.path}: id must match its folder and chapter_order")
             required_text(chapter, "title")
-            required_text(chapter, "status")
+            status = chapter.metadata.get("status")
+            if not isinstance(status, str) or status.strip().casefold() not in {"draft", "locked"}:
+                raise WorkspaceError(
+                    f"{chapter.path}: status must be 'draft' or 'locked'. "
+                    "Correct the status in this file and retry."
+                )
             if required_text(chapter, "canon_status") not in {"canonical", "noncanonical"}:
                 raise WorkspaceError(f"{chapter.path}: invalid canon_status")
             path_list(chapter, "context", required=True)
@@ -164,13 +169,28 @@ class Workspace:
 
 
     def save_order(self, order: list[str]) -> None:
+        from .context import previous_chapter_id, validate_reordered_context
+
         if len(order) != len(self.order) or set(order) != set(self.order):
             raise WorkspaceError("Chapter order must include every chapter once.")
+        if order == self.order:
+            return
         for chapter_id, chapter in self.chapters.items():
             anchor = chapter.metadata.get("timeline_after")
             if anchor is not None and order.index(anchor) >= order.index(chapter_id):
-                raise WorkspaceError(f"{chapter.path}: timeline_after must still name an earlier chapter.")
-        self.update_project({"chapter_order": order})
+                anchor_title = self.chapters[anchor].metadata["title"]
+                raise WorkspaceError(
+                    f"{chapter.path}: timeline_after requires '{anchor_title}' to stay before "
+                    f"'{chapter.metadata['title']}'. Choose a position that keeps the flashback after its anchor."
+                )
+
+        validate_reordered_context(self, order)
+        changed = [
+            chapter_id for chapter_id in order
+            if previous_chapter_id(self, chapter_id) != previous_chapter_id(self, chapter_id, order=order)
+        ]
+        review = list(dict.fromkeys([*self.context_review, *changed]))
+        self.update_project({"chapter_order": order, "context_review_chapters": review})
 
     def insert_chapter(self, title: str, position: int, opening_notes: str = "") -> str:
         return self._insert_chapters([(title, "")], position, "canonical", opening_notes)[0]
