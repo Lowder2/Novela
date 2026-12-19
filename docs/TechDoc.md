@@ -447,7 +447,7 @@ The private writing pilot is underway. Completing it and finishing release revie
 - [x] Model-specific configuration is editable without code changes, and unavailable models fail visibly.
 - [x] All manuscripts and Story Bible entries remain readable in a normal text editor if the application is removed.
 
-Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked streams with empty choices, usage and failures, and one authorized live inference smoke test. See [Novela-Next-Milestones.md](Novela-Next-Milestones.md) for current verification results. Earlier results are in the Git history of `docs/Progress.md`.
+Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked streams with empty choices, usage and failures, and one authorized live inference smoke test. The milestone pull requests record feature verification. The [offline performance benchmark](Performance-Benchmark.md) records backend timings and probe results.
 
 ### Open decisions
 
