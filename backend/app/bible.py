@@ -43,13 +43,23 @@ def read_entry(workspace: Workspace, path: str) -> dict:
     if not path.startswith("bible/"):
         raise WorkspaceError("Select a Story Bible entry.")
     document = workspace.read(path)
-    return describe_entry(path, document) | {"body": document.body, "sha256": document.sha256}
+    from .bible_import import authority, provenance
+
+    imported = provenance(workspace, path)
+    source = None
+    if imported:
+        manifest, part = imported
+        source = {"snapshot": manifest["id"], "label": manifest["label"], "source": part["source"],
+                  "start": part["start"], "end": part["end"], "authority": authority(workspace)}
+    entry = describe_entry(path, document) | {"body": document.body, "sha256": document.sha256}
+    return entry | {"source": source} if source is not None else entry
+
+
+def name_key(value: str) -> str:
+    return " ".join(normalize("NFKC", value).casefold().split())
 
 
 def duplicate_entries(workspace: Workspace, title: str, aliases: list[str]) -> list[dict]:
-    def name_key(value: str) -> str:
-        return " ".join(normalize("NFKC", value).casefold().split())
-
     names = {name_key(name) for name in [title, *aliases]} - {""}
     matches = []
     for path in workspace.document_paths():
@@ -96,8 +106,10 @@ def create_entry(
     return describe_entry(path, document) | {"body": document.body, "sha256": document.sha256}
 
 
-def update_entry(workspace: Workspace, path: str, expected_hash: str, changes: dict) -> dict | None:
-    if not path.startswith("bible/"):
+def update_entry(
+    workspace: Workspace, path: str, expected_hash: str, changes: dict, *, allow_directive: bool = False,
+) -> dict | None:
+    if not path.startswith("bible/") and not (allow_directive and path.startswith("directives/")):
         raise WorkspaceError("Select a Story Bible entry.")
     current = workspace.read(path)
     target = workspace.resolve(path)
@@ -111,9 +123,12 @@ def update_entry(workspace: Workspace, path: str, expected_hash: str, changes: d
         check_availability(workspace, changes["available_after"])
     if "available_after" in changes and changes["available_after"] is None:
         changes.pop("available_after")
-        metadata = current.metadata | changes
-        metadata.pop("available_after", None)
-        updated = new_markdown(metadata, body)
+        if "available_after" in current.metadata:
+            metadata = current.metadata | changes
+            metadata.pop("available_after")
+            updated = new_markdown(metadata, body)
+        else:
+            updated = edit_markdown(original, current, body, changes)
     else:
         updated = edit_markdown(original, current, body, changes)
     document = parse_markdown(updated.decode("utf-8"), path)

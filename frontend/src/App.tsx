@@ -8,6 +8,9 @@ import { ChapterRecordView } from './ChapterRecord';
 import { DraftContext, contextTitle } from './DraftContext';
 import { AuthorPreferences, ParagraphCheck } from './AuthorPreferences';
 import { ManuscriptImport } from './ManuscriptImport';
+import { BibleImport, ViewOriginal } from './BibleImport';
+import { CharacterProfile } from './CharacterProfile';
+import type { ProfileChoice } from './api';
 import { AddChapterDialog, ChapterList } from './ChapterList';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
@@ -165,6 +168,8 @@ export default function App() {
   const workspaceDialog = useRef<HTMLDialogElement>(null);
   const [addPosition, setAddPosition] = useState<number | null>(null);
   const [showImport, setShowImport] = useState(false);
+  const [showBibleImport, setShowBibleImport] = useState(false);
+  const [profileChoices, setProfileChoices] = useState<Record<string, ProfileChoice>>({});
   const [showAuthorPreferences, setShowAuthorPreferences] = useState(false);
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
@@ -248,6 +253,7 @@ export default function App() {
     setFiles([]);
     setPreviousSummary(null);
     setContextChoices({});
+    setProfileChoices({});
     setSuggestions([]);
     setSuggestionIssue('');
     setBibleEntry(null);
@@ -256,6 +262,7 @@ export default function App() {
     setRecordEdit(null);
     setRecordPreview(null);
     setEditingBible(false);
+    setShowBibleImport(false);
     setContextSearch('');
     setDuplicates([]);
     setRuns([]);
@@ -622,6 +629,11 @@ export default function App() {
 
   function toggleRequestContext(path: string, included: boolean) {
     setContextChoices(current => ({ ...current, [path]: included }));
+    if (!included) setProfileChoices(current => {
+      const next = { ...current };
+      delete next[path];
+      return next;
+    });
     setPreview(null);
     setError('');
   }
@@ -671,6 +683,7 @@ export default function App() {
         chapter_id: chapterId,
         manuscript_sha256: chapter?.manuscript.sha256,
         context_paths: selectedContext,
+        profiles: selectedContext.flatMap(path => profileChoices[path] ? [profileChoices[path]] : []),
         continuity: continuityChoices,
         project_sha256: project?.sha256,
         context_hashes: Object.fromEntries(files.filter(file => file.sha256 && selectedContext.includes(file.path))
@@ -820,6 +833,7 @@ export default function App() {
             if (event.data.chapter_id !== chapterId) throw new Error('The draft target changed.');
             runId = event.data.run_id;
             streamRunId.current = runId;
+            setProfileChoices({});
             setDraft({ runId, text: '', result: null, targetWords });
           } else if (event.kind === 'delta') {
             if (!stopping.current) setBusy('Streaming candidate…');
@@ -1001,7 +1015,9 @@ export default function App() {
             <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
             <section className="story-bible" aria-labelledby="story-bible-title">
               <h3 id="story-bible-title">Story Bible</h3>
-              <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => startBibleEntry()}>New entry</button>
+              <button type="button" disabled={!!busy || entryBeingEdited || showBibleImport} onClick={() => startBibleEntry()}>New entry</button>
+              <button type="button" disabled={!!busy || entryBeingEdited || showBibleImport}
+                onClick={() => setShowBibleImport(true)}>Import Story Bible</button>
               {bibleEntries.length > 0 && <>
                 <label htmlFor="bible-search">Search title or alias</label>
                 <input id="bible-search" type="search" value={bibleSearch}
@@ -1022,7 +1038,13 @@ export default function App() {
           </aside>
 
           <main className="writing">
-            {editingBible ? (
+            {showBibleImport ? <BibleImport project={project} onClose={() => setShowBibleImport(false)} onChange={async () => {
+              setProject(await api<Project>('/project', undefined, project.workspace_id));
+              await loadFiles(chapterId, project.workspace_id);
+              setBibleEntry(null);
+              setPreview(null);
+              setRecordPreview(null);
+            }} /> : editingBible ? (
               <BibleEditor entry={bibleEntry ?? undefined} seed={bibleSeed} chapters={project.chapters} busy={!!busy}
                 matches={duplicates} clearMatches={() => setDuplicates([])} onCreate={createBibleEntry} onSave={saveBibleEntry}
                 onCancel={() => { setEditingBible(false); setBibleSeed(undefined); setDuplicates([]); setError(''); }} />
@@ -1040,7 +1062,15 @@ export default function App() {
                   </button>
                   <button disabled={!!busy} type="button" onClick={() => { setError(''); setEditingBible(true); }}>Edit entry</button>
                 </div>
+                {bibleEntry.source && <ViewOriginal origin={bibleEntry.source} workspaceId={project.workspace_id} />}
                 <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />
+                {bibleEntry.category === 'character' && <CharacterProfile key={bibleEntry.path} entry={bibleEntry}
+                  workspaceId={project.workspace_id} chapters={project.chapters} onSave={async () => {
+                    setBibleEntry(await api<BibleEntry>(documentRoute(bibleEntry.path, 'bible'), undefined, project.workspace_id));
+                    await loadFiles(chapterId, project.workspace_id);
+                    setProfileChoices({});
+                    setPreview(null);
+                  }} />}
                 <details className="optional bible-advanced">
                   <summary>Advanced editing</summary>
                   <p className="hint">{bibleEntry.path}</p>
@@ -1292,7 +1322,7 @@ export default function App() {
             {view === 'Review' && chapter && <EditorialReview chapter={chapter} chapterId={chapterId}
               projectId={project.id} projectHash={project.sha256} workspaceId={project.workspace_id} candidateId={reviewSource}
               models={models ?? []} files={files.filter(file => !file.issue).map(file => ({
-                path: file.path, label: contextTitle(file, file.path),
+                path: file.path, label: contextTitle(file, file.path), profile_context: file.profile_context,
               }))} continuity={continuityChoices} busy={!!busy} unsaved={hasEdits} retainPrompt={false}
               onRefreshModels={() => void refreshModels(project.workspace_id)} onAction={(label, action) => void perform(label, action)}
               onClose={() => setView(reviewSource && draft ? 'Candidate' : 'Manuscript')}
@@ -1416,6 +1446,10 @@ export default function App() {
 
                 <DraftContext files={files} previous={previousSummary} enabled={project.use_previous_chapter_summary}
                   selected={selectedContext} suggestions={suggestions} suggestionIssue={suggestionIssue}
+                  profiles={profileChoices} onProfile={choice => {
+                    setProfileChoices(previous => ({ ...previous, [choice.path]: choice }));
+                    setPreview(null);
+                  }}
                   disabled={!!busy || entryBeingEdited} onPreference={setPreviousSummaryPreference}
                   onToggle={toggleRequestContext} onRefresh={refreshContext} onUpdate={openPreviousRecord} />
                 {preview && <RequestPreview preview={preview} bibleEntries={bibleEntries} />}

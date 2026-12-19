@@ -1,5 +1,6 @@
 """Read-only catalog discovery and streaming transport for OpenAI-compatible providers."""
 
+import base64
 import json
 import os
 import re
@@ -34,10 +35,28 @@ class ModelInfo:
     pricing_usd_per_million: dict[str, float] | None = None
 
 
-def supports_response_schema(model: ModelInfo | None) -> bool:
+def _capabilities(model: ModelInfo | None) -> dict:
     spec = model.metadata.get("model_spec") if model else None
     capabilities = spec.get("capabilities") if isinstance(spec, dict) else None
-    return isinstance(capabilities, dict) and capabilities.get("supportsResponseSchema") is True
+    return capabilities if isinstance(capabilities, dict) else {}
+
+
+def supports_response_schema(model: ModelInfo | None) -> bool:
+    return _capabilities(model).get("supportsResponseSchema") is True
+
+
+def vision_image_limit(model: ModelInfo | None) -> int:
+    capabilities = _capabilities(model)
+    if capabilities.get("supportsVision") is not True:
+        return 0
+    # Two is the conservative limit when multiple images are advertised without an exact ceiling.
+    return 2 if capabilities.get("supportsMultipleImages") is True else 1
+
+
+@dataclass(frozen=True)
+class ImageInput:
+    mime: Literal["image/png", "image/jpeg"]
+    data: bytes = field(repr=False)
 
 
 def _strict_schema(schema: dict) -> dict:
@@ -228,6 +247,28 @@ class OpenAIProvider:
         except (ValueError, TypeError, RecursionError):
             raise ProviderError("The provider request contains text or settings that cannot be encoded.") from None
         return PreparedCompletion(self._base_url + "/chat/completions", model, body)
+
+    def prepare_image_analysis(
+        self, model: ModelInfo, instruction: str, user_text: str, images: Sequence[ImageInput],
+        max_completion_tokens: int, *, response_schema: dict | None = None,
+    ) -> PreparedCompletion:
+        if not 1 <= len(images) <= vision_image_limit(model):
+            raise ProviderError("The catalog does not confirm vision support for this image count.")
+        prepared = self.prepare_completion(model.id, [
+            {"role": "system", "content": instruction}, {"role": "user", "content": user_text},
+        ], max_completion_tokens, response_schema=response_schema)
+        parts = [{"type": "text", "text": user_text}]
+        prefixes = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+        for image in images:
+            if (not isinstance(image, ImageInput) or image.mime not in prefixes
+                    or not isinstance(image.data, bytes) or not image.data.startswith(prefixes[image.mime])):
+                raise ProviderError("Only validated local PNG and JPEG inputs are supported.")
+            encoded = base64.b64encode(image.data).decode("ascii")
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{image.mime};base64,{encoded}"}})
+        payload = prepared.payload()
+        payload["messages"][1]["content"] = parts
+        return PreparedCompletion(prepared.url, prepared.requested_model,
+                                  json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8"))
 
     def _completion_extensions(self, model: str) -> dict:
         return {}

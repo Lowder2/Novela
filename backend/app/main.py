@@ -11,7 +11,9 @@ from typing import Literal
 
 from anyio import CancelScope, to_thread
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -21,9 +23,14 @@ from .author_tools import MAX_SOURCE_LENGTH, ImportSplit, ParagraphRhythm, impor
 from .bible import (
     Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
 )
+from . import bible_import
+from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis, VisualReview
+from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_images, remove_image
+from .providers import vision_image_limit
+from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, render_profile, save_profile
 from .chapter_records import body_digest, chapter_record, dismiss_proposal, edit_summary, prose_word_count, summary_path
 from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
-from .context import estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
+from .context import _timeline_boundary, estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
 from .generation import DraftGeneration, GenerationError
 from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
@@ -53,6 +60,7 @@ class PreviewDraft(BaseModel):
     selection: list[int] | None = Field(default=None, min_length=2, max_length=2)
     manuscript_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     context_paths: list[str] | None = None
+    profiles: list[ProfileChoice] = Field(default_factory=list, max_length=20)
     context_hashes: dict[str, str] | None = None
     project_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     continuity: list[ExcerptChoice] = Field(default_factory=list, max_length=20)
@@ -159,6 +167,20 @@ class EditBibleEntry(BaseModel):
     aliases: list[str] | None = None
     status: Literal["draft", "canon"] | None = None
     available_after: str | None = None
+
+
+class AttachCharacterImage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str
+    name: str = Field(min_length=1, max_length=240)
+    label: str = Field(default="", max_length=120)
+    encoded: str = Field(min_length=1, max_length=MAX_IMAGE_BYTES * 2)
+
+
+class RemoveCharacterImage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str
+    image_id: str
 
 
 class PreviewChapterRecord(BaseModel):
@@ -317,6 +339,13 @@ def create_app(
     )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"], www_redirect=False)
     app.add_middleware(_PrivateResponses)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, error: RequestValidationError):
+        if request.url.path.startswith(("/api/character-images", "/api/character-analysis", "/api/bible-import")):
+            return JSONResponse({"detail": [{"loc": item["loc"], "msg": item["msg"]} for item in error.errors()]},
+                                status_code=422)
+        return await request_validation_exception_handler(request, error)
 
     @app.exception_handler(WorkspaceError)
     async def invalid_workspace(_request, error):
@@ -696,6 +725,10 @@ def create_app(
                          "editable": not path.startswith("chapters/") or not path.endswith(("/manuscript.md", "/summary.md"))}
                 if doc is not None and issue is None:
                     entry["sha256"] = doc.sha256
+                    if path.startswith("bible/") and (profile := read_profile(doc)):
+                        boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
+                        text, choices = render_profile(workspace, doc, profile, boundary, None)
+                        entry["profile_context"] = choices | {"text": text, "estimated_tokens": estimate_tokens(text)}
                 if path.startswith("bible/"):
                     entry["bible"] = describe_entry(path, doc)
                 if path.startswith("chapters/") and path.endswith("/summary.md"):
@@ -722,6 +755,162 @@ def create_app(
                     "estimated_tokens": entry["summary"]["estimated_tokens"] if entry else None,
                 }
             return {"documents": documents, "previous_summary": previous}
+
+    @app.get("/api/character-profile/{path:path}")
+    def get_character_profile(path: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            result = profile_details(load_workspace(root), path)
+            return result | {"suggestions": mapping_suggestions(result["original"])}
+
+    @app.put("/api/character-profile")
+    def save_character_profile(options: EditProfile, request: Request):
+        with guard:
+            return save_profile(writable_workspace(request), options)
+
+    @app.get("/api/character-images")
+    def get_character_images(path: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            return {"images": list_images(load_workspace(root), path)}
+
+    @app.post("/api/character-images", status_code=201)
+    def save_character_image(options: AttachCharacterImage, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            return attach_image(workspace, options.path, options.name, options.label, options.encoded)
+
+    @app.post("/api/character-images/remove")
+    def remove_character_image(options: RemoveCharacterImage, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            remove_image(workspace, options.path, options.image_id)
+            return {"removed": options.image_id}
+
+    @app.get("/api/character-images/content/{image_id}")
+    def get_character_image(image_id: str, path: str, request: Request, workspace_id: str, sha256: str):
+        with guard:
+            root, _ = require_active(request)
+            if workspace_id != active_id:
+                raise HTTPException(409, "The active workspace changed.")
+            row, data = image_bytes(load_workspace(root), path, image_id)
+            if row["sha256"] != sha256:
+                raise HTTPException(409, "The visual reference changed.")
+            return Response(data, media_type=row["mime"], headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/character-analysis/visual/history")
+    def character_visual_history(path: str, request: Request):
+        with guard:
+            _, service = require_active(request)
+            return {"runs": service.character_analysis.visual_history(path)}
+
+    @app.post("/api/character-analysis/visual/preview")
+    def preview_visual_analysis(options: VisualAnalysis, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            return service.character_analysis.prepare_visual(options)
+
+    @app.post("/api/character-analysis/visual/review/{run_id}")
+    def review_visual_analysis(run_id: str, options: VisualReview, request: Request):
+        with guard:
+            _, service = require_active(request)
+            writable_workspace(request)
+            try:
+                return service.character_analysis.review_visual(run_id, options)
+            except FileNotFoundError:
+                raise HTTPException(404, "Visual analysis not found.") from None
+
+    @app.post("/api/character-analysis/visual/adopt/{run_id}")
+    def adopt_visual_analysis(run_id: str, options: AdoptObservations, request: Request):
+        with guard:
+            _, service = require_active(request)
+            writable_workspace(request)
+            try:
+                return service.character_analysis.adopt_visual(run_id, options)
+            except FileNotFoundError:
+                raise HTTPException(404, "Visual analysis not found.") from None
+
+    @app.post("/api/character-analysis/text/preview")
+    def preview_character_analysis(options: TextAnalysis, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            return service.character_analysis.prepare_text(options)
+
+    @app.post("/api/character-analysis")
+    def run_character_analysis(approval: ApproveDraft, request: Request):
+        nonlocal active_response
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            active_response = _DraftResponse(service.character_analysis.stream, approval.approval_id, release)
+            return active_response
+
+    @app.get("/api/bible-import")
+    def list_bible_imports(request: Request):
+        with guard:
+            root, _ = require_active(request)
+            return bible_import.snapshots(load_workspace(root))
+
+    @app.post("/api/bible-import/preview")
+    def preview_bible_import(options: bible_import.ImportRequest, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            preview, _ = bible_import.preview_import(load_workspace(root), options)
+            return preview
+
+    @app.post("/api/bible-import/commit")
+    def commit_bible_import(options: bible_import.CommitRequest, request: Request):
+        with guard:
+            return bible_import.commit_import(writable_workspace(request), options)
+
+    @app.post("/api/bible-import/resume/{snapshot}")
+    def resume_bible_import(snapshot: str, request: Request):
+        with guard:
+            return bible_import.resume_import(writable_workspace(request), snapshot)
+
+    @app.post("/api/bible-import/rollback/{snapshot}")
+    def rollback_bible_import(snapshot: str, request: Request):
+        with guard:
+            bible_import.rollback_import(writable_workspace(request), snapshot)
+            return {"rolled_back": snapshot}
+
+    @app.get("/api/bible-import/compare/{snapshot}")
+    def compare_bible_import(snapshot: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            return bible_import.compare(load_workspace(root), snapshot)
+
+    @app.get("/api/bible-import/original/{snapshot}/{index}")
+    def original_bible_import(snapshot: str, index: int, request: Request, download: bool = False):
+        with guard:
+            root, _ = require_active(request)
+            workspace = load_workspace(root)
+            manifest = bible_import.read_manifest(workspace, snapshot)
+            if manifest is None:
+                raise HTTPException(404, "Source snapshot not found.")
+            if download:
+                return Response(bible_import.original_bytes(workspace, manifest, index),
+                                media_type="application/octet-stream",
+                                headers={"Content-Disposition": f'attachment; filename="source-{index + 1}.bin"'})
+            return {"text": bible_import.original_text(workspace, manifest, index),
+                    "source": manifest["sources"][index]}
+
+    @app.post("/api/bible-import/baseline")
+    @app.post("/api/bible-import/transfer")
+    def change_bible_authority(options: bible_import.AuthorityRequest, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            bible_import.set_authority(workspace, options, transfer=request.url.path.endswith("/transfer"))
+            return bible_import.snapshots(load_workspace(workspace.root))
+
+    @app.post("/api/bible-import/approve")
+    def approve_bible_import(options: bible_import.ReviewRequest, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            bible_import.approve(workspace, options)
+            return bible_import.snapshots(load_workspace(workspace.root))
 
     @app.post("/api/bible", status_code=201)
     def create_bible_entry(options: CreateBibleEntry, request: Request):
@@ -756,7 +945,7 @@ def create_app(
             entry = update_entry(workspace, path, edit.sha256, changes)
             if entry is None:
                 raise HTTPException(409, "The entry changed. Reopen it before saving.")
-            return entry
+            return read_entry(load_workspace(workspace.root), path)
 
     @app.post("/api/documents", status_code=201)
     def create_document(options: CreateDocument, request: Request):
@@ -825,6 +1014,7 @@ def create_app(
             require_idle()
             return {"models": [
                 {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline,
+                 **({"vision_image_limit": vision_image_limit(model)} if vision_image_limit(model) else {}),
                  **({"review_capabilities": review_capabilities(model)} if any(review_capabilities(model).values()) else {})}
                 for model in service.refresh_models()
             ]}
@@ -834,8 +1024,8 @@ def create_app(
         with guard:
             _, service = require_active(request)
             require_idle()
-            fields = options.model_dump(exclude_unset=True, exclude={"continuity"})
-            return service.prepare(**fields, continuity=options.continuity)
+            fields = options.model_dump(exclude_unset=True, exclude={"continuity", "profiles"})
+            return service.prepare(**fields, continuity=options.continuity, profiles=options.profiles)
 
     @app.post("/api/generations")
     def generate(approval: ApproveDraft, request: Request):

@@ -1,4 +1,5 @@
-import type { ContextSuggestion, LibraryEntry, PreviousSummary } from './api';
+import type { ContextSuggestion, LibraryEntry, PreviousSummary, ProfileChoice } from './api';
+import { ProfileContextChoices } from './CharacterProfile';
 
 export function contextTitle(entry: LibraryEntry | undefined, path: string) {
   if (entry?.bible) return entry.bible.title;
@@ -7,7 +8,7 @@ export function contextTitle(entry: LibraryEntry | undefined, path: string) {
 }
 
 export function DraftContext({ files, previous, enabled, selected, suggestions, suggestionIssue, disabled,
-  onPreference, onToggle, onRefresh, onUpdate }: {
+  profiles, onProfile, onPreference, onToggle, onRefresh, onUpdate }: {
   files: LibraryEntry[];
   previous: PreviousSummary | null;
   enabled: boolean;
@@ -15,6 +16,8 @@ export function DraftContext({ files, previous, enabled, selected, suggestions, 
   suggestions: ContextSuggestion[];
   suggestionIssue: string;
   disabled: boolean;
+  profiles: Record<string, ProfileChoice>;
+  onProfile: (choice: ProfileChoice) => void;
   onPreference: (enabled: boolean) => void;
   onToggle: (path: string, included: boolean) => void;
   onRefresh: () => void;
@@ -49,6 +52,8 @@ export function DraftContext({ files, previous, enabled, selected, suggestions, 
                 </label>
                 {file?.summary?.estimated_tokens != null && <small>≈ {file.summary.estimated_tokens.toLocaleString()} tokens</small>}
                 {file?.issue && <small>{file.issue}</small>}
+                {file?.warnings.map(warning => <small key={warning}>{warning}</small>)}
+                {file?.profile_context && <ProfileContextChoices file={file} choice={profiles[path]} onChange={onProfile} />}
                 {!file && <small>Source is missing from this workspace.</small>}
               </li>
             );

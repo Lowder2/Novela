@@ -49,6 +49,7 @@ export type Model = {
   id: string;
   context_capacity: number | null;
   offline: boolean | null;
+  vision_image_limit?: number;
   review_capabilities?: { structured: boolean };
 };
 
@@ -205,7 +206,11 @@ export type BibleSummary = {
   available_after: string | null;
   structured: boolean;
 };
-export type BibleEntry = BibleSummary & { body: string; sha256: string };
+export type BibleEntry = BibleSummary & {
+  body: string;
+  sha256: string;
+  source?: import('./BibleImport').ImportOrigin | null;
+};
 export type LoreSuggestion = {
   category: BibleCategory;
   subject: string;
@@ -236,12 +241,16 @@ export type NewBibleEntry = BibleChanges & {
 export type CreateBibleResult = { entry: BibleEntry } | { matches: BibleSummary[] };
 export type BibleSeed = Required<Pick<NewBibleEntry, 'category' | 'title' | 'body' | 'available_after'>>;
 
+export type ProfileChoice = { path: string; fields: string[]; outfit: string | null };
+export type ProfileContext = { fields: Record<string, string>; outfits: Record<string, string>; text: string; estimated_tokens: number };
+
 export type LibraryEntry = {
   path: string;
   issue: string | null;
   warnings: string[];
   editable: boolean;
   bible?: BibleSummary;
+  profile_context?: ProfileContext;
   sha256?: string;
   summary?: { title: string; estimated_tokens: number | null };
 };

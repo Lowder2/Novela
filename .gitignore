@@ -239,5 +239,7 @@ node_modules/
 **/runs/
 /local-settings.json
 
-# Local manuscript snapshots
+# Local manuscript snapshots, Story Bible archives, and character attachments
 **/.novela-revisions/
+**/.novela-sources/
+**/.novela-assets/
