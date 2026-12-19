@@ -20,10 +20,11 @@ from .context import estimate_tokens
 from .continuity import editor_span
 from .editorial import catalog_models
 from .generation import (
-    GenerationError, _estimated_cost, _exclusive_generation, _now, _provider_diagnostic, _require_direct_path, _write_result,
+    GenerationError, _completion_budget, _estimated_cost, _exclusive_generation, _now, _provider_diagnostic,
+    _require_direct_path, _write_result,
 )
 from .metadata import WorkspaceError
-from .providers import PreparedCompletion, ProviderError, TextDelta, TokenUsage, supports_response_schema, vision_image_limit
+from .providers import PreparedCompletion, ProviderError, TextDelta, supports_response_schema, vision_image_limit
 from .workspace import Workspace
 
 FIELDS = {label: group for group, labels in PROFILE_GROUPS.items() for label in labels}
@@ -60,7 +61,7 @@ class TextAnalysis(StrictModel):
     source_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     start: int = Field(ge=0)
     end: int = Field(gt=0)
-    max_completion_tokens: int = Field(default=1200, ge=128, le=4000)
+    max_completion_tokens: int | None = Field(default=None, ge=128, le=4000)
 
 
 class TextProposal(StrictModel):
@@ -79,7 +80,7 @@ class VisualAnalysis(StrictModel):
     model: str
     images: list[str] = Field(min_length=1, max_length=2)
     compare_fields: list[str] = Field(default_factory=list, max_length=20)
-    max_completion_tokens: int = Field(default=1600, ge=128, le=4000)
+    max_completion_tokens: int | None = Field(default=None, ge=128, le=4000)
 
 
 class VisualProposal(StrictModel):
@@ -115,7 +116,7 @@ class Pending:
     binding: dict
     structured: bool
     input_tokens: int
-    completion_tokens: int
+    completion_tokens: int | None
 
 
 class CharacterAnalysis:
@@ -168,16 +169,17 @@ class CharacterAnalysis:
             label = options.speaker or workspace.read(options.path).metadata.get("title", "Character")
             messages = [{"role": "system", "content": instruction},
                         {"role": "user", "content": f"Speaker or subject: {label}\nSelected passage:\n{excerpt}"}]
-            request = self.service._provider.prepare_completion(options.model, messages, options.max_completion_tokens,
+            limit = self.service.completion_limits.effective(options.max_completion_tokens)
+            request = self.service._provider.prepare_completion(options.model, messages, limit,
                 response_schema=TextProposals.model_json_schema() if structured else None)
             tokens = estimate_tokens(request.body.decode("utf-8"))
-            self._bound_budget(model, tokens, options.max_completion_tokens)
-            self.pending = Pending(uuid4().hex, request, binding, structured, tokens, options.max_completion_tokens)
+            self._bound_budget(model, tokens, limit)
+            budget = _completion_budget(tokens, limit, model)
+            self.pending = Pending(uuid4().hex, request, binding, structured, tokens, limit)
             return {"approval_id": self.pending.id, "provider_url": request.url, "model": model.id,
                     "request_preview": request.payload(), "source": binding["source"], "structured": structured,
-                    "estimated_input_tokens": tokens, "max_completion_tokens": options.max_completion_tokens,
-                    "estimated_cost_usd": _estimated_cost(model.pricing_usd_per_million,
-                                                          TokenUsage(tokens, options.max_completion_tokens))}
+                    "estimated_input_tokens": tokens, "max_completion_tokens": limit,
+                    "estimated_cost_usd": budget["estimated_cost_usd"], "max_cost_usd": budget["max_cost_usd"]}
 
     def _visual(self, workspace: Workspace, options: VisualAnalysis):
         rows, images = select_images(workspace, options.path, options.images)
@@ -210,28 +212,29 @@ class CharacterAnalysis:
                 f"{index + 1}. {row['id']} ({row['label'] or 'unlabeled view'})" for index, row in enumerate(rows))
             if comparison:
                 user += "\nSelected existing values for comparison (story data):\n" + canonical_json(comparison).decode("utf-8")
+            limit = self.service.completion_limits.effective(options.max_completion_tokens)
             request = self.service._provider.prepare_image_analysis(model, VISUAL_INSTRUCTION, user, images,
-                options.max_completion_tokens, response_schema=VisualProposals.model_json_schema() if structured else None)
+                limit, response_schema=VisualProposals.model_json_schema() if structured else None)
             # The preview substitutes attachment identities for image data. Estimate the text
             # and JSON envelope without counting either image bytes or their base64 encoding.
             payload = request.payload()
             parts = payload["messages"][1]["content"]
             payload["messages"][1]["content"] = parts[:1]
             tokens = estimate_tokens(json.dumps(payload, ensure_ascii=False))
-            self._bound_budget(model, tokens, options.max_completion_tokens)
+            self._bound_budget(model, tokens, limit)
             payload["messages"][1]["content"].extend({
                 "type": "image_url", "attachment": row["id"], "sha256": row["sha256"], "mime": row["mime"],
             } for row in rows)
-            self.pending = Pending(uuid4().hex, request, binding, structured, tokens, options.max_completion_tokens)
+            self.pending = Pending(uuid4().hex, request, binding, structured, tokens, limit)
             return {"approval_id": self.pending.id, "provider_url": request.url, "model": model.id,
                     "request_preview": payload, "structured": structured, "images": rows, "image_limit": image_limit,
-                    "estimated_input_tokens": tokens, "max_completion_tokens": options.max_completion_tokens,
-                    "context_capacity": model.context_capacity, "estimated_cost_usd": None,
+                    "estimated_input_tokens": tokens, "max_completion_tokens": limit,
+                    "context_capacity": model.context_capacity, "estimated_cost_usd": None, "max_cost_usd": None,
                     "warning": "Image tokens, total context use and the full charge are unknown. Approval sends these exact image copies."}
 
     @staticmethod
-    def _bound_budget(model, tokens: int, completion_tokens: int) -> None:
-        if model.context_capacity is not None and tokens + completion_tokens + 256 > model.context_capacity:
+    def _bound_budget(model, tokens: int, completion_tokens: int | None) -> None:
+        if _completion_budget(tokens, completion_tokens, model)["status"] == "exceeded":
             raise GenerationError("The estimated analysis request exceeds the model capacity.")
 
     def _verify_source(self, binding: dict) -> str:
@@ -433,6 +436,8 @@ class CharacterAnalysis:
                                 estimated_cost_usd=_estimated_cost(model.pricing_usd_per_million, event.usage)
                                 if event.resolved_model in (None, model.id) else None,
                                 error=_provider_diagnostic(event.error) if event.error else None)
+                            if event.finish_reason == "length" and not result["error"]:
+                                result["error"] = {"message": "The provider reached its output limit before completing the analysis."}
                             if event.status == "completed":
                                 self._verify_source(pending.binding)
                                 result["proposals"] = self._decode(text, excerpt, pending.binding)

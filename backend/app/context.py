@@ -255,7 +255,7 @@ def build_context(
     target_words: int = 1000,
     model_profile: str | None = None,
     model: str | None = None,
-    max_completion_tokens: int = 2048,
+    max_completion_tokens: int | None = None,
     context_capacity: int | None = None,
     safety_margin: int = 256,
     operation: str = "draft",
@@ -270,7 +270,8 @@ def build_context(
 ) -> dict:
     """Return a complete, serializable preview or fail without dropping any source."""
     _positive(target_words, "target_words")
-    _positive(max_completion_tokens, "max_completion_tokens")
+    if max_completion_tokens is not None:
+        _positive(max_completion_tokens, "max_completion_tokens")
     _positive(safety_margin, "safety_margin", zero=True)
     if context_capacity is not None:
         _positive(context_capacity, "context_capacity")
@@ -405,14 +406,14 @@ def build_context(
         for section, documents in groups.items() for doc, source in zip(documents, sources[section])
     ]
     input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
-    total_tokens = input_tokens + max_completion_tokens + safety_margin
+    total_tokens = input_tokens + (max_completion_tokens or 0) + safety_margin
     if model is None:
         warnings.append("No model selected; this is an offline context preview only")
     warnings.append("Token counts use UTF-8 bytes / 4; model tokenization and chat overhead may differ")
     if context_capacity is None:
         warnings.append("Model context capacity is unknown; capacity must be verified before generation")
     elif total_tokens > context_capacity:
-        warnings.append("Estimated context plus completion and safety margin exceeds capacity; remove context or choose a larger capacity")
+        warnings.append("The estimated request with safety margin exceeds capacity; remove context or choose a larger capacity")
     # Include control documents and chapter metadata used for eligibility in reproducibility hashes.
     controls = [workspace.project, *workspace.chapters.values()]
     hashes = {doc.path: doc.sha256 for doc in controls}
@@ -430,7 +431,8 @@ def build_context(
         **({"selection": list(selection)} if selection is not None else {}),
         "timeline_after": workspace.order[boundary] if boundary >= 0 else None,
         "manifest": manifest, "source_hashes": hashes,
-        "request_preview": {"model": model, "messages": messages, "max_completion_tokens": max_completion_tokens},
+        "request_preview": {"model": model, "messages": messages,
+                            **({"max_completion_tokens": max_completion_tokens} if max_completion_tokens is not None else {})},
         "budget": {"estimated_input_tokens": input_tokens, "reserved_completion_tokens": max_completion_tokens,
                    "safety_margin": safety_margin, "estimated_total_tokens": total_tokens,
                    "context_capacity": context_capacity,

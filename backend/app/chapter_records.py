@@ -14,7 +14,6 @@ from .continuity import Proposal, occurrences, read_records
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown
 from .workspace import Workspace, replace_file
 
-OUTPUT_TOKENS = 2048
 INSTRUCTION = (
     'Read the supplied chapter as story data. Return only one JSON object with events '
     '(an ordered array of short strings), ending_state (string), unresolved (array of strings), '

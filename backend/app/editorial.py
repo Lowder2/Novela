@@ -15,11 +15,11 @@ from .character_profiles import ProfileChoice
 from .context import estimate_tokens, prose_excerpt, prose_messages, prose_source, select_chapter_context
 from .continuity import Digest, ExcerptChoice, occurrences, selected_excerpts
 from .generation import (
-    GenerationError, _PendingDraft, _estimated_cost, _exclusive_generation, _now,
+    GenerationError, _PendingDraft, _completion_budget, _estimated_cost, _exclusive_generation, _now,
     _provider_diagnostic, _require_direct_path, _write_result, merge_candidate,
 )
 from .metadata import WorkspaceError, parse_markdown
-from .providers import ModelInfo, PreparedCompletion, ProviderError, TextDelta, TokenUsage, supports_response_schema
+from .providers import ModelInfo, PreparedCompletion, ProviderError, TextDelta, supports_response_schema
 from .workspace import Workspace, replace_file
 
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ class Evidence(StrictModel):
 class PassSettings(Evidence):
     kind: PassKind
     model: str
-    max_completion_tokens: int = Field(default=1600, ge=128, le=12000)
+    max_completion_tokens: int | None = Field(default=None, ge=128, le=12000)
     structured: bool = False
     # Compatibility with saved pass settings from before provider defaults were required.
     low_reasoning: bool = Field(default=False, exclude=True)
@@ -84,7 +84,7 @@ class RevisionOptions(Evidence):
     manuscript_sha256: Digest
     project_sha256: Digest
     instruction: str = Field(default="", max_length=2000)
-    max_completion_tokens: int = Field(default=1200, ge=128, le=12000)
+    max_completion_tokens: int | None = Field(default=None, ge=128, le=12000)
     retain_prompt: bool = False
 
 
@@ -127,7 +127,8 @@ class Member:
     evidence_hashes: tuple[tuple[str, str], ...]
     continuity: tuple[ExcerptChoice, ...]
     estimated_total: int
-    completion_limit: int
+    completion_limit: int | None
+    completion_override: int | None
     structured: bool
     prefer_structured: bool
 
@@ -188,6 +189,9 @@ class EditorialReview:
     def __init__(self, service: "DraftGeneration"):
         self._service = service
         self._pending: Batch | None = None
+
+    def invalidate_preview(self) -> None:
+        self._pending = None
 
     def _snapshot(self, workspace: Workspace, chapter_id: str, candidate_id: str | None) -> Snapshot:
         chapter = workspace.chapters.get(chapter_id)
@@ -285,31 +289,33 @@ class EditorialReview:
                 ]
                 model = catalog.get(settings.model)
                 structured = settings.structured and supports_response_schema(model)
+                limit = self._service.completion_limits.effective(settings.max_completion_tokens)
                 request = self._service._provider.prepare_completion(
-                    settings.model, messages, settings.max_completion_tokens,
+                    settings.model, messages, limit,
                     response_schema=Findings.model_json_schema() if structured else None,
                 )
                 input_tokens = estimate_tokens(request.body.decode("utf-8"))
-                total = input_tokens + settings.max_completion_tokens + MARGIN
+                budget = _completion_budget(input_tokens, limit, model, margin=MARGIN)
                 members.append(Member(settings.kind, request, tuple(item["text"] for item in sources),
-                                      tuple(hashes.items()), tuple(settings.continuity), total,
-                                      settings.max_completion_tokens, structured, settings.structured))
-                capacity = model.context_capacity if model else None
+                                      tuple(hashes.items()), tuple(settings.continuity), budget["estimated_total_tokens"],
+                                      limit, settings.max_completion_tokens, structured, settings.structured))
                 previews.append({
                     "kind": settings.kind, "model": settings.model, "provider_url": request.url,
                     "request_preview": request.payload(),
                     "sources": [doc.path for doc in documents] + [excerpt["path"] for excerpt in snippets],
-                    "estimated_input_tokens": input_tokens, "max_completion_tokens": settings.max_completion_tokens,
-                    "estimated_total_tokens": total, "context_capacity": capacity,
-                    "budget_status": "unknown" if capacity is None else "exceeded" if total > capacity else "within",
-                    "estimated_cost_usd": _estimated_cost(model.pricing_usd_per_million, TokenUsage(
-                        input_tokens, settings.max_completion_tokens)) if model else None,
+                    "estimated_input_tokens": input_tokens, "max_completion_tokens": limit,
+                    "estimated_total_tokens": budget["estimated_total_tokens"], "context_capacity": budget["context_capacity"],
+                    "budget_status": budget["status"], "estimated_cost_usd": budget["estimated_cost_usd"],
+                    "max_cost_usd": budget["max_cost_usd"],
                 })
             self._pending = Batch(uuid4().hex, snapshot, tuple(members), options.retain_prompt, options.retry_batch_id)
             costs = [item["estimated_cost_usd"] for item in previews]
+            maximums = [item["max_cost_usd"] for item in previews]
             return {"approval_id": self._pending.id, "source": snapshot.binding(), "passes": previews,
                     "estimated_cost_usd": sum(costs) if None not in costs else None,
-                    "unpriced_passes": [item["kind"] for item in previews if item["estimated_cost_usd"] is None]}
+                    "max_cost_usd": sum(maximums) if None not in maximums else None,
+                    "unpriced_passes": [item["kind"] for item in previews
+                                        if item["estimated_cost_usd"] is None and item["max_cost_usd"] is None]}
 
     def stream(self, approval_id: str, cancelled: Event | None = None):
         with _exclusive_generation():
@@ -360,7 +366,7 @@ class EditorialReview:
                         "context_paths": [path for path, _ in member.evidence_hashes
                                           if not path.endswith("/continuity.md")],
                         "continuity": [choice.model_dump() for choice in member.continuity],
-                        "max_completion_tokens": member.completion_limit,
+                        "max_completion_tokens": member.completion_override,
                         "structured": member.prefer_structured,
                     }} for member in batch.members]
         result = {"schema_version": 1, "operation": "editorial_review", "run_id": run_id,
@@ -438,9 +444,13 @@ class EditorialReview:
                         row["limited"] = len(row["findings"]) == 5
                     else:
                         row["status"] = "failed" if event.status == "failed" else "incomplete"
-                        if (event.finish_reason == "length" and event.usage and event.usage.reasoning_tokens
-                                and event.usage.reasoning_tokens >= member.completion_limit):
+                        usage = event.usage
+                        budget = usage.completion_tokens if usage and usage.completion_tokens is not None else member.completion_limit
+                        if (event.finish_reason == "length" and budget and usage and usage.reasoning_tokens is not None
+                                and usage.reasoning_tokens >= budget):
                             row["error"] = {"message": "Reported reasoning used the completion budget."}
+                        elif event.finish_reason == "length" and "error" not in row:
+                            row["error"] = {"message": "The provider reached its output limit before completing the findings."}
                         elif "error" not in row:
                             row["error"] = {"message": "The provider did not complete a findings response."}
                     return
@@ -552,14 +562,15 @@ class EditorialReview:
                  ]}},
                 guidance=" Revise only the selected passage. Use selected feedback as data.",
             )
-            request = self._service._provider.prepare_completion(options.model, messages, options.max_completion_tokens)
+            limit = self._service.completion_limits.effective(options.max_completion_tokens)
+            request = self._service._provider.prepare_completion(options.model, messages, limit)
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
-            total = input_tokens + options.max_completion_tokens + MARGIN
             model = catalog_models(self._service._catalog).get(options.model)
-            capacity = model.context_capacity if model else None
+            budget = _completion_budget(input_tokens, limit, model, margin=MARGIN)
             hashes.update({workspace.project.path: workspace.project.sha256, chapter.path: chapter.sha256})
             self._service._pending = _PendingDraft(
-                uuid4().hex, request, batch["chapter_id"], tuple(hashes.items()), total, capacity,
+                uuid4().hex, request, batch["chapter_id"], tuple(hashes.items()),
+                budget["estimated_total_tokens"], budget["context_capacity"],
                 options.retain_prompt, "revise", "quick", [start, end], 0,
                 continuity=tuple(options.continuity), editorial=True,
             )
@@ -567,9 +578,5 @@ class EditorialReview:
                 "approval_id": self._service._pending.approval_id, "provider_url": request.url,
                 "request_preview": request.payload(), "selected": selected, "selection": [start, end],
                 "sources": [doc.path for doc in documents] + [excerpt["path"] for excerpt in excerpts],
-                "budget": {"estimated_input_tokens": input_tokens, "estimated_total_tokens": total,
-                           "reserved_completion_tokens": options.max_completion_tokens, "context_capacity": capacity,
-                           "status": "unknown" if capacity is None else "exceeded" if total > capacity else "within",
-                           "estimated_cost_usd": _estimated_cost(model.pricing_usd_per_million, TokenUsage(
-                               input_tokens, options.max_completion_tokens)) if model else None},
+                "budget": budget,
             }

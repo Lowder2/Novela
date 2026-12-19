@@ -3,6 +3,7 @@
 import json
 import os
 from collections import ChainMap
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -16,6 +17,20 @@ from .workspace import replace_file
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_HOME = "NOVELA_WORKSPACE_HOME"
 VENICE_KEY = "VENICE_API_KEY"
+COMPLETION_LIMITS_ENABLED = "NOVELA_COMPLETION_LIMITS_ENABLED"
+DEFAULT_COMPLETION_TOKENS = "NOVELA_DEFAULT_COMPLETION_TOKENS"
+MAX_COMPLETION_SETTING = 2_147_483_647
+
+
+@dataclass(frozen=True)
+class CompletionLimits:
+    completion_limits_enabled: bool = False
+    default_completion_tokens: int = 2048
+
+    def effective(self, override: int | None) -> int | None:
+        if not self.completion_limits_enabled:
+            return None
+        return override if override is not None else self.default_completion_tokens
 
 
 class LocalSettings:
@@ -28,9 +43,19 @@ class LocalSettings:
             for item in parse_stream(StringIO(self._env_text().lstrip("\ufeff")))
             if item.key is not None and item.value is not None
         }
-        # Launchers can also load .env. Use the actual file for the two UI-managed values.
-        self.managed = {key: values[key] for key in (WORKSPACE_HOME, VENICE_KEY) if key in values}
+        # Launchers can also load .env. Use the actual file for UI-managed values.
+        managed_keys = (WORKSPACE_HOME, VENICE_KEY, COMPLETION_LIMITS_ENABLED, DEFAULT_COMPLETION_TOKENS)
+        self.managed = {key: values[key] for key in managed_keys if key in values}
         self.environment = ChainMap(self.managed, os.environ, values)
+        defaults = CompletionLimits()
+        try:
+            ceiling = int(self.environment.get(DEFAULT_COMPLETION_TOKENS, ""))
+        except ValueError:
+            ceiling = defaults.default_completion_tokens
+        self.completion_limits = CompletionLimits(
+            self.environment.get(COMPLETION_LIMITS_ENABLED, "").strip().casefold() == "true",
+            ceiling if 1 <= ceiling <= MAX_COMPLETION_SETTING else defaults.default_completion_tokens,
+        )
         try:
             state = json.loads(self.state_file.read_text(encoding="utf-8"))
             self.last_workspace = state.get("last_workspace") if isinstance(state, dict) else None
@@ -48,15 +73,19 @@ class LocalSettings:
             "workspace_home": str(home or self.default_home),
             "default_workspace_home": str(self.default_home),
             "venice_api_key_configured": bool(self.environment.get(VENICE_KEY, "").strip()),
+            **asdict(self.completion_limits),
         }
 
-    def save(self, home: Path, key: str | None) -> None:
+    def save(self, home: Path, key: str | None, limits: CompletionLimits | None = None) -> None:
         updates = {WORKSPACE_HOME: str(home)}
         if key is not None:
             key = key.strip()
             if key and not is_bearer_token(key):
                 raise WorkspaceError("Enter a valid Venice API key.")
             updates[VENICE_KEY] = key
+        if limits is not None:
+            updates[COMPLETION_LIMITS_ENABLED] = str(limits.completion_limits_enabled).lower()
+            updates[DEFAULT_COMPLETION_TOKENS] = str(limits.default_completion_tokens)
 
         original = self._env_text()
         newline = "\r\n" if "\r\n" in original else "\n"
@@ -73,6 +102,8 @@ class LocalSettings:
             remaining += f"{name}='{escaped}'{newline}"
         replace_file(self.env_file, (bom + remaining).encode("utf-8"), temp_prefix=".env.")
         self.managed.update(updates)
+        if limits is not None:
+            self.completion_limits = limits
 
     @staticmethod
     def workspace_key(root: Path) -> str:

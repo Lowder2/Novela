@@ -5,6 +5,7 @@ import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
 import { EditorialReview } from './EditorialReview';
 import { Continuity, type ContinuityChoice, type ContinuityProposal } from './Continuity';
 import { ChapterRecordView } from './ChapterRecord';
+import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
 import { DraftContext, contextTitle } from './DraftContext';
 import { AuthorPreferences, ParagraphCheck } from './AuthorPreferences';
 import { ManuscriptImport } from './ManuscriptImport';
@@ -16,7 +17,7 @@ import { WorkspaceDialog, WorkspaceSettings, type SettingsUpdate } from './Works
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
-  type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
+  type Project, type Result, type WorkspaceList, type CompletionSettings, type LibraryDocument, type LibraryEntry,
   type BibleEntry, type BibleSummary, type BibleChanges, type BibleSeed, type NewBibleEntry, type CreateBibleResult,
   type ChapterRecord, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary, type ParagraphRhythm,
 } from './api';
@@ -113,12 +114,15 @@ function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntr
       <h3>Request preview</h3>
       <dl className="budget">
         <div><dt>Input estimate</dt><dd>{budget.estimated_input_tokens.toLocaleString()}</dd></div>
-        <div><dt>Reserved output</dt><dd>{budget.reserved_completion_tokens.toLocaleString()}</dd></div>
+        {budget.reserved_completion_tokens !== null &&
+          <div><dt>Reserved output</dt><dd>{budget.reserved_completion_tokens.toLocaleString()}</dd></div>}
         <div><dt>Safety margin</dt><dd>{budget.safety_margin.toLocaleString()}</dd></div>
-        <div><dt>Total estimate</dt><dd>{budget.estimated_total_tokens.toLocaleString()}</dd></div>
+        <div><dt>{budget.reserved_completion_tokens === null ? 'Input with margin' : 'Total estimate'}</dt>
+          <dd>{budget.estimated_total_tokens.toLocaleString()}</dd></div>
         <div><dt>Model capacity</dt><dd>{budget.context_capacity?.toLocaleString() ?? 'Unknown'}</dd></div>
       </dl>
-      {budget.estimated_cost_usd != null && <p className="hint">Estimated request budget at standard rates: USD {budget.estimated_cost_usd.toFixed(8)}</p>}
+      {budget.reserved_completion_tokens === null && <p>{completionBudgetLabel(null)}</p>}
+      <p className="hint">{previewCostLabel(budget.reserved_completion_tokens, budget.estimated_cost_usd, budget.max_cost_usd)}</p>
       <details open>
         <summary>Ordered context sources</summary>
         <ol className="sources">
@@ -163,6 +167,11 @@ function FileGroups({ entries, render }: { entries: LibraryEntry[]; render: (ent
 
 export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceList['workspaces']>([]);
+  const [completionSettings, setCompletionSettings] = useState<CompletionSettings>({
+    completion_limits_enabled: false, default_completion_tokens: 2048,
+  });
+  const { completion_limits_enabled: limitsEnabled, default_completion_tokens: defaultCeiling } = completionSettings;
+  const completionSettingsKey = String(limitsEnabled) + ':' + defaultCeiling;
   const [canCreate, setCanCreate] = useState(false);
   const [workspaceTitle, setWorkspaceTitle] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
@@ -204,7 +213,9 @@ export default function App() {
   const [editor, setEditor] = useState<ManuscriptEditor | null>(null);
   const [view, setView] = useState<DocumentView>('Manuscript');
   const [options, setOptions] = useState(defaultOptions);
-  const [outputLimitOverride, setOutputLimitOverride] = useState('');
+  const [outputLimitOverride, setOutputLimitOverride] = useState(() => {
+    try { return localStorage.getItem('novela.draft.completionCeiling') ?? ''; } catch { return ''; }
+  });
   const [provider, setProvider] = useState<{ name: string; base_url: string } | null>(null);
   const [models, setModels] = useState<Model[] | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -331,6 +342,10 @@ export default function App() {
 
   function updateWorkspaceList(listing: WorkspaceList) {
     setWorkspaces(listing.workspaces);
+    setCompletionSettings({
+      completion_limits_enabled: listing.completion_limits_enabled,
+      default_completion_tokens: listing.default_completion_tokens,
+    });
     setCanCreate(listing.can_create);
     setWorkspaceListReady(true);
     setWorkspaceChoice(preferred => listing.workspaces.some(item => item.id === preferred) ? preferred : '');
@@ -416,6 +431,9 @@ export default function App() {
         updateWorkspaceList(listing);
         if (values.venice_api_key !== undefined) {
           clearModelCatalog();
+        }
+        if (values.venice_api_key !== undefined || listing.completion_limits_enabled !== limitsEnabled ||
+            listing.default_completion_tokens !== defaultCeiling) {
           setPreview(null);
           setRecordPreview(null);
         }
@@ -532,7 +550,6 @@ export default function App() {
 
   const workspaceId = project?.workspace_id;
 
-  const automaticOutputLimit = Math.max(2048, options.target_words * 2);
   const model = models?.find(item => item.id === options.model.trim());
   const locked = String(chapter?.manuscript.metadata.status ?? '').trim().toLowerCase() === 'locked';
   const wordCount = draft?.result?.word_count ?? draft?.text.match(/\S+/gu)?.length ?? 0;
@@ -754,7 +771,7 @@ export default function App() {
       setPreview(await api<Preview>('/context/preview', {
         ...options,
         draft_mode: 'quick',
-        max_completion_tokens: outputLimitOverride ? Number(outputLimitOverride) : automaticOutputLimit,
+        max_completion_tokens: limitsEnabled && outputLimitOverride ? Number(outputLimitOverride) : undefined,
         chapter_id: chapterId,
         manuscript_sha256: chapter?.manuscript.sha256,
         context_paths: selectedContext,
@@ -1167,6 +1184,7 @@ export default function App() {
                 {bibleEntry.source && <ViewOriginal origin={bibleEntry.source} workspaceId={project.workspace_id} />}
                 <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />
                 {bibleEntry.category === 'character' && <CharacterProfile key={bibleEntry.path} entry={bibleEntry}
+                  completionSettingsKey={completionSettingsKey}
                   workspaceId={project.workspace_id} chapters={project.chapters} onSave={async () => {
                     setBibleEntry(await api<BibleEntry>(documentRoute(bibleEntry.path, 'bible'), undefined, project.workspace_id));
                     await loadFiles(chapterId, project.workspace_id);
@@ -1425,6 +1443,7 @@ export default function App() {
               </div>
             )}
             {view === 'Review' && chapter && <EditorialReview key={JSON.stringify([project.workspace_id, chapterId, reviewSource])}
+              completionSettings={completionSettings}
               chapter={chapter} chapterId={chapterId}
               projectId={project.id} projectHash={project.sha256} workspaceId={project.workspace_id} candidateId={reviewSource}
               catalogVersion={catalogRequest.current} catalogLoading={catalogLoading} catalogError={catalogError}
@@ -1520,11 +1539,20 @@ export default function App() {
                     </div>
                     <details className="optional">
                       <summary>Advanced draft settings</summary>
-                      <label htmlFor="completion">Maximum output tokens</label>
-                      <input id="completion" type="number" min="1" value={outputLimitOverride}
-                        placeholder={String(automaticOutputLimit)} aria-describedby="completion-help"
-                        onChange={event => { setOutputLimitOverride(event.target.value); setPreview(null); }} />
-                      <p id="completion-help" className="hint">Leave blank to use {automaticOutputLimit.toLocaleString()} tokens for this word target. Tokens are pieces of text. This limit can include reasoning and the model may stop earlier.</p>
+                      {limitsEnabled && <>
+                        <label htmlFor="completion">Maximum output tokens</label>
+                        <input id="completion" type="number" min="1" value={outputLimitOverride}
+                          placeholder={String(defaultCeiling)} aria-describedby="completion-help"
+                          onChange={event => {
+                            const value = event.target.value;
+                            setOutputLimitOverride(value);
+                            setPreview(null);
+                            try { localStorage.setItem('novela.draft.completionCeiling', value); } catch { /* Storage is optional. */ }
+                          }} />
+                        <p id="completion-help" className="hint">
+                          Leave blank to use the global ceiling of {defaultCeiling.toLocaleString()} tokens. The ceiling can include reasoning tokens.
+                        </p>
+                      </>}
                       <label htmlFor="profile">Workspace-relative profile path</label>
                       <input id="profile" value={options.model_profile} placeholder="memory/model-profiles/…"
                         onChange={event => changeOption('model_profile', event.target.value)} />

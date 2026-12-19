@@ -219,12 +219,12 @@ class OpenAIProvider:
         return self._base_url
 
     def prepare_completion(
-        self, model: str | None, messages: Sequence[Mapping[str, str]], max_completion_tokens: int,
+        self, model: str | None, messages: Sequence[Mapping[str, str]], max_completion_tokens: int | None = None,
         *, response_schema: dict | None = None,
     ) -> PreparedCompletion:
         if not isinstance(model, str) or not model or any(char.isspace() for char in model):
             raise ProviderError("Select a model ID without whitespace before preparing a provider request.")
-        if type(max_completion_tokens) is not int or max_completion_tokens < 1:
+        if max_completion_tokens is not None and (type(max_completion_tokens) is not int or max_completion_tokens < 1):
             raise ProviderError("The completion token budget must be a positive integer.")
         if not messages or any(
             not isinstance(message, Mapping)
@@ -238,7 +238,7 @@ class OpenAIProvider:
         payload = {
             "model": model,
             "messages": [dict(message) for message in messages],
-            self._completion_token_field: max_completion_tokens,
+            **({self._completion_token_field: max_completion_tokens} if max_completion_tokens is not None else {}),
             "stream": True,
             **self._completion_extensions(model),
         }
@@ -256,7 +256,7 @@ class OpenAIProvider:
 
     def prepare_image_analysis(
         self, model: ModelInfo, instruction: str, user_text: str, images: Sequence[ImageInput],
-        max_completion_tokens: int, *, response_schema: dict | None = None,
+        max_completion_tokens: int | None = None, *, response_schema: dict | None = None,
     ) -> PreparedCompletion:
         if not 1 <= len(images) <= vision_image_limit(model):
             raise ProviderError("The catalog does not confirm vision support for this image count.")
