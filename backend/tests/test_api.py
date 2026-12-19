@@ -157,6 +157,40 @@ def test_save_chapter_rejects_locked_and_stale_workspace(api, workspace):
     assert request(port, path)[1]["manuscript"]["body"] != edit["body"]
 
 
+@pytest.mark.parametrize("invalid_status", ["lock", "", "  ", 1, False, None])
+def test_invalid_manuscript_status_rejects_save_acceptance_and_reopen(api, workspace, invalid_status):
+    port, _ = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    run_id, _ = generate(port)
+    relative = f"chapters/{CHAPTER}/manuscript.md"
+    manuscript = workspace / relative
+    update_metadata(workspace, relative, status="locked")
+    assert request(port, f"/api/chapters/{CHAPTER}")[0] == 200
+    assert request(port, f"/api/generations/{run_id}/accept", {})[0] == 409
+    if invalid_status is None:
+        chapter = Workspace(workspace).chapters[CHAPTER]
+        metadata = dict(chapter.metadata)
+        del metadata["status"]
+        write_document(workspace, relative, metadata, chapter.body)
+    else:
+        update_metadata(workspace, relative, status=invalid_status)
+
+    original = manuscript.read_bytes()
+    result = workspace / "runs" / run_id / "result.json"
+    original_result = result.read_bytes()
+    edit = {"sha256": sha256(original).hexdigest(), "body": "A replacement."}
+    status, error, _ = request(port, f"/api/chapters/{CHAPTER}", edit, method="PUT", headers=headers)
+    assert (status, manuscript.read_bytes()) == (422, original)
+    for value in (relative, "status", "draft", "locked", "retry"):
+        assert value in error["detail"]
+    assert request(port, f"/api/generations/{run_id}/accept", {})[0] == 422
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 422
+    assert manuscript.read_bytes() == original
+    assert result.read_bytes() == original_result
+    assert not (result.parent / "previous.md").exists()
+
+
 def test_workspace_to_accepted_draft_through_http(api, workspace):
     port, provider = api
     assert request(port, "/api/project")[0] == 409
@@ -199,21 +233,58 @@ def test_workspace_to_accepted_draft_through_http(api, workspace):
     assert status == 409 and "Project metadata changed" in error["detail"]
 
 
-@pytest.mark.parametrize(("change", "reason"), [("lock", "locked"), ("edit", "changed")])
-def test_accept_rejects_locked_and_stale_manuscripts(api, workspace, change, reason):
+@pytest.mark.parametrize("new_status", ["locked", "LocKeD", " LOCKED "])
+def test_external_lock_blocks_fresh_manual_save_and_candidate_acceptance(api, workspace, new_status):
     port, _ = api
-    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
     run_id, _ = generate(port)
-    path = workspace / "chapters" / CHAPTER / "manuscript.md"
-    if change == "lock":
-        update_metadata(workspace, f"chapters/{CHAPTER}/manuscript.md", status="locked")
-    else:
-        path.write_bytes(path.read_bytes() + b"\nAn author edit.\n")
-    original = path.read_bytes()
+    relative = f"chapters/{CHAPTER}/manuscript.md"
+    manuscript = workspace / relative
+    run = workspace / "runs" / run_id
+    original_result = (run / "result.json").read_bytes()
+    update_metadata(workspace, relative, status=new_status)
+    original = manuscript.read_bytes()
+
+    route = f"/api/chapters/{CHAPTER}"
+    fresh_hash = request(port, route)[1]["manuscript"]["sha256"]
+    edit = {"sha256": fresh_hash, "body": "A replacement."}
+    status, response, _ = request(port, route, edit, method="PUT", headers=headers)
+    assert status == 409 and "locked" in response["detail"]
     status, response, _ = request(port, f"/api/generations/{run_id}/accept", {})
-    assert status == 409 and reason in response["detail"]
-    assert path.read_bytes() == original
-    assert not (workspace / "runs" / run_id / "previous.md").exists()
+    assert status == 409 and "locked" in response["detail"]
+    assert manuscript.read_bytes() == original
+    assert not (run / "previous.md").exists()
+    assert (run / "result.json").read_bytes() == original_result
+
+    unlock = {"sha256": fresh_hash, "status": "draft"}
+    assert request(port, route, unlock | {"body": "A replacement."}, method="PUT", headers=headers)[0] == 409
+    status, chapter, _ = request(port, route, unlock, method="PUT", headers=headers)
+    assert status == 200 and chapter["manuscript"]["metadata"]["status"] == "draft"
+    edit["sha256"] = chapter["manuscript"]["sha256"]
+    assert request(port, route, edit, method="PUT", headers=headers)[0] == 200
+
+
+def test_external_prose_edit_blocks_stale_manual_save_and_candidate_acceptance(api, workspace):
+    port, _ = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    run_id, _ = generate(port)
+    route = f"/api/chapters/{CHAPTER}"
+    base = request(port, route)[1]["manuscript"]
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    original = manuscript.read_bytes() + b"\\nAn author edit.\\n"
+    manuscript.write_bytes(original)
+    run = workspace / "runs" / run_id
+    original_result = (run / "result.json").read_bytes()
+    edit = {"sha256": base["sha256"], "body": "A replacement."}
+    status, response, _ = request(port, route, edit, method="PUT", headers=headers)
+    assert status == 409 and "changed" in response["detail"]
+    status, response, _ = request(port, f"/api/generations/{run_id}/accept", {})
+    assert status == 409 and "changed" in response["detail"]
+    assert manuscript.read_bytes() == original
+    assert not (run / "previous.md").exists()
+    assert (run / "result.json").read_bytes() == original_result
 
 
 def test_scoped_requests_reject_stale_workspace_selection(api):
@@ -794,6 +865,145 @@ def test_story_bible_rejects_invalid_creation(api, invalid):
     options = {"title": "North Gate", "category": "location", "body": "Faces the harbor."}
     assert request(port, "/api/bible", options | invalid, headers=headers)[0] == 422
     assert request(port, "/api/bible/chapters/arrival/notes.md", headers=headers)[0] == 422
+
+
+@pytest.mark.parametrize("reference", [
+    "chapters/arrival/manuscript.md",
+    "chapters/arrival/original.md",
+    "chapters/arrival/summary.md",
+    "bible/lore/tide-glass.md",
+])
+def test_reorder_rejects_newly_future_saved_references(api, workspace, reference):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    _seed_summary(workspace, "arrival", "The courier waited.")
+    write_document(workspace, "chapters/arrival/original.md", {"status": "canon"})
+    update_metadata(workspace, "project.md", context_review_chapters=["arrival"])
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    metadata = chapter.metadata | {"context": [reference]}
+    del metadata["timeline_after"]
+    write_document(workspace, chapter.path, metadata, chapter.body)
+    assert any(source["path"] == reference for source in preview(port)["manifest"])
+    project = request(port, "/api/project")[1]
+    before = {path: path.read_bytes() for path in workspace.rglob("*") if path.is_file()}
+
+    move = {"order": [CHAPTER, "arrival", "crossing"], "project_sha256": project["sha256"]}
+    status, error, _ = request(port, "/api/project/order", move, method="PUT", headers=headers)
+    assert (status, request(port, "/api/project")[1]["context_review_chapters"]) == (422, ["arrival"])
+    assert all(value in error["detail"] for value in ("A Light for the Channel", reference, "future", "Remove"))
+    assert {path: path.read_bytes() for path in workspace.rglob("*") if path.is_file()} == before
+    assert any(source["path"] == reference for source in preview(port)["manifest"])
+    assert not provider.requests
+
+
+def test_reorder_checks_saved_context_of_unmoved_flashback(api, workspace):
+    port, _ = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    reference = "chapters/lantern/manuscript.md"
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    metadata = chapter.metadata | {"context": []}
+    del metadata["timeline_after"]
+    write_document(workspace, chapter.path, metadata, chapter.body)
+    update_metadata(workspace, "chapters/crossing/manuscript.md", timeline_after="arrival", context=[reference])
+    update_metadata(workspace, "project.md", chapter_order=[CHAPTER, "arrival", "crossing"])
+    options = {"chapter_id": "crossing", "model": MODEL, "draft_mode": "quick", "instruction": "Open at the harbor."}
+    assert request(port, "/api/context/preview", options)[0] == 200
+
+    project = request(port, "/api/project")[1]
+    move = {"order": ["arrival", CHAPTER, "crossing"], "project_sha256": project["sha256"]}
+    status, error, _ = request(port, "/api/project/order", move, method="PUT", headers=headers)
+    assert status == 422 and "The Morning Crossing" in error["detail"] and reference in error["detail"]
+    assert request(port, "/api/project")[1] == project
+    assert request(port, "/api/context/preview", options)[0] == 200
+
+    move["order"] = [CHAPTER, "crossing", "arrival"]
+    status, error, _ = request(port, "/api/project/order", move, method="PUT", headers=headers)
+    assert status == 422 and all(text in error["detail"] for text in ("timeline_after", "The Last Delivery", "Choose"))
+    assert request(port, "/api/project")[1] == project
+
+
+@pytest.mark.parametrize("use_recap", [False, True])
+def test_safe_reorder_persists_predecessor_review_flags(api, workspace, use_recap):
+    port, _ = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    metadata = chapter.metadata | {"context": [], "status": "locked"}
+    del metadata["timeline_after"]
+    write_document(workspace, chapter.path, metadata, chapter.body)
+    for chapter_id, title in (("ending", "The Ending"), ("flashback", "The Flashback")):
+        metadata = {"id": chapter_id, "title": title, "status": "draft", "canon_status": "canonical", "context": []}
+        if chapter_id == "flashback":
+            metadata["timeline_after"] = "arrival"
+        write_document(workspace, f"chapters/{chapter_id}/manuscript.md", metadata)
+    initial_order = ["arrival", CHAPTER, "crossing", "ending", "flashback"]
+    update_metadata(workspace, "project.md", chapter_order=initial_order,
+                    use_previous_chapter_summary=use_recap, context_review_chapters=["crossing"])
+    recap = _seed_summary(workspace, CHAPTER, "The lantern swung.")
+    update_metadata(workspace, "chapters/crossing/manuscript.md", canon_status="canonical")
+    stale = _seed_summary(workspace, "crossing", "The courier crossed the harbor.")
+    (workspace / "chapters/crossing/manuscript.md").write_text(
+        (workspace / "chapters/crossing/manuscript.md").read_text(encoding="utf-8") + "A new line.",
+        encoding="utf-8",
+    )
+    # The stale recap stays earlier but will no longer be the immediate predecessor.
+    update_metadata(workspace, "chapters/ending/manuscript.md", context=[stale])
+    options = {"chapter_id": "ending", "model": MODEL, "draft_mode": "quick", "instruction": "Close the scene."}
+    status, error, _ = request(port, "/api/context/preview", options)
+    assert status == 422 and "summary is stale" in error["detail"]
+    sources = {path: path.read_bytes() for path in (workspace / "chapters").rglob("*.md")}
+    original_project = (workspace / "project.md").read_bytes()
+    project = request(port, "/api/project")[1]
+    endpoint = "/api/project/order"
+    move = {"order": initial_order, "project_sha256": project["sha256"]}
+    assert request(port, endpoint, move, method="PUT", headers=headers)[0] == 200
+    assert (workspace / "project.md").read_bytes() == original_project
+
+    reordered = ["arrival", "crossing", CHAPTER, "ending", "flashback"]
+    assert request(port, endpoint, move | {"order": reordered}, method="PUT", headers=headers)[0] == 200
+    assert all(path.read_bytes() == content for path, content in sources.items())
+    assert request(port, endpoint, move, method="PUT", headers=headers)[0] == 409
+    assert request(port, "/api/workspaces", {"workspace_id": "2"})[0] == 200
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    changed = request(port, "/api/project")[1]
+    assert [item["id"] for item in changed["chapters"]] == reordered
+    assert changed["context_review_chapters"] == ["crossing", CHAPTER, "ending"]
+    assert changed["use_previous_chapter_summary"] is use_recap
+    previous = request(port, "/api/documents?chapter_id=ending")[1]["previous_summary"]
+    assert previous["path"] == recap and previous["issue"] is None
+    assert request(port, "/api/context/preview", options)[0] == 422
+    status, dismissed, _ = request(port, "/api/project/context-review", {
+        "project_sha256": changed["sha256"], "chapter_id": "ending",
+    }, method="PUT", headers=headers)
+    assert status == 200 and dismissed["chapters"] == ["crossing", CHAPTER]
+
+    reviewed = request(port, "/api/project")[1]
+    preference = {"project_sha256": reviewed["sha256"], "enabled": not use_recap}
+    assert request(port, "/api/project/previous-summary", preference, method="PUT", headers=headers)[0] == 200
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    assert request(port, "/api/project")[1]["use_previous_chapter_summary"] is not use_recap
+
+
+def test_reorder_allows_already_stale_recap_and_flags_first_chapter_changes(api, workspace):
+    port, _ = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    recap = _seed_summary(workspace, "arrival", "The courier waited.")
+    arrival = workspace / "chapters/arrival/manuscript.md"
+    arrival.write_bytes(arrival.read_bytes() + b"The courier left.")
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    metadata = chapter.metadata | {"context": [recap]}
+    del metadata["timeline_after"]
+    write_document(workspace, chapter.path, metadata, chapter.body)
+    status, error, _ = request(port, "/api/context/preview", {"chapter_id": CHAPTER, "model": MODEL})
+    assert status == 422 and "summary is stale" in error["detail"]
+
+    project = request(port, "/api/project")[1]
+    move = {"order": [CHAPTER, "arrival", "crossing"], "project_sha256": project["sha256"]}
+    assert request(port, "/api/project/order", move, method="PUT", headers=headers)[0] == 200
+    assert request(port, "/api/project")[1]["context_review_chapters"] == [CHAPTER, "arrival", "crossing"]
 
 
 def test_author_can_insert_reorder_lock_and_create_documents(api, workspace):

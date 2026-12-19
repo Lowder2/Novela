@@ -109,7 +109,10 @@ def edit_markdown(original: bytes, document: Document, body: str, changes: dict)
             # The end mark for a block sequence can include comments before the next field.
             end = node.value[-1].end_mark if isinstance(node, yaml.SequenceNode) and not node.flow_style else node.end_mark
             replacement = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=float("inf"))
-            replacement = json.dumps(value, ensure_ascii=False) if isinstance(value, str) else replacement.rstrip("\n")
+            # PyYAML terminates a standalone plain scalar with a document end marker.
+            replacement = replacement.removesuffix("\n...\n").rstrip("\n")
+            if isinstance(value, str):
+                replacement = json.dumps(value, ensure_ascii=False)
             if start.index == end.index:
                 # An omitted YAML value starts immediately after the colon.
                 replacement = " " + replacement

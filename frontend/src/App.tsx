@@ -398,7 +398,13 @@ export default function App() {
     [order[index], order[destination]] = [order[destination], order[index]];
     void perform('Moving chapter…', async () => {
       await put('/project/order', { order, project_sha256: project.sha256 }, project.workspace_id);
-      await loadProject(project.workspace_id, chapterId);
+      setPreview(null);
+      setRecordPreview(null);
+      const [nextProject] = await Promise.all([
+        api<Project>('/project', undefined, project.workspace_id),
+        loadFiles(chapterId, project.workspace_id),
+      ]);
+      setProject(nextProject);
     });
   }
 
@@ -1090,7 +1096,7 @@ export default function App() {
             </div>
             {project.context_review_chapters.includes(chapterId) && (
               <div className="notice context-review">
-                <p>A nearby chapter was inserted. Review this chapter’s references and continuity.</p>
+                <p>Chapter order changed. Review this chapter’s references and continuity.</p>
                 <button type="button" disabled={!!busy || entryBeingEdited} onClick={dismissContextReview}>
                   Mark context reviewed
                 </button>
