@@ -1,13 +1,14 @@
 import json
 import shutil
 import socket
+from hashlib import sha256
 from http.client import HTTPConnection
 from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
 
-from conftest import update_metadata
+from conftest import update_metadata, write_document
 from test_generation import CHAPTER, MODEL, MockVenice
 
 pytest.importorskip("fastapi")
@@ -312,6 +313,332 @@ def test_workspace_library_and_context_picker(api, workspace):
     assert request(port, "/api/documents/runs/private.md", headers=headers)[0] == 422
     assert request(port, "/api/documents/chapters/arrival/outline.md", edit, method="PUT", headers=headers)[0] == 409
     assert "Mira checks the tide." in preview(port)["request_preview"]["messages"][1]["content"]
+
+
+SAVED_PROSE = "Mira carried the ledger. She thought Ivo had escaped.\n"
+ANALYSIS = {
+    "events": ["Mira carried the ledger."],
+    "ending_state": "Mira believes Ivo escaped.",
+    "unresolved": ["Did Ivo escape?"],
+    "lore_suggestions": [{"category": "character", "subject": "Mira", "fact": "Mira carried the ledger.",
+                          "evidence": "Mira carried the ledger."}],
+}
+
+
+def _record_preview(port, workspace, *, regenerate=False):
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    return request(port, f"/api/chapters/{CHAPTER}/record/preview", {
+        "model": MODEL, "source_body_sha256": sha256(chapter.body.encode()).hexdigest(), "regenerate": regenerate,
+    }, headers={"X-Novela-Workspace": "1"})
+
+
+def test_finish_saved_chapter_and_reuse_record_without_provider_call(api, workspace):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    record_url = chapter_url + "/record"
+    headers = {"X-Novela-Workspace": "1"}
+    chapter = request(port, chapter_url, headers=headers)[1]
+    assert chapter["word_count"] == 0
+    assert _record_preview(port, workspace)[0] == 422
+    assert request(port, chapter_url, {"sha256": chapter["manuscript"]["sha256"], "body": SAVED_PROSE},
+                   method="PUT", headers=headers)[0] == 200
+    chapter = request(port, chapter_url, headers=headers)[1]
+    assert chapter["word_count"] == 9
+    assert request(port, record_url, headers=headers)[1]["summary"] is None
+    status, preview, _ = _record_preview(port, workspace)
+    assert status == 200 and provider.requests == []
+    assert preview["request_preview"]["messages"][1] == {"role": "user", "content": SAVED_PROSE}
+    assert len(preview["manifest"]) == 1
+    assert preview["request_preview"]["venice_parameters"]["include_venice_system_prompt"] is False
+    provider.events = [TextDelta(json.dumps(ANALYSIS)), provider.events[-1]]
+
+    # Metadata edits leave the source-body approval valid, even when the chapter is locked.
+    assert request(port, chapter_url, {"sha256": chapter["manuscript"]["sha256"], "title": "The Ledger", "status": "locked"},
+                   method="PUT", headers=headers)[0] == 200
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    saved = manuscript.read_bytes()
+    original_bible = {path: path.read_bytes() for path in (workspace / "bible").rglob("*.md")}
+    status, response, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    events = stream_events(response)
+    assert status == 200 and [name for name, _ in events] == ["start", "done"]
+    result = events[-1][1]
+    assert result["status"] == "completed" and result["operation"] == "chapter_record"
+    assert len(provider.requests) == 1 and provider.requests[0].payload() == preview["request_preview"]
+    assert request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)[1].startswith("event: error")
+    assert manuscript.read_bytes() == saved
+    assert original_bible == {path: path.read_bytes() for path in original_bible}
+    assert set(original_bible) == set((workspace / "bible").rglob("*.md"))
+    run = workspace / "runs" / result["run_id"]
+    assert not (run / "candidate.md").exists()
+    assert (run / "lore.json").exists() and SAVED_PROSE not in (run / "request.json").read_text()
+    assert request(port, f"/api/generations?chapter_id={CHAPTER}", headers=headers)[1] == {"runs": []}
+    assert request(port, f"/api/generations/{result['run_id']}/accept", {}, headers=headers)[0] == 404
+    assert request(port, f"/api/generations/{result['run_id']}/reject", {}, headers=headers)[0] == 404
+
+    record = request(port, record_url, headers=headers)[1]
+    assert record["stale"] is False
+    assert "Mira believes Ivo escaped." in record["summary"]["body"]
+    assert record["suggestions"][0]["matches"][0]["path"] == "bible/characters/mira.md"
+    assert record["suggestions"][0]["evidence"] == ANALYSIS["lore_suggestions"][0]["evidence"]
+    assert "Proposed lore" not in record["summary"]["body"]
+    assert _record_preview(port, workspace)[0] == 409
+    assert len(provider.requests) == 1
+    edit = {"sha256": record["summary"]["sha256"], "body": "## Ending state\nMira suspects Ivo fled.\n"}
+    status, corrected, _ = request(port, record_url, edit, method="PUT", headers=headers)
+    assert status == 200 and corrected["summary"]["body"] == edit["body"]
+    assert corrected["summary"]["source_body_sha256"] == chapter["source_body_sha256"]
+    assert request(port, record_url, edit, method="PUT", headers=headers)[0] == 409
+    assert len(provider.requests) == 1
+
+    # A separate candidate does not modify the recap, even after rejection.
+    provider.events = [TextDelta("An alternate scene."), provider.events[-1]]
+    draft_preview = request(port, "/api/context/preview", {
+        "chapter_id": CHAPTER, "model": MODEL, "draft_mode": "quick", "instruction": "Write a different scene.",
+    }, headers=headers)[1]
+    _, response, _ = request(port, "/api/generations", {"approval_id": draft_preview["approval_id"]}, headers=headers)
+    candidate_id = stream_events(response)[-1][1]["run_id"]
+    assert request(port, f"/api/generations/{candidate_id}/reject", {}, headers=headers)[0] == 200
+    assert request(port, record_url, headers=headers)[1] == corrected
+
+    chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": chapter["sha256"], "status": "draft"}, method="PUT", headers=headers)[0] == 200
+    chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": chapter["sha256"], "body": "The harbor was empty."},
+                   method="PUT", headers=headers)[0] == 200
+    assert request(port, record_url, headers=headers)[1]["stale"] is True
+
+
+@pytest.mark.parametrize("failure", ["schema", "quote", "source", "summary", "cancel"])
+def test_failed_regeneration_preserves_existing_record(api, workspace, failure):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    headers = {"X-Novela-Workspace": "1"}
+    chapter = request(port, chapter_url)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": chapter["sha256"], "body": SAVED_PROSE}, method="PUT", headers=headers)[0] == 200
+    summary = workspace / "chapters" / CHAPTER / "summary.md"
+    digest = sha256(SAVED_PROSE.encode()).hexdigest()
+    original = f'---\nsource_body_sha256: "{digest}"\n---\nExisting recap.\n'.encode()
+    summary.write_bytes(original)
+    status, preview, _ = _record_preview(port, workspace, regenerate=True)
+    assert status == 200
+    completion = provider.events[-1]
+    enter, release = Event(), Event()
+
+    def analysis_stream(prepared):
+        if failure == "source":
+            manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+            manuscript.write_bytes(manuscript.read_bytes() + b"An external edit.")
+        elif failure == "summary":
+            summary.write_bytes(original + b"An external recap correction.")
+        elif failure == "cancel":
+            enter.set()
+            assert release.wait(5)
+        if failure == "schema":
+            yield TextDelta('{"events":[]}')
+        elif failure == "quote":
+            yield TextDelta(json.dumps(ANALYSIS | {
+                "lore_suggestions": [ANALYSIS["lore_suggestions"][0] | {"evidence": "A fabricated quote."}],
+            }))
+        else:
+            yield TextDelta(json.dumps(ANALYSIS))
+        yield completion
+
+    provider.stream_completion = analysis_stream
+    if failure == "cancel":
+        connection = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("POST", "/api/generations", json.dumps({"approval_id": preview["approval_id"]}),
+                               headers=headers | {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            assert response.readline().strip() == b"event: start"
+            run_id = json.loads(response.readline().decode().removeprefix("data: "))["run_id"]
+            assert response.readline() == b"\n" and enter.wait(5)
+            assert request(port, f"/api/generations/{run_id}/cancel", {}, headers=headers)[0] == 202
+            release.set()
+            events = stream_events(response.read().decode())
+        finally:
+            release.set()
+            connection.close()
+    else:
+        status, response, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+        assert status == 200
+        events = stream_events(response)
+    assert events[-1][1]["status"] == ("cancelled" if failure == "cancel" else "failed")
+    if failure != "cancel":
+        assert events[-1][1]["error"]["message"]
+    expected = original + b"An external recap correction." if failure == "summary" else original
+    assert summary.read_bytes() == expected
+
+
+def _seed_summary(workspace, chapter_id, recap):
+    chapter = Workspace(workspace).chapters[chapter_id]
+    path = f"chapters/{chapter_id}/summary.md"
+    write_document(workspace, path, {"source_body_sha256": sha256(chapter.body.encode()).hexdigest()}, recap)
+    return path
+
+
+def test_minimal_context_pilot_uses_saved_threat_and_suspicions(api, workspace):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    arrival = "chapters/arrival/manuscript.md"
+    metadata = Workspace(workspace).chapters["arrival"].metadata
+    saved = "The guard suspected theft. He threatened to search Mira's satchel.\n"
+    write_document(workspace, arrival, metadata, saved)
+    recap = "## Ending state\nThe guard suspects theft. He has only threatened to search Mira's satchel.\n"
+    path = _seed_summary(workspace, "arrival", recap)
+    project = request(port, "/api/project", headers=headers)[1]
+    status, _, _ = request(port, "/api/project/previous-summary", {
+        "project_sha256": project["sha256"], "enabled": True,
+    }, method="PUT", headers=headers)
+    assert status == 200
+    project = request(port, "/api/project", headers=headers)[1]
+    assert project["use_previous_chapter_summary"] is True
+    assert Workspace(workspace).use_previous_summary
+
+    listing_url = f"/api/documents?chapter_id={CHAPTER}"
+    listing = request(port, listing_url, headers=headers)[1]
+    previous = listing["previous_summary"]
+    assert previous["chapter_id"] == "arrival" and previous["path"] == path
+    assert previous["issue"] is None and previous["estimated_tokens"] > 0
+    summary = next(item for item in listing["documents"] if item["path"] == path)
+    assert summary["summary"]["title"] == "The Last Delivery" and not summary["editable"]
+    preview_url = "/api/context/preview"
+    options = {
+        "chapter_id": CHAPTER, "model": MODEL, "draft_mode": "quick", "instruction": "Open at the guard's threat.",
+        "project_sha256": project["sha256"], "context_paths": [path, path], "context_hashes": {path: summary["sha256"]},
+    }
+    status, pilot, _ = request(port, preview_url, options, headers=headers)
+    assert status == 200
+    assert [item["path"] for item in pilot["manifest"] if item["section"] == "chapter_context"] == [path]
+    user_message = pilot["request_preview"]["messages"][1]["content"]
+    assert "only threatened to search" in user_message and "suspects theft" in user_message
+    assert saved.strip() not in user_message and "spare tower lens" not in user_message
+    assert provider.requests == []
+    provider.events = [TextDelta("Mira kept the satchel closed while the guard waited."), provider.events[-1]]
+    status, stream, _ = request(port, "/api/generations", {"approval_id": pilot["approval_id"]}, headers=headers)
+    assert status == 200 and stream_events(stream)[-1][1]["status"] == "completed"
+    assert provider.requests[0].payload() == pilot["request_preview"]
+    status, empty, _ = request(port, preview_url, options | {"context_paths": []}, headers=headers)
+    assert status == 200 and all(item["section"] == "directives" for item in empty["manifest"])
+    assert (workspace / arrival).read_text(encoding="utf-8").endswith(saved)
+    assert "chapters/arrival/manuscript.md" in Workspace(workspace).chapters[CHAPTER].metadata["context"]
+
+
+def test_earlier_recaps_match_names_and_aliases_without_sending_future_lore(api, workspace):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    update_metadata(workspace, "bible/characters/mira.md", aliases=["Courier Ash", "M"])
+    write_document(workspace, "bible/characters/guard.md", {"title": "The Gatekeeper", "status": "canon"})
+    old = _seed_summary(workspace, "arrival", "The courier Ash spoke to the guard.")
+    later = _seed_summary(workspace, "lantern", "The Gatekeeper made a new demand.")
+    update_metadata(workspace, "chapters/crossing/manuscript.md", timeline_after="arrival")
+    update_metadata(workspace, "bible/lore/later-discovery.md", title="Future Key")
+    listing = request(port, "/api/documents?chapter_id=crossing", headers=headers)[1]
+    assert listing["previous_summary"]["path"] == old
+    suggestion_url = "/api/chapters/crossing/context-suggestions"
+    status, result, _ = request(port, suggestion_url, {
+        "instruction": "Meet Ivo and seek the future key.", "summaries": [old, later],
+    }, headers=headers)
+    assert status == 200
+    assert [(entry["title"], entry["matched_names"]) for entry in result["suggestions"]] == [("Mira", ["Courier Ash"])]
+    options = {"chapter_id": "crossing", "model": MODEL, "draft_mode": "quick", "instruction": "Begin at the harbor."}
+    assert request(port, "/api/context/preview", options | {"context_paths": [later]}, headers=headers)[0] == 422
+    status, explicit, _ = request(port, "/api/context/preview", options | {"context_paths": [old]}, headers=headers)
+    assert status == 200 and any(source["path"] == old for source in explicit["manifest"])
+    payload = explicit["request_preview"]["messages"][1]["content"]
+    assert "The courier Ash spoke to the guard." in payload and "The Gatekeeper made" not in payload
+    assert "Mira delivers letters" not in payload
+    chapter = request(port, "/api/chapters/crossing", headers=headers)[1]["manuscript"]
+    status, _, _ = request(port, "/api/chapters/crossing", {"sha256": chapter["sha256"], "context": [old]},
+                           method="PUT", headers=headers)
+    assert status == 200
+    status, persisted, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 200 and any(source["path"] == old for source in persisted["manifest"])
+
+    # With the later anchor, the immediate predecessor is lantern. A missing recap
+    # must not fall back to the current arrival recap.
+    update_metadata(workspace, "chapters/crossing/manuscript.md", timeline_after="lantern")
+    (workspace / later).unlink()
+    previous = request(port, "/api/documents?chapter_id=crossing", headers=headers)[1]["previous_summary"]
+    assert previous["path"] == later and "no saved summary" in previous["issue"]
+    assert provider.requests == []
+
+
+def test_recaps_revalidate_source_hashes_and_canon_before_preview_and_approval(api, workspace):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    path = _seed_summary(workspace, "arrival", "The courier was waiting.")
+    summary = Workspace(workspace).read(path)
+    options = {
+        "chapter_id": CHAPTER, "model": MODEL, "draft_mode": "quick", "instruction": "Open by the tower.",
+        "context_paths": [path], "context_hashes": {path: summary.sha256},
+    }
+    status, approved, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 200
+    (workspace / path).write_bytes((workspace / path).read_bytes() + b"The guard was waiting too.\n")
+    status, error, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 422 and "context changed" in error["detail"]
+    status, stream, _ = request(port, "/api/generations", {"approval_id": approved["approval_id"]}, headers=headers)
+    assert status == 200 and "Workspace sources changed" in stream and provider.requests == []
+
+    options.pop("context_hashes")
+    previous_url = f"/api/documents?chapter_id={CHAPTER}"
+    manuscript = workspace / "chapters/arrival/manuscript.md"
+    original = manuscript.read_bytes()
+    manuscript.write_bytes(original + b"The scene now ends earlier.")
+    status, error, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 422 and "summary is stale" in error["detail"]
+    assert "stale" in request(port, previous_url, headers=headers)[1]["previous_summary"]["issue"]
+    manuscript.write_bytes(original)
+    update_metadata(workspace, "chapters/arrival/manuscript.md", canon_status="noncanonical")
+    previous = request(port, previous_url, headers=headers)[1]["previous_summary"]
+    assert "noncanonical" in previous["issue"] and previous["can_update"] is False
+    assert request(port, "/api/context/preview", options, headers=headers)[0] == 422
+    project = request(port, "/api/project", headers=headers)[1]
+    update_metadata(workspace, "project.md", title="The Harbor Returns")
+    status, error, _ = request(port, "/api/context/preview", options | {
+        "context_paths": [], "project_sha256": project["sha256"],
+    }, headers=headers)
+    assert status == 422 and "Project metadata changed" in error["detail"]
+
+
+def test_insertion_flags_neighbors_and_uses_only_selected_recap_and_opening_notes(api, workspace):
+    port, _ = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    recap_path = _seed_summary(workspace, CHAPTER, "The guard has yet to search the satchel.")
+    sources = {path: path.read_bytes() for path in (workspace / "chapters").rglob("*.md")}
+    project = request(port, "/api/project", headers=headers)[1]
+    status, result, _ = request(port, "/api/chapters", {
+        "title": "The Empty Satchel", "position": 2, "project_sha256": project["sha256"],
+        "opening_notes": "Open with the satchel still closed.",
+    }, headers=headers)
+    assert status == 201
+    chapter_id = result["chapter_id"]
+    assert all(path.read_bytes() == content for path, content in sources.items())
+    status, changed, _ = request(port, "/api/project", headers=headers)
+    assert status == 200 and changed["context_review_chapters"] == [CHAPTER, "crossing"]
+    notes = f"chapters/{chapter_id}/notes.md"
+    listing = request(port, f"/api/documents?chapter_id={chapter_id}", headers=headers)[1]
+    assert listing["previous_summary"]["path"] == recap_path and listing["previous_summary"]["issue"] is None
+
+    status, preview, _ = request(port, "/api/context/preview", {
+        "chapter_id": chapter_id, "model": MODEL, "draft_mode": "quick", "instruction": "Draft the next opening.",
+        "context_paths": [recap_path, notes], "project_sha256": changed["sha256"],
+    }, headers=headers)
+    assert status == 200
+    assert [item["path"] for item in preview["manifest"] if item["section"] != "directives"] == [recap_path, notes]
+    assert "Open with the satchel still closed." in preview["request_preview"]["messages"][1]["content"]
+    status, dismissed, _ = request(port, "/api/project/context-review", {
+        "project_sha256": changed["sha256"], "chapter_id": CHAPTER,
+    }, method="PUT", headers=headers)
+    assert status == 200 and dismissed["chapters"] == ["crossing"]
+    assert Workspace(workspace).context_review == ["crossing"]
 
 
 def test_story_bible_creation_duplicate_review_and_named_context(api, workspace):

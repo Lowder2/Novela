@@ -4,7 +4,10 @@ import json
 import re
 from math import ceil
 from pathlib import Path
+from unicodedata import normalize
 
+from .bible import describe_entry
+from .chapter_records import body_digest, read_summary
 from .metadata import Document, WorkspaceError, path_list, required_text
 from .workspace import DraftMode, Workspace
 
@@ -31,6 +34,11 @@ def _positive(value: int, name: str, *, zero: bool = False) -> None:
 def _timeline_boundary(workspace: Workspace, chapter_id: str) -> int:
     anchor = workspace.chapters[chapter_id].metadata.get("timeline_after")
     return workspace.order.index(anchor) if anchor is not None else workspace.order.index(chapter_id) - 1
+
+
+def previous_chapter_id(workspace: Workspace, chapter_id: str) -> str | None:
+    boundary = _timeline_boundary(workspace, chapter_id)
+    return workspace.order[boundary] if boundary >= 0 else None
 
 
 def _check_timeline(workspace: Workspace, document: Document, boundary: int) -> None:
@@ -62,8 +70,9 @@ def select_chapter_context(
     references: list[Document] = []
     chapter_context: list[Document] = []
     for path in dict.fromkeys(paths):
-        document = workspace.read(path)
         parts = path.split("/")
+        is_summary = len(parts) == 3 and parts[0] == "chapters" and parts[2] == "summary.md"
+        document = None if is_summary else workspace.read(path)
         if parts[0] == "bible" or path == "memory/shared.md":
             _check_canon(document, warnings)
             group = references
@@ -73,23 +82,65 @@ def select_chapter_context(
                 raise WorkspaceError(f"{path}: chapter is not in chapter_order")
             if filename == "notes.md" and reference_id == chapter_id:
                 required_text(document, "status")
-            elif filename in {"manuscript.md", "original.md"}:
+            elif filename in {"manuscript.md", "original.md", "summary.md"}:
                 if workspace.order.index(reference_id) > boundary:
                     raise WorkspaceError(f"{path}: only earlier timeline chapters are eligible")
                 if workspace.chapters[reference_id].metadata["canon_status"] != "canonical":
                     raise WorkspaceError(f"{path}: noncanonical chapter is blocked")
-                if filename == "original.md":
+                if is_summary:
+                    document = read_summary(workspace, reference_id)
+                    if document is None:
+                        raise WorkspaceError(f"{path}: the earlier chapter has no saved summary")
+                    if document.metadata["source_body_sha256"] != body_digest(workspace.chapters[reference_id].body):
+                        raise WorkspaceError(f"{path}: the summary is stale; update it or remove it from context")
+                    if not document.body.strip():
+                        raise WorkspaceError(f"{path}: the summary is empty")
+                elif filename == "original.md":
                     if document.metadata.get("status") != "canon":
                         raise WorkspaceError(f"{path}: original must be explicitly marked canon")
                     _check_canon(document, warnings)
             else:
-                raise WorkspaceError(f"{path}: only earlier manuscripts/originals or target notes are supported")
+                raise WorkspaceError(f"{path}: only earlier manuscripts, originals, summaries or target notes are supported")
             group = chapter_context
         else:
             raise WorkspaceError(f"{path}: unsupported context source")
         _check_timeline(workspace, document, boundary)
         group.append(document)
     return references, chapter_context, warnings
+
+
+def suggest_bible_context(workspace: Workspace, chapter_id: str, instruction: str, summaries: list[str]) -> list[dict]:
+    def normalized(text: str) -> str:
+        return " ".join(normalize("NFKC", text).casefold().split())
+
+    sources = [normalized(instruction)]
+    for path in dict.fromkeys(summaries):
+        if not (path.startswith("chapters/") and path.endswith("/summary.md")):
+            continue
+        try:
+            _, selected, _ = select_chapter_context(workspace, chapter_id, [path])
+        except WorkspaceError:
+            continue
+        sources.extend(normalized(document.body) for document in selected)
+    if not any(sources):
+        return []
+    suggestions = []
+    for path in workspace.document_paths():
+        if not path.startswith("bible/"):
+            continue
+        try:
+            references, _, _ = select_chapter_context(workspace, chapter_id, [path])
+        except WorkspaceError:
+            continue
+        entry = describe_entry(path, references[0])
+        matches = []
+        for name in dict.fromkeys([entry["title"], *entry["aliases"]]):
+            key = normalized(name)
+            if key and any(re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", source) for source in sources):
+                matches.append(name)
+        if matches:
+            suggestions.append(entry | {"matched_names": matches})
+    return suggestions
 
 
 def build_context(
@@ -107,6 +158,9 @@ def build_context(
     draft_mode: DraftMode | None = None,
     selection: tuple[int, int] | None = None,
     manuscript_sha256: str | None = None,
+    context_paths: list[str] | None = None,
+    context_hashes: dict[str, str] | None = None,
+    project_sha256: str | None = None,
 ) -> dict:
     """Return a complete, serializable preview or fail without dropping any source."""
     _positive(target_words, "target_words")
@@ -117,6 +171,8 @@ def build_context(
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise WorkspaceError("model must be nonempty text when supplied")
     workspace = Workspace(root)
+    if project_sha256 is not None and project_sha256 != workspace.project.sha256:
+        raise WorkspaceError("Project metadata changed; refresh the context choices before previewing")
     # Older clients omitted the mode and relied on the project default. Preserve
     # their approved constraints until they opt into the single drafting workflow.
     draft_mode = workspace.draft_mode if draft_mode is None else draft_mode
@@ -175,9 +231,14 @@ def build_context(
             raise WorkspaceError("Selected model profile must be approved")
         add(model_profile, "directives")
 
+    selected_paths = path_list(chapter, "context", required=True) if context_paths is None else context_paths
     groups["references"], groups["chapter_context"], warnings = select_chapter_context(
-        workspace, chapter_id, path_list(chapter, "context", required=True),
+        workspace, chapter_id, selected_paths,
     )
+    for document in groups["references"] + groups["chapter_context"]:
+        expected = (context_hashes or {}).get(document.path)
+        if expected is not None and expected != document.sha256:
+            raise WorkspaceError(f"{document.path}: context changed; refresh the context choices before previewing")
 
     outline_path = f"chapters/{chapter_id}/outline.md"
     outline = None
@@ -207,6 +268,11 @@ def build_context(
         "instruction": instruction,
     }
     system_instruction = SYSTEM_INSTRUCTION
+    if any(doc.path.endswith("/summary.md") for doc in groups["chapter_context"]):
+        system_instruction += (
+            "Use selected chapter recaps as prior story state. Respect their ending state and preserve "
+            "uncertainty about what characters know or believe. "
+        )
     outline_text = ""
     if outline is not None:
         assignment.update(scene_outcome=required_text(outline, "scene_outcome"),
@@ -233,7 +299,9 @@ def build_context(
     manifest = [
         {"path": doc.path, "section": section, "sha256": doc.sha256,
          "characters": len(doc.body), "utf8_bytes": len(doc.body.encode("utf-8")),
-         "estimated_tokens": estimate_tokens(doc.body)}
+         "estimated_tokens": estimate_tokens(doc.body),
+         **({"title": workspace.chapters[doc.path.split("/")[1]].metadata["title"] + " summary"}
+            if section == "chapter_context" and doc.path.endswith("/summary.md") else {})}
         for section, documents in groups.items() for doc in documents
     ]
     input_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))

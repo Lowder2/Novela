@@ -211,7 +211,7 @@ For a selected chapter and action, the backend reads:
 
 1. Shared writing directives and the selected model's approved preferences.
 2. Explicitly selected lore and character files, in stable order.
-3. Selected earlier canonical manuscript excerpts and chapter-local notes.
+3. Selected summaries or manuscripts from earlier canonical chapters, and chapter-local notes.
 4. The author's instruction and any action-specific manuscript text. Legacy Structured Draft requests also include the approved outline.
 
 Validate every relative path against the workspace root, reject traversal and symlink escapes, reject missing dependencies, deduplicate exact paths, and check timeline/canon eligibility against the chapter order. Fail with a visible error rather than silently remove or truncate a reference. Explicitly mark uncertain, historical and planned material; do not rely on the model to identify canon automatically.
@@ -298,7 +298,10 @@ Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WO
 | `GET /api/project`, `PUT /api/project/order`, `PUT /api/project/directives` | Read project metadata, save chapter order or select shared directives. Stable IDs and explicit timeline anchors are preserved. A new order can make old references ineligible, which the preview reports. |
 | `POST /api/chapters`, `GET/PUT /api/chapters/{id}` | Insert chapters, edit manuscripts, select context and explicitly lock or unlock a chapter. Manual manuscript saves keep content-addressed snapshots under `.novela-revisions/`. |
 | `PUT /api/chapters/{id}/outline` | Legacy endpoint for Structured Draft clients. The writing panel uses Workspace files to view or edit existing outline Markdown. |
-| `GET/POST /api/documents`, `GET/PUT /api/documents/{path}` | List available Markdown, chapter eligibility and Story Bible names. Create, read and save raw author documents. Run logs are excluded. |
+| `GET/PUT /api/chapters/{id}/record`, `POST /api/chapters/{id}/record/preview` | Read or correct the saved recap and prepare an offline preview of a chapter analysis. The existing generation stream consumes the preview approval. |
+| `GET/POST /api/documents`, `GET/PUT /api/documents/{path}` | List available Markdown, chapter eligibility, recap availability and Story Bible names. Create, read and save raw author documents. |
+| `PUT /api/project/previous-summary`, `PUT /api/project/context-review` | Save the workspace's previous-summary preference and acknowledge a chapter's context review after an insertion. |
+| `POST /api/chapters/{id}/context-suggestions` | Match eligible Story Bible titles and aliases against the current instruction and explicitly selected eligible recaps. |
 | `POST /api/bible`, `GET/PUT /api/bible/{path}` | Create a named entry or read and save structured fields on its existing Markdown file. Creation returns 201 with an entry or 200 with possible duplicates for author review. |
 | `GET /api/providers`, `POST /api/models/refresh` | Inspect the active provider and explicitly fetch its model catalog. Use backend environment variables to configure one compatible custom model instead of Venice. |
 | `POST /api/context/preview`, `POST /api/generations` | Prepare an offline preview and approve a one-use request. Stream persisted candidate text. |
@@ -324,6 +327,22 @@ New entries need a category, title and Markdown body. The backend assigns an opa
 The local library searches titles and optional `aliases` lists. Creation checks matching names across the library and requires an explicit confirmation before writing a possible duplicate. Existing entries without titles display a filename-derived label. Loading the library leaves their files untouched. Structured saves preserve unknown metadata and use a file hash with atomic replacement. Clearing availability removes the corresponding key and can reformat the YAML front matter. Raw Markdown remains editable through **Advanced editing**.
 
 Authors choose named entries while editing chapter context. The saved references are still workspace-relative paths in chapter order of selection. Chapter saves and request previews apply the existing canon and timeline checks. Keep a later revelation in a separate dated entry when the earlier profile still applies. The library can be used with zero model calls.
+
+### Chapter records
+
+**Finish chapter** opens the recap for the saved manuscript. Authors can return to writing, correct an existing summary in Markdown, or preview one optional analysis request. The preview shows the source path, selected model, exact request and estimated cost when catalog pricing is available. Analysis uses the saved manuscript body alone. The existing provider approval, capacity checks, usage accounting and cancellation apply.
+
+A successful analysis validates the model's JSON with Pydantic and checks each evidence quote against the saved prose. Python renders the ordered events, ending state and unresolved questions into `chapters/<id>/summary.md`. The file records the source body SHA-256 and the run ID. Reopening a chapter reads the saved recap locally. Title, lock and context edits leave its body digest valid. Prose edits mark the recap stale. Novela checks both the saved body and any prior summary before using an approval and again before replacing the summary. An incomplete, invalid, cancelled or stale result leaves the existing summary intact.
+
+Lore proposals and evidence live in `runs/<id>/lore.json`. The record view compares each subject with local entry titles and aliases and shows the matched content for review. An author can start a new Story Bible draft prefilled with the proposed fact and the source chapter as its availability boundary. Canon changes still require the ordinary Story Bible editing flow. Analysis runs are excluded from prose candidate history and acceptance. Drafting uses a summary only when it is selected in the request or saved chapter context.
+
+### Choosing chapter context
+
+The workspace stores the **Use previous chapter summary** preference in `project.md`. When enabled, the writing panel preselects the chapter at the target's timeline boundary. That is the immediate predecessor in reading order unless the target has an explicit `timeline_after`. The source parent must be canonical and its recap must match the current saved body digest. If the recap is missing, stale or ineligible, the picker identifies the issue and lets the author proceed without it. A canonical predecessor's record can be opened to create or update the recap.
+
+The draft panel shows each selected reference and the approximate token count for recaps. Authors can remove references for the current request, select eligible older recaps, or choose suggested Story Bible entries. Suggestions use case-insensitive title and alias matches against the instruction and selected eligible recaps. They make no model calls. Insertion can create a target-local `notes.md` with opening conditions and adds affected reading-order neighbors to the project's review list. Acknowledging review clears the flag without editing chapter files.
+
+The writing panel submits the effective reference list and hashes from the visible choices. The backend rechecks context eligibility and source hashes at preview and again on approval. An explicit empty list omits chapter references while keeping the writer's selected shared directives. API and CLI callers using saved chapter context retain that behavior. No recap is a substitute for another chapter's missing summary.
 
 ## 7. Frontend design
 

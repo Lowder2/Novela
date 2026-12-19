@@ -69,7 +69,7 @@ Implemented locally. Authors can create and search named entries, review possibl
 - Ran a headless Chrome smoke test against the production build served by FastAPI with a mocked Venice provider. Verified search by alias, duplicate confirmation, Draft and Canon, chapter-title availability, raw Markdown, selection by name, and a preview containing the selected entry exactly once. Checked for horizontal overflow at 390 CSS pixels.
 - The offline CLI preview, `pip check` and `git diff --check` passed. No live provider requests were made.
 
-Review the Story Bible changes before starting PR 3. Chapter recap generation and lore suggestions remain part of PR 3.
+PR 2 was merged as #11. The chapter-record milestone builds on that version.
 
 ## PR 3 · System-managed chapter records
 
@@ -116,6 +116,17 @@ Validate the completed response with Pydantic. Python verifies the excerpts and 
 
 Use a hash of the saved manuscript body to detect stale recaps. A title, reference or lock change alone should not trigger paid regeneration. Recheck the source before saving a result. Preserve existing content if a response is invalid, cancelled or stale. Show the error and offer a manual retry. Do not silently retry.
 
+### Implementation and verification
+
+Implemented locally. **Finish chapter** opens the saved record and offers an optional analysis preview with its source, model and estimated cost. Authors can skip it, correct a saved summary or explicitly regenerate it. Successful analysis stores the recap in `summary.md` and keeps evidence-backed lore proposals in the run. The record view compares proposed facts with matching Story Bible entries and can prefill a new draft available after the source chapter. Reopening reuses the saved recap. Prose changes mark it stale, while chapter metadata and candidate activity leave its source body digest intact.
+
+- Ran `.\.venv\Scripts\python.exe -m pytest -q -rs backend`. **174 passed, 2 skipped**. Windows denied creation of the two real symlink fixtures (WinError 1314). The new API tests cover exact saved-manuscript requests, single-use approval, summary correction and reuse, draft isolation, fabricated evidence, invalid JSON, cancellation, and concurrent changes to the source or summary.
+- Ran TypeScript `tsc --noEmit` and Vite `build` with the VS Code Node runtime. Both passed.
+- Ran headless Chrome against the production build and a mocked provider. Verified skipping analysis, reviewing the saved source and estimated cost, approval and persistence, lore comparison and creation of a dated Story Bible draft, summary edits and reuse, stale status, and layout at 390 CSS pixels.
+- The offline CLI preview, `pip check` and `git diff --check` passed. No live provider requests were made.
+
+Actual provider pricing and completion quality for summary requests have yet to be measured. PR 4 builds on the local chapter-record implementation.
+
 ## PR 4 · Use only the context needed
 
 - Offer a remembered workspace preference, **Use previous chapter summary**. With it enabled, include the eligible predecessor's current recap as a visible, removable selection. Show its title and estimated tokens. Writers can still start with empty context.
@@ -123,6 +134,17 @@ Use a hash of the saved manuscript body to detect stale recaps. A title, referen
 - Suggest Story Bible matches from the current instruction and selected recap using names and aliases. Let the writer select relevant matches. Never attach every file or every past summary. Allow older summaries to be selected explicitly for returning plot threads.
 - Revalidate references and hashes in preview. After an insertion, flag changed neighbors for review without rewriting later chapters. For the new chapter, use the earlier recap and optional local notes describing the conditions needed at the next opening. Keep later manuscripts and revelations out of ordinary context.
 - Pilot with one chapter before expanding. If the writer cuts a charge and ends on a threat, the next draft must resume before the charge. If a guard only suspects theft, the summary must preserve that uncertainty.
+
+### Implementation and verification
+
+Implemented locally. The **Use previous chapter summary** preference is saved per workspace. The draft panel shows the exact timeline predecessor's recap with its title and estimated tokens when it is current and canonical. Authors can remove it, choose older recaps, or select Story Bible matches from the instruction and selected summaries. Missing and stale recaps stay out of the request and can be opened in the previous chapter's record. Insertions can include opening notes and flag existing neighbors for review while preserving their Markdown files.
+
+- Ran `.\.venv\Scripts\python.exe -m pytest -q -rs backend`. **178 passed, 2 skipped**. Windows denied creation of the two real symlink fixtures (WinError 1314). Coverage includes flashback boundaries, noncanonical and stale recaps, explicit empty context, saved older recaps, alias matches, preview and approval hash checks, and insertion with review flags.
+- Ran TypeScript `tsc --noEmit` and Vite `build` using the VS Code Node runtime. Both passed.
+- Ran a headless Chrome smoke test at desktop and 390 CSS pixels. It verified the persisted preference, removable recap with token estimate, alias suggestions, exact request preview, empty context, inserted opening notes, older summary selection, neighbor flags, and the action for a missing recap.
+- Ran a one-chapter pilot with a fictional manuscript and mocked provider. The approved next-chapter payload retained the guard's suspicion and ended at the threat, with the earlier manuscript and future revelation excluded. The offline CLI preview, `pip check` and `git diff --check` passed. No live requests were made.
+
+Review the chapter-context changes before starting author preferences and import. Live model quality and cost savings remain unmeasured.
 
 ## Keep the operating cost visible
 

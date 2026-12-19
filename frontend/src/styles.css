@@ -151,6 +151,13 @@ details summary { cursor: pointer; font-weight: 600; }
 .chapter-editor .hint { margin: 0.25rem 0 0.5rem; }
 .context, .preview { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
 .context .hint, .preview details p, .review .hint { margin-top: 0.5rem; }
+.draft-context h3 { margin-bottom: 0.5rem; }
+.draft-context .notice button { margin-top: 0.45rem; }
+.draft-context .notice, .context-review { overflow-wrap: anywhere; }
+.context-review { margin-top: 0.75rem; }
+.context-review button { margin-top: 0.45rem; }
+.draft-context .sources { padding-left: 0.35rem; list-style: none; }
+.draft-context .sources small { padding-left: 1.5rem; }
 .budget { margin: 0 0 0.8rem; font-size: 0.85rem; }
 .budget div { display: flex; justify-content: space-between; gap: 0.5rem; border-bottom: 1px solid var(--line); padding: 0.25rem 0; }
 dd { margin: 0; font-weight: 600; }
@@ -198,6 +205,11 @@ dd { margin: 0; font-weight: 600; }
 .bible-editor .notice small { display: block; }
 .bible-entry .actions { margin-top: 0.7rem; }
 .bible-advanced { margin-top: 1.5rem; overflow-wrap: anywhere; }
+.chapter-record > .hint { margin-block: 0.5rem; }
+.record-generation, .record-suggestions { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.record-generation > button, .record-suggestions details > button { margin-top: 0.65rem; }
+.record-suggestions details { overflow-wrap: anywhere; }
+.record-suggestions blockquote { margin: 0.6rem 0; padding-left: 0.75rem; border-left: 2px solid var(--line); }
 .file-group { margin-block: 0.75rem; }
 .file-group ul { list-style: none; padding-inline-start: 0.75rem; }
 .file-group li { margin-block: 0.4rem; overflow-wrap: anywhere; }

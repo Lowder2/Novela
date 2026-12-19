@@ -2,11 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import novelaLogo from './assets/novela-logo.svg';
 import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
+import { ChapterRecordView } from './ChapterRecord';
+import { DraftContext, contextTitle } from './DraftContext';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
-  type BibleEntry, type BibleSummary, type BibleChanges, type NewBibleEntry, type CreateBibleResult,
+  type BibleEntry, type BibleSummary, type BibleChanges, type BibleSeed, type NewBibleEntry, type CreateBibleResult,
+  type ChapterRecord, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary,
 } from './api';
 
 const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
@@ -24,7 +27,7 @@ type Draft = {
   result: Result | null;
 };
 
-type DocumentView = 'Manuscript' | 'Candidate' | 'Compare';
+type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record';
 
 type ManuscriptEditor = { body: string; context: string; title: string; canon: string };
 
@@ -108,10 +111,10 @@ function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntr
         <summary>Ordered context sources</summary>
         <ol className="sources">
           {preview.manifest.map(source => {
-            const entry = bibleEntries.find(item => item.path === source.path);
+            const title = source.title ?? bibleEntries.find(item => item.path === source.path)?.title;
             return (
               <li key={source.path}>
-                {entry ? <><span>{entry.title}</span><small>{source.path}</small></> : <span>{source.path}</span>}
+                {title ? <><span>{title}</span><small>{source.path}</small></> : <span>{source.path}</span>}
                 <small>≈ {source.estimated_tokens.toLocaleString()} tokens</small>
               </li>
             );
@@ -153,6 +156,7 @@ export default function App() {
   const [workspaceError, setWorkspaceError] = useState('');
   const workspaceDialog = useRef<HTMLDialogElement>(null);
   const [chapterTitle, setChapterTitle] = useState('');
+  const [openingNotes, setOpeningNotes] = useState('');
   const [documentPath, setDocumentPath] = useState('');
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
@@ -160,8 +164,16 @@ export default function App() {
   const [showOutlineInstruction, setShowOutlineInstruction] = useState(false);
   const [showDraftingUpdate, setShowDraftingUpdate] = useState(false);
   const [files, setFiles] = useState<LibraryEntry[]>([]);
+  const [previousSummary, setPreviousSummary] = useState<PreviousSummary | null>(null);
+  const [contextChoices, setContextChoices] = useState<Record<string, boolean>>({});
+  const [suggestions, setSuggestions] = useState<ContextSuggestion[]>([]);
+  const [suggestionIssue, setSuggestionIssue] = useState('');
   const [file, setFile] = useState<LibraryDocument | null>(null);
   const [bibleEntry, setBibleEntry] = useState<BibleEntry | null>(null);
+  const [bibleSeed, setBibleSeed] = useState<BibleSeed>();
+  const [record, setRecord] = useState<ChapterRecord | null>(null);
+  const [recordEdit, setRecordEdit] = useState<string | null>(null);
+  const [recordPreview, setRecordPreview] = useState<Preview | null>(null);
   const [editingBible, setEditingBible] = useState(false);
   const [bibleSearch, setBibleSearch] = useState('');
   const [contextSearch, setContextSearch] = useState('');
@@ -186,6 +198,7 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [accepted, setAccepted] = useState(false);
   const stream = useRef<AbortController | null>(null);
+  const streamRunId = useRef<string | null>(null);
   const stopping = useRef(false);
   const activeAction = useRef(false);
 
@@ -220,7 +233,15 @@ export default function App() {
     setChapter(null);
     setShowOutlineInstruction(false);
     setFiles([]);
+    setPreviousSummary(null);
+    setContextChoices({});
+    setSuggestions([]);
+    setSuggestionIssue('');
     setBibleEntry(null);
+    setBibleSeed(undefined);
+    setRecord(null);
+    setRecordEdit(null);
+    setRecordPreview(null);
     setEditingBible(false);
     setContextSearch('');
     setDuplicates([]);
@@ -236,9 +257,10 @@ export default function App() {
   }
 
   async function loadFiles(id: string, workspaceId: string) {
-    const listing = await api<{ documents: LibraryEntry[] }>(
+    const listing = await api<ContextListing>(
       '/documents?chapter_id=' + encodeURIComponent(id), undefined, workspaceId);
     setFiles(listing.documents);
+    setPreviousSummary(listing.previous_summary);
   }
 
   async function loadRuns(id: string, workspaceId: string) {
@@ -264,6 +286,7 @@ export default function App() {
     const next = await api<Project>('/project', undefined, expectedId);
     if (next.workspace_id !== expectedId) throw new Error('The active workspace changed. Reload the workspace list.');
     if (project?.workspace_id !== next.workspace_id) {
+      setOpeningNotes('');
       setBibleSearch('');
       setOptions(previous => ({
         ...previous, operation: 'draft', instruction: '',
@@ -333,10 +356,12 @@ export default function App() {
     void perform('Inserting chapter…', async () => {
       const created = await api<{ chapter_id: string }>('/chapters', {
         title: chapterTitle,
+        opening_notes: openingNotes,
         position: project.chapters.findIndex(item => item.id === chapterId) + 1,
         project_sha256: project.sha256,
       }, project.workspace_id);
       setChapterTitle('');
+      setOpeningNotes('');
       await loadProject(project.workspace_id, created.chapter_id);
     });
   }
@@ -381,6 +406,7 @@ export default function App() {
   function changeOption<K extends keyof typeof defaultOptions>(key: K, value: (typeof defaultOptions)[K]) {
     setOptions(previous => ({ ...previous, [key]: value }));
     setPreview(null);
+    if (key === 'model') setRecordPreview(null);
     setNotice('');
     setError('');
   }
@@ -390,6 +416,7 @@ export default function App() {
     setCatalogLoading(true);
     setCatalogError('');
     setPreview(null);
+    setRecordPreview(null);
     try {
       const response = await api<{ models: Model[] }>('/models/refresh', {}, workspaceId);
       if (request === catalogRequest.current) setModels(response.models);
@@ -417,14 +444,14 @@ export default function App() {
     || editor.title !== editorBase.title || editor.canon !== editorBase.canon);
 
   useEffect(() => {
-    if (!hasEdits && fileEdit === null && !editingBible) return;
+    if (!hasEdits && fileEdit === null && !editingBible && recordEdit === null) return;
     function warnBeforeLeaving(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = '';
     }
     window.addEventListener('beforeunload', warnBeforeLeaving);
     return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
-  }, [hasEdits, fileEdit, editingBible]);
+  }, [hasEdits, fileEdit, editingBible, recordEdit]);
 
   function openBible(entry: BibleSummary) {
     if (!project) return;
@@ -438,7 +465,9 @@ export default function App() {
     });
   }
 
-  function startBibleEntry() {
+  function startBibleEntry(seed?: BibleSeed) {
+    setBibleSeed(seed);
+    setRecordPreview(null);
     setError('');
     setFile(null);
     setBibleEntry(null);
@@ -455,6 +484,7 @@ export default function App() {
         return;
       }
       setBibleEntry(result.entry);
+      setBibleSeed(undefined);
       setEditingBible(false);
       setDuplicates([]);
       setBibleSearch('');
@@ -533,6 +563,7 @@ export default function App() {
       setChapter(await saveChapter(chapterId, edit, project.workspace_id));
       setProject(await api<Project>('/project', undefined, project.workspace_id));
       setEditor(null);
+      if (edit.context !== undefined) setContextChoices({});
       setSelection(null);
       setPreview(null);
       setDraft(null);
@@ -541,20 +572,162 @@ export default function App() {
     });
   }
 
+  function setPreviousSummaryPreference(enabled: boolean) {
+    if (!project) return;
+    void perform('Saving context preference…', async () => {
+      await put('/project/previous-summary', { enabled, project_sha256: project.sha256 }, project.workspace_id);
+      setProject(await api<Project>('/project', undefined, project.workspace_id));
+      if (enabled && previousSummary && !previousSummary.issue) {
+        setContextChoices(current => {
+          const next = { ...current };
+          delete next[previousSummary.path];
+          return next;
+        });
+      }
+      setPreview(null);
+      setRecordPreview(null);
+    });
+  }
+
+  function toggleRequestContext(path: string, included: boolean) {
+    setContextChoices(current => ({ ...current, [path]: included }));
+    setPreview(null);
+    setError('');
+  }
+
+  function refreshContext() {
+    if (!project) return;
+    void perform('Refreshing chapter context…', async () => {
+      setPreview(null);
+      setRecordPreview(null);
+      const [current, currentProject] = await Promise.all([
+        api<Chapter>('/chapters/' + encodeURIComponent(chapterId), undefined, project.workspace_id),
+        api<Project>('/project', undefined, project.workspace_id),
+        loadFiles(chapterId, project.workspace_id),
+      ]);
+      setChapter(current);
+      setProject(currentProject);
+    });
+  }
+
+  function dismissContextReview() {
+    if (!project) return;
+    void perform('Saving context review…', async () => {
+      await put('/project/context-review', { chapter_id: chapterId, project_sha256: project.sha256 }, project.workspace_id);
+      setProject(await api<Project>('/project', undefined, project.workspace_id));
+      setPreview(null);
+      setRecordPreview(null);
+    });
+  }
+
+  function openPreviousRecord(id: string) {
+    if (!project) return;
+    void perform('Opening previous chapter record…', async () => {
+      await loadChapter(id, project.workspace_id);
+      setRecord(await api<ChapterRecord>('/chapters/' + encodeURIComponent(id) + '/record', undefined, project.workspace_id));
+      setView('Record');
+    });
+  }
+
   function prepare() {
     void perform('Preparing preview…', async () => {
       setPreview(null);
+      setRecordPreview(null);
       setPreview(await api<Preview>('/context/preview', {
         ...options,
         draft_mode: 'quick',
         max_completion_tokens: outputLimitOverride ? Number(outputLimitOverride) : automaticOutputLimit,
         chapter_id: chapterId,
         manuscript_sha256: chapter?.manuscript.sha256,
+        context_paths: selectedContext,
+        project_sha256: project?.sha256,
+        context_hashes: Object.fromEntries(files.filter(file => file.sha256 && selectedContext.includes(file.path))
+          .map(file => [file.path, file.sha256])),
         selection: options.operation === 'revise' ? selection : null,
         model: options.model.trim(),
         model_profile: options.model_profile.trim() || null,
         context_capacity: model?.context_capacity ?? null,
       }, project?.workspace_id));
+    });
+  }
+
+  const recordRoute = '/chapters/' + encodeURIComponent(chapterId) + '/record';
+
+  function openChapterRecord() {
+    if (!project) return;
+    void perform('Opening chapter record…', async () => {
+      setRecord(await api<ChapterRecord>(recordRoute, undefined, project.workspace_id));
+      setRecordPreview(null);
+      setBibleEntry(null);
+      setFile(null);
+      setView('Record');
+    });
+  }
+
+  function previewChapterRecord() {
+    if (!project || !chapter) return;
+    void perform('Preparing summary preview…', async () => {
+      setPreview(null);
+      setRecordPreview(null);
+      setRecordPreview(await api<Preview>(recordRoute + '/preview', {
+        model: options.model.trim(), source_body_sha256: chapter.source_body_sha256,
+        regenerate: !!record?.summary && !record.stale,
+      }, project.workspace_id));
+    });
+  }
+
+  function saveChapterRecord() {
+    const summary = record?.summary;
+    if (!project || recordEdit === null || !summary) return;
+    void perform('Saving summary…', async () => {
+      setRecord(await put<ChapterRecord>(recordRoute, {
+        sha256: summary.sha256, body: recordEdit,
+      }, project.workspace_id));
+      setRecordEdit(null);
+      setNotice('Summary saved.');
+    });
+  }
+
+  function generateChapterRecord(approval: Preview) {
+    if (!project) return;
+    void perform('Waiting for the chapter record…', async () => {
+      const controller = new AbortController();
+      stream.current = controller;
+      stopping.current = false;
+      setRecordPreview(null);
+      try {
+        let result: Result | undefined;
+        await streamDraft(approval.approval_id, project.workspace_id, controller.signal, event => {
+          if (event.kind === 'start') {
+            if (event.data.chapter_id !== chapterId) throw new Error('The summary target changed.');
+            streamRunId.current = event.data.run_id;
+            setBusy('Generating chapter record…');
+          } else if (event.kind === 'done') {
+            result = event.data;
+          }
+        });
+        if (result?.status === 'completed') {
+          setRecord(await api<ChapterRecord>(recordRoute, undefined, project.workspace_id));
+          setNotice('Chapter record saved.');
+        } else if (result?.status === 'cancelled') {
+          setNotice('Summary generation stopped.');
+        } else {
+          throw new Error(result?.error?.message ?? 'The provider did not complete the chapter record. Prepare a new preview to retry.');
+        }
+      } catch (failure) {
+        if (!controller.signal.aborted) throw failure;
+        setNotice('The connection stopped. Reopen the chapter record to see the saved summary.');
+      } finally {
+        stream.current = null;
+        streamRunId.current = null;
+        stopping.current = false;
+      }
+    });
+  }
+
+  function useLoreSuggestion(suggestion: LoreSuggestion) {
+    startBibleEntry({
+      category: suggestion.category, title: suggestion.subject, body: suggestion.fact, available_after: chapterId,
     });
   }
 
@@ -584,6 +757,7 @@ export default function App() {
           if (event.kind === 'start') {
             if (event.data.chapter_id !== chapterId) throw new Error('The draft target changed.');
             runId = event.data.run_id;
+            streamRunId.current = runId;
             setDraft({ runId, text: '', result: null, targetWords });
           } else if (event.kind === 'delta') {
             if (!stopping.current) setBusy('Streaming candidate…');
@@ -605,6 +779,7 @@ export default function App() {
         }
       } finally {
         stream.current = null;
+        streamRunId.current = null;
         stopping.current = false;
       }
     });
@@ -615,12 +790,13 @@ export default function App() {
     const controller = stream.current;
     stopping.current = true;
     setBusy('Stopping stream…');
-    if (!draft?.runId || !project) {
+    const runId = streamRunId.current;
+    if (!runId || !project) {
       controller.abort();
       return;
     }
     try {
-      await api('/generations/' + encodeURIComponent(draft.runId) + '/cancel', {}, project.workspace_id);
+      await api('/generations/' + encodeURIComponent(runId) + '/cancel', {}, project.workspace_id);
     } catch {
       if (stream.current === controller) controller.abort();
     }
@@ -652,6 +828,28 @@ export default function App() {
   const title = chapter?.manuscript.metadata.title ?? project?.chapters.find(item => item.id === chapterId)?.title;
   const chapterPosition = project?.chapters.findIndex(item => item.id === chapterId) ?? -1;
   const context = chapter?.manuscript.metadata.context;
+  const defaultContext = new Set<string>(Array.isArray(context) ? context : []);
+  if (project?.use_previous_chapter_summary && previousSummary && !previousSummary.issue) {
+    defaultContext.add(previousSummary.path);
+  }
+  const selectedContext = [...new Set([...defaultContext, ...Object.keys(contextChoices)])]
+    .filter(path => contextChoices[path] ?? defaultContext.has(path));
+  const summarySelection = JSON.stringify(selectedContext.filter(path => path.endsWith('/summary.md')));
+  useEffect(() => {
+    setSuggestions([]);
+    setSuggestionIssue('');
+    if (!chapter || !workspaceId || (!options.instruction.trim() && summarySelection === '[]')) return;
+    let current = true;
+    const timer = window.setTimeout(() => {
+      void api<{ suggestions: ContextSuggestion[] }>(
+        '/chapters/' + encodeURIComponent(chapterId) + '/context-suggestions',
+        { instruction: options.instruction, summaries: JSON.parse(summarySelection) }, workspaceId,
+      ).then(result => { if (current) setSuggestions(result.suggestions); })
+        .catch(failure => { if (current) setSuggestionIssue(errorMessage(failure)); });
+    }, 250);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [chapter, chapterId, workspaceId, options.instruction, summarySelection, files]);
+
   const canAccept = draft?.result?.status === 'completed' && wordCount > 0 && !locked && !accepted && !draft?.result?.rejected_at && !!chapter;
   const views: DocumentView[] = ['Manuscript', 'Candidate', 'Compare'];
   const outlineInstruction = legacyOutlineInstruction(chapter?.outline);
@@ -659,7 +857,7 @@ export default function App() {
     .sort((first, second) => first.title.localeCompare(second.title));
   const visibleBibleEntries = bibleEntries.filter(entry => matchesBible(entry, bibleSearch));
   const currentFileEntry = files.find(entry => entry.path === file?.path)?.bible;
-  const entryBeingEdited = !!editor || editingBible || fileEdit !== null;
+  const entryBeingEdited = !!editor || editingBible || fileEdit !== null || recordEdit !== null;
   const bibleAvailability = project?.chapters.find(item => item.id === bibleEntry?.available_after)?.title;
 
   return (
@@ -730,7 +928,8 @@ export default function App() {
                 <button key={item.id} aria-current={chapterId === item.id ? 'true' : undefined}
                   disabled={!!busy || entryBeingEdited} onClick={() => void perform('Loading chapter…', () => loadChapter(item.id, project.workspace_id))}>
                   <span>{item.title}</span>
-                  <small>{item.status}{item.canon_status === 'noncanonical' ? ' · noncanonical' : ''}</small>
+                  <small>{item.status}{item.canon_status === 'noncanonical' ? ' · noncanonical' : ''}
+                    {project.context_review_chapters.includes(item.id) ? ' · Review context' : ''}</small>
                 </button>
               ))}
             </nav>
@@ -741,6 +940,9 @@ export default function App() {
                   <label htmlFor="new-chapter-title">Chapter title</label>
                   <input id="new-chapter-title" required maxLength={240} value={chapterTitle}
                     onChange={event => setChapterTitle(event.target.value)} />
+                  <label htmlFor="opening-notes">Opening notes (optional)</label>
+                  <textarea id="opening-notes" rows={3} value={openingNotes}
+                    onChange={event => setOpeningNotes(event.target.value)} />
                   <button type="submit">Insert after selected chapter</button>
                   <div className="actions">
                     <button type="button" disabled={chapterPosition <= 0} onClick={() => moveChapter(-1)}>Move earlier</button>
@@ -751,7 +953,7 @@ export default function App() {
             </details>
             <section className="story-bible" aria-labelledby="story-bible-title">
               <h3 id="story-bible-title">Story Bible</h3>
-              <button type="button" disabled={!!busy || entryBeingEdited} onClick={startBibleEntry}>New entry</button>
+              <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => startBibleEntry()}>New entry</button>
               {bibleEntries.length > 0 && <>
                 <label htmlFor="bible-search">Search title or alias</label>
                 <input id="bible-search" type="search" value={bibleSearch}
@@ -801,9 +1003,9 @@ export default function App() {
 
           <main className="writing">
             {editingBible ? (
-              <BibleEditor entry={bibleEntry ?? undefined} chapters={project.chapters} busy={!!busy}
+              <BibleEditor entry={bibleEntry ?? undefined} seed={bibleSeed} chapters={project.chapters} busy={!!busy}
                 matches={duplicates} clearMatches={() => setDuplicates([])} onCreate={createBibleEntry} onSave={saveBibleEntry}
-                onCancel={() => { setEditingBible(false); setDuplicates([]); setError(''); }} />
+                onCancel={() => { setEditingBible(false); setBibleSeed(undefined); setDuplicates([]); setError(''); }} />
             ) : bibleEntry ? (
               <section className="chapter-editor bible-entry">
                 <h1>{bibleEntry.title}</h1>
@@ -813,7 +1015,9 @@ export default function App() {
                 </p>
                 {bibleEntry.aliases.length > 0 && <p className="hint">Aliases: {bibleEntry.aliases.join(', ')}</p>}
                 <div className="actions manuscript-actions">
-                  <button disabled={!!busy} type="button" onClick={() => setBibleEntry(null)}>Back to chapter</button>
+                  <button disabled={!!busy} type="button" onClick={view === 'Record' ? openChapterRecord : () => setBibleEntry(null)}>
+                    {view === 'Record' ? 'Back to chapter record' : 'Back to chapter'}
+                  </button>
                   <button disabled={!!busy} type="button" onClick={() => { setError(''); setEditingBible(true); }}>Edit entry</button>
                 </div>
                 <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />
@@ -856,13 +1060,35 @@ export default function App() {
               <h1>{typeof title === 'string' ? title : 'Choose a chapter'}</h1>
               {locked && <span className="locked">Locked</span>}
             </div>
+            {project.context_review_chapters.includes(chapterId) && (
+              <div className="notice context-review">
+                <p>A nearby chapter was inserted. Review this chapter’s references and continuity.</p>
+                <button type="button" disabled={!!busy || entryBeingEdited} onClick={dismissContextReview}>
+                  Mark context reviewed
+                </button>
+              </div>
+            )}
             <nav className="document-nav" aria-label="Chapter views">
               {views.map(item => (
                 <button key={item} aria-pressed={item === view}
-                  disabled={!!editor || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
-                  onClick={() => setView(item)}>{item}</button>
+                  disabled={!!busy || entryBeingEdited || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
+                  onClick={() => { setRecordPreview(null); setView(item); }}>{item}</button>
               ))}
             </nav>
+
+            {view === 'Record' && chapter && (
+              <ChapterRecordView record={record} edit={recordEdit} preview={recordPreview} model={options.model}
+                busy={!!busy} canPrepare={!catalogLoading && chapter.word_count > 0} modelOffline={!!model?.offline}
+                proseWords={chapter.word_count} onModelChange={value => changeOption('model', value)}
+                onPrepare={previewChapterRecord} onApprove={() => recordPreview && generateChapterRecord(recordPreview)}
+                onBack={() => { setRecordPreview(null); setView('Manuscript'); }}
+                onEdit={value => { setRecordPreview(null); setRecordEdit(value); }}
+                onSave={saveChapterRecord} onCancelEdit={() => setRecordEdit(null)} onUseSuggestion={useLoreSuggestion}
+                renderMarkdown={body => <MarkdownProse text={body} empty="No summary content." />}
+                renderPreview={value => <RequestPreview preview={value} bibleEntries={[]} />} />
+            )}
+            {view === 'Record' && stream.current && <button className="stop" type="button" disabled={stopping.current}
+              onClick={() => void stop()}>Stop summary generation</button>}
 
             {view === 'Manuscript' && (editor ? (
               <form className="chapter-editor" onSubmit={event => { event.preventDefault(); submitEdit(); }}>
@@ -897,8 +1123,9 @@ export default function App() {
                             onChange={() => setEditor({ ...editor,
                             context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
                           })} />
-                          {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : entry.path}
+                          {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : contextTitle(entry, entry.path)}
                         </label>
+                        {entry.summary?.estimated_tokens != null && <small className="hint">≈ {entry.summary.estimated_tokens.toLocaleString()} tokens</small>}
                         {entry.issue && <small className="hint">{entry.issue}</small>}
                         {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
                       </>;
@@ -931,6 +1158,7 @@ export default function App() {
                     setError('');
                   }}>Edit chapter</button>}
                   <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>
+                  <button type="button" disabled={!!busy} onClick={openChapterRecord}>Finish chapter</button>
                   <button disabled={!chapter.manuscript.body}
                     aria-label="Copy all manuscript text"
                     onClick={() => void copyAll(chapter.manuscript.body, 'Manuscript')}>Copy all</button>
@@ -1031,7 +1259,7 @@ export default function App() {
                     <select id="operation" value={options.operation} onChange={event => {
                       const operation = event.target.value as Operation;
                       changeOption('operation', operation);
-                      if (operation === 'revise') { setView('Manuscript'); setFile(null); }
+                      if (operation === 'revise') { setRecordPreview(null); setView('Manuscript'); setFile(null); }
                     }}>
                       <option value="draft">Draft chapter</option>
                       <option value="continue">Continue manuscript</option>
@@ -1090,16 +1318,11 @@ export default function App() {
                   </fieldset>
                 </form>
 
-                {preview ? <RequestPreview preview={preview} bibleEntries={bibleEntries} /> : (
-                  <details className="context">
-                    <summary>Chapter context</summary>
-                    <p className="hint">The request preview lists every included source.</p>
-                    {Array.isArray(context) && context.length > 0 && (
-                      <ul className="sources">{context.map((source, index) =>
-                        <li key={index}>{bibleEntries.find(entry => entry.path === source)?.title ?? String(source)}</li>)}</ul>
-                    )}
-                  </details>
-                )}
+                <DraftContext files={files} previous={previousSummary} enabled={project.use_previous_chapter_summary}
+                  selected={selectedContext} suggestions={suggestions} suggestionIssue={suggestionIssue}
+                  disabled={!!busy || entryBeingEdited} onPreference={setPreviousSummaryPreference}
+                  onToggle={toggleRequestContext} onRefresh={refreshContext} onUpdate={openPreviousRecord} />
+                {preview && <RequestPreview preview={preview} bibleEntries={bibleEntries} />}
                 {preview && (
                   <div className="approval">
                     <p className="hint">Generation sends this request to the provider and may incur charges.</p>
@@ -1107,7 +1330,7 @@ export default function App() {
                       onClick={() => generate(preview, project.workspace_id)}>Approve and generate</button>
                   </div>
                 )}
-                {stream.current && <button className="stop" disabled={stopping.current}
+                {view !== 'Record' && stream.current && <button className="stop" disabled={stopping.current}
                   onClick={() => void stop()}>Stop stream</button>}
               </>
             ) : <p className="hint">Load a chapter to prepare a request.</p>}

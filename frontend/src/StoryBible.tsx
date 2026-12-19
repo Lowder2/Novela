@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { BibleCategory, BibleChanges, BibleEntry, BibleSummary, ChapterSummary, NewBibleEntry } from './api';
+import type { BibleCategory, BibleChanges, BibleEntry, BibleSeed, BibleSummary, ChapterSummary, NewBibleEntry } from './api';
 
 const categories: Record<BibleCategory, string> = {
   character: 'Character',
@@ -18,8 +18,9 @@ export function matchesBible(entry: BibleSummary, search: string) {
   return !query || [entry.title, ...entry.aliases].some(name => normalize(name).includes(query));
 }
 
-export function BibleEditor({ entry, chapters, busy, matches, clearMatches, onCreate, onSave, onCancel }: {
+export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches, onCreate, onSave, onCancel }: {
   entry?: BibleEntry;
+  seed?: BibleSeed;
   chapters: ChapterSummary[];
   busy: boolean;
   matches: BibleSummary[];
@@ -30,12 +31,12 @@ export function BibleEditor({ entry, chapters, busy, matches, clearMatches, onCr
 }) {
   const originalBody = entry?.body.replace(/\r\n?/g, '\n') ?? '';
   const originalAliases = entry?.aliases.join('\n') ?? '';
-  const [category, setCategory] = useState<BibleCategory>('character');
-  const [title, setTitle] = useState(entry?.has_title ? entry.title : '');
-  const [body, setBody] = useState(originalBody);
+  const [category, setCategory] = useState<BibleCategory>(seed?.category ?? 'character');
+  const [title, setTitle] = useState(entry?.has_title ? entry.title : seed?.title ?? '');
+  const [body, setBody] = useState(seed?.body ?? originalBody);
   const [aliases, setAliases] = useState(originalAliases);
   const [status, setStatus] = useState(entry?.status ?? '');
-  const [after, setAfter] = useState(entry?.available_after ?? '');
+  const [after, setAfter] = useState(entry?.available_after ?? seed?.available_after ?? '');
   const unknownChapter = after && !chapters.some(chapter => chapter.id === after);
 
   function submit(confirm: boolean) {

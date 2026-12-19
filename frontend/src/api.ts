@@ -18,11 +18,19 @@ export type Project = {
   sha256: string;
   shared_directives: string[];
   draft_mode: DraftMode;
+  use_previous_chapter_summary: boolean;
+  context_review_chapters: string[];
   chapters: ChapterSummary[];
 };
 
 export type Document = { body: string; metadata: Record<string, unknown>; sha256: string };
-export type Chapter = { manuscript: Document; outline: Document | null; outline_issue?: string };
+export type Chapter = {
+  manuscript: Document;
+  outline: Document | null;
+  outline_issue?: string;
+  source_body_sha256: string;
+  word_count: number;
+};
 export type ChapterEdit = { sha256: string; body?: string; context?: string[]; title?: string; status?: 'draft' | 'locked'; canon_status?: string };
 
 export type Model = {
@@ -47,7 +55,7 @@ export type Preview = {
   approval_id: string;
   provider_url: string;
   request_preview: Record<string, unknown>;
-  manifest: { path: string; estimated_tokens: number }[];
+  manifest: { path: string; estimated_tokens: number; title?: string }[];
   warnings: string[];
   budget: {
     estimated_input_tokens: number;
@@ -64,7 +72,7 @@ export type Result = {
   run_id: string;
   chapter_id: string;
   status: 'running' | 'completed' | 'incomplete' | 'failed' | 'cancelled';
-  operation?: Operation;
+  operation?: Operation | 'chapter_record';
   target_words?: number;
   word_count?: number;
   estimated_cost_usd?: number | null;
@@ -173,6 +181,19 @@ export type BibleSummary = {
   structured: boolean;
 };
 export type BibleEntry = BibleSummary & { body: string; sha256: string };
+export type LoreSuggestion = {
+  category: BibleCategory;
+  subject: string;
+  fact: string;
+  evidence: string;
+  matches: (BibleSummary & { body?: string; contains_fact?: boolean })[];
+};
+export type ChapterRecord = {
+  summary: { body: string; sha256: string; source_body_sha256: string } | null;
+  stale: boolean;
+  suggestions: LoreSuggestion[];
+  suggestions_issue?: string;
+};
 export type BibleChanges = {
   title?: string;
   body?: string;
@@ -187,6 +208,7 @@ export type NewBibleEntry = BibleChanges & {
   confirmed_duplicates: string[];
 };
 export type CreateBibleResult = { entry: BibleEntry } | { matches: BibleSummary[] };
+export type BibleSeed = Required<Pick<NewBibleEntry, 'category' | 'title' | 'body' | 'available_after'>>;
 
 export type LibraryEntry = {
   path: string;
@@ -194,7 +216,19 @@ export type LibraryEntry = {
   warnings: string[];
   editable: boolean;
   bible?: BibleSummary;
+  sha256?: string;
+  summary?: { title: string; estimated_tokens: number | null };
 };
+export type PreviousSummary = {
+  chapter_id: string;
+  path: string;
+  title: string;
+  issue: string | null;
+  can_update: boolean;
+  estimated_tokens: number | null;
+};
+export type ContextSuggestion = BibleSummary & { matched_names: string[] };
+export type ContextListing = { documents: LibraryEntry[]; previous_summary: PreviousSummary | null };
 export type LibraryDocument = { path: string; markdown: string; sha256: string };
 
 export function documentRoute(path: string, collection: 'documents' | 'bible' = 'documents') {

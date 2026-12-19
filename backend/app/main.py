@@ -20,7 +20,8 @@ from starlette.staticfiles import StaticFiles
 from .bible import (
     Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
 )
-from .context import select_chapter_context
+from .chapter_records import body_digest, chapter_record, edit_summary, prose_word_count, summary_path
+from .context import estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
 from .generation import DraftGeneration, GenerationError
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
@@ -48,6 +49,9 @@ class PreviewDraft(BaseModel):
     draft_mode: DraftMode | None = None
     selection: list[int] | None = Field(default=None, min_length=2, max_length=2)
     manuscript_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    context_paths: list[str] | None = None
+    context_hashes: dict[str, str] | None = None
+    project_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class ApproveDraft(BaseModel):
@@ -73,6 +77,7 @@ class WorkspaceTitle(BaseModel):
 class InsertChapter(WorkspaceTitle):
     project_sha256: str
     position: int = Field(ge=0)
+    opening_notes: str = ""
 
 
 class ProjectOrder(BaseModel):
@@ -85,6 +90,24 @@ class SharedDirectives(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     project_sha256: str
     paths: list[str]
+
+
+class PreviousSummaryPreference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_sha256: str
+    enabled: bool
+
+
+class ContextReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_sha256: str
+    chapter_id: str
+
+
+class ContextSuggestions(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    instruction: str
+    summaries: list[str]
 
 
 class CreateDocument(BaseModel):
@@ -108,6 +131,19 @@ class EditBibleEntry(BaseModel):
     aliases: list[str] | None = None
     status: Literal["draft", "canon"] | None = None
     available_after: str | None = None
+
+
+class PreviewChapterRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_body_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    model: str
+    regenerate: bool = False
+
+
+class EditChapterRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    body: str
 
 
 class EditOutline(BaseModel):
@@ -345,6 +381,8 @@ def create_app(
                 "sha256": workspace.project.sha256,
                 "shared_directives": path_list(workspace.project, "shared_directives"),
                 "draft_mode": workspace.draft_mode,
+                "use_previous_chapter_summary": workspace.use_previous_summary,
+                "context_review_chapters": workspace.context_review,
                 "chapters": [
                     {key: chapter.metadata[key] for key in ("id", "title", "status", "canon_status")}
                     for chapter in workspace.chapters.values()
@@ -355,7 +393,7 @@ def create_app(
     def insert_chapter(options: InsertChapter, request: Request):
         with guard:
             workspace = writable_workspace(request, options.project_sha256)
-            return {"chapter_id": workspace.insert_chapter(options.title, options.position)}
+            return {"chapter_id": workspace.insert_chapter(options.title, options.position, options.opening_notes)}
 
     @app.put("/api/project/order")
     def save_order(options: ProjectOrder, request: Request):
@@ -363,6 +401,25 @@ def create_app(
             workspace = writable_workspace(request, options.project_sha256)
             workspace.save_order(options.order)
             return {"order": options.order}
+
+    @app.put("/api/project/previous-summary")
+    def save_previous_summary_preference(options: PreviousSummaryPreference, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            if workspace.use_previous_summary != options.enabled:
+                workspace.update_project({"use_previous_chapter_summary": options.enabled})
+            return {"enabled": options.enabled}
+
+    @app.put("/api/project/context-review")
+    def dismiss_context_review(options: ContextReview, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            if options.chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            remaining = [chapter for chapter in workspace.context_review if chapter != options.chapter_id]
+            if remaining != workspace.context_review:
+                workspace.update_project({"context_review_chapters": remaining})
+            return {"chapters": remaining}
 
     @app.put("/api/project/directives")
     def save_directives(options: SharedDirectives, request: Request):
@@ -376,11 +433,12 @@ def create_app(
             return {"paths": paths}
 
     def chapter_payload(workspace: Workspace, chapter_id: str, manuscript: Document) -> dict:
+        payload = {"manuscript": manuscript, "source_body_sha256": body_digest(manuscript.body),
+                   "word_count": prose_word_count(manuscript.body)}
         try:
-            outline = workspace.read_outline(chapter_id)
+            return payload | {"outline": workspace.read_outline(chapter_id)}
         except WorkspaceError as error:
-            return {"manuscript": manuscript, "outline": None, "outline_issue": str(error)}
-        return {"manuscript": manuscript, "outline": outline}
+            return payload | {"outline": None, "outline_issue": str(error)}
 
     @app.get("/api/chapters/{chapter_id}")
     def get_chapter(chapter_id: str, request: Request):
@@ -436,6 +494,32 @@ def create_app(
                 replace_file(target, updated)
             return chapter_payload(workspace, chapter_id, saved)
 
+    @app.get("/api/chapters/{chapter_id}/record")
+    def get_chapter_record(chapter_id: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            workspace = load_workspace(root)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            return chapter_record(workspace, chapter_id)
+
+    @app.put("/api/chapters/{chapter_id}/record")
+    def save_chapter_record(chapter_id: str, edit: EditChapterRecord, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            if not edit_summary(workspace, chapter_id, edit.sha256, edit.body):
+                raise HTTPException(409, "The chapter summary changed. Reopen it before saving.")
+            return chapter_record(load_workspace(workspace.root), chapter_id)
+
+    @app.post("/api/chapters/{chapter_id}/record/preview")
+    def preview_chapter_record(chapter_id: str, options: PreviewChapterRecord, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            return service.prepare_chapter_record(chapter_id, **options.model_dump())
+
     @app.put("/api/chapters/{chapter_id}/outline", deprecated=True)
     def save_outline(chapter_id: str, edit: EditOutline, request: Request):
         with guard:
@@ -469,6 +553,15 @@ def create_app(
                 replace_file(target, updated)
             return saved
 
+    @app.post("/api/chapters/{chapter_id}/context-suggestions")
+    def get_context_suggestions(chapter_id: str, options: ContextSuggestions, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            workspace = load_workspace(root)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            return {"suggestions": suggest_bible_context(workspace, chapter_id, options.instruction, options.summaries)}
+
     @app.get("/api/documents")
     def list_documents(request: Request, chapter_id: str):
         with guard:
@@ -484,12 +577,37 @@ def create_app(
                     _, _, warnings = select_chapter_context(workspace, chapter_id, [path])
                 except WorkspaceError as error:
                     issue = str(error)
+                doc = workspace.documents.get(path)
                 entry = {"path": path, "issue": issue, "warnings": warnings,
-                         "editable": not path.startswith("chapters/") or not path.endswith("/manuscript.md")}
+                         "editable": not path.startswith("chapters/") or not path.endswith(("/manuscript.md", "/summary.md"))}
+                if doc is not None and issue is None:
+                    entry["sha256"] = doc.sha256
                 if path.startswith("bible/"):
-                    entry["bible"] = describe_entry(path, workspace.documents.get(path))
+                    entry["bible"] = describe_entry(path, doc)
+                if path.startswith("chapters/") and path.endswith("/summary.md"):
+                    source = workspace.chapters[path.split("/")[1]]
+                    entry["summary"] = {
+                        "title": source.metadata["title"],
+                        "estimated_tokens": estimate_tokens(doc.body) if doc is not None and issue is None else None,
+                    }
                 documents.append(entry)
-            return {"documents": documents}
+            previous = None
+            if (previous_id := previous_chapter_id(workspace, chapter_id)) is not None:
+                path = summary_path(previous_id)
+                parent = workspace.chapters[previous_id]
+                entry = next((item for item in documents if item["path"] == path), None)
+                issue = entry["issue"] if entry else None
+                if entry is None:
+                    try:
+                        select_chapter_context(workspace, chapter_id, [path])
+                    except WorkspaceError as error:
+                        issue = str(error)
+                previous = {
+                    "chapter_id": previous_id, "path": path, "title": parent.metadata["title"], "issue": issue,
+                    "can_update": parent.metadata["canon_status"] == "canonical",
+                    "estimated_tokens": entry["summary"]["estimated_tokens"] if entry else None,
+                }
+            return {"documents": documents, "previous_summary": previous}
 
     @app.post("/api/bible", status_code=201)
     def create_bible_entry(options: CreateBibleEntry, request: Request):
