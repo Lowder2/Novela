@@ -114,25 +114,26 @@ Install Python 3.11+ and Node.js 20.19+ on the 20.x line or Node.js 22.12 and ne
 .\.venv\Scripts\python.exe -m pip install -e './backend[dev,server]'
 npm --prefix frontend ci
 npm --prefix frontend run build
-$env:NOVELA_WORKSPACE_HOME = 'D:\Novels'
 .\.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8001
 ~~~
 
-Use an existing private directory for `NOVELA_WORKSPACE_HOME`. Novela creates separate novel folders there and discovers them again at startup. Set `NOVELA_WORKSPACES` to open existing Markdown folders. Separate multiple paths with semicolons on Windows or colons on Linux and macOS. On Linux and macOS use `.venv/bin/python` and `export NOVELA_WORKSPACE_HOME=/path/to/novels`. Use a copy of the sample for testing.
+Open **Settings** to choose where Novela creates and discovers its novel folders. The default is `C:\Users\<Username>\Documents\Novela` on Windows and `~/Documents/Novela` on macOS and Linux. Novela creates the folder when you create your first novel there. To add an existing Markdown workspace from elsewhere, set `NOVELA_WORKSPACES` in the backend environment or the repository root's `.env`. Separate multiple paths with semicolons on Windows or colons on macOS and Linux. On macOS and Linux use `.venv/bin/python` for the Python commands above. Use a copy of the fictional sample for testing.
 
 Open [Novela on loopback](http://127.0.0.1:8001). For frontend development, run `npm --prefix frontend run dev` with the API running on port 8001, then open [the Vite development view](http://127.0.0.1:5173).
 
-1. Select **New workspace** or open an existing novel. In the chapter list, **+ Add chapter** inserts after the selected chapter. **+ Add chapter at end** appends to the novel. Use the arrows or drag a chapter title to change its position.
+1. Novela reopens your last workspace on startup. When it is unavailable or you have yet to open one, the workspace picker lets you open an existing novel or choose **New workspace**. In the chapter list, **+ Add chapter** inserts after the selected chapter. **+ Add chapter at end** appends to the novel. Use the arrows or drag a chapter title to change its position.
 2. Edit the manuscript and use **Choose chapter context** to select eligible files. **Selected paths and order** lets you adjust the order and remove missing references. In the draft panel, **Advanced draft settings → Workspace files** opens existing Markdown files. **Shared writing directives** in the same menu selects approved instructions for drafting, continuing and revising across the novel.
 3. Choose **Draft chapter**, **Continue manuscript** or **Revise a passage** and enter your instruction. For revision, highlight the passage in the manuscript field. If there is an older outline, **Use as instruction** previews its contents and constraints before you replace your current instruction.
 4. Choose the model and select **Preview request** to inspect the sources, size and full provider payload. Lock a manuscript to protect it from edits and candidate acceptance.
 5. **Approve and generate** sends the displayed request and may incur charges. In **Compare**, review the candidate and explicitly accept or reject it. **Stop stream** requests cancellation and can wait until the provider sends data or times out. Previous runs appear under **Saved candidates**. **Copy all** copies the complete Markdown from the manuscript or candidate.
 
+To remove a chapter, open its manuscript, choose **Delete chapter** and confirm. Unlock it first and keep at least one chapter in the novel. Resolve any references listed by Novela before retrying. For manual recovery, the chapter folder stays in place. Close Novela and add its folder ID back to the chapter_order list in project.md at the original position.
+
 To check paragraph length locally, open **Author preferences** beside **Target words**, enable paragraph rhythm checks, and save the preferred range for this novel.
 
 ### Provider configuration
 
-Set `VENICE_API_KEY` in the backend environment to use Venice. Workspace editing and request preview work offline.
+Enter your Venice API key in **Settings**. Novela saves it and the workspace folder to the root `.env` file and applies both immediately. The settings dialog shows only whether a key is configured. A blank field keeps the configured key unless you select **Remove configured key**. For these two settings, saved `.env` values take precedence over the startup environment. Workspace editing and request preview work offline. After restoring a workspace or changing the key, use **Refresh** beside the model field to load the catalog.
 
 For a custom endpoint, set `NOVELA_PROVIDER_URL` to its base URL including its API version path, `NOVELA_PROVIDER_MODEL` to the exact model ID, and `NOVELA_PROVIDER_CONTEXT_TOKENS` to its documented context capacity. `NOVELA_PROVIDER_KEY_ENV` names the environment variable holding the key. Remote endpoints require HTTPS and a configured key variable. A loopback HTTP endpoint can run without authentication. Set `NOVELA_PROVIDER_TOKEN_FIELD=max_tokens` if the endpoint uses the older token field, and `NOVELA_PROVIDER_STREAM_USAGE=true` if it accepts the streaming usage option. Restart FastAPI after changing settings.
 

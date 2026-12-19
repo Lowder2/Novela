@@ -1,5 +1,6 @@
 """Venice's text catalog and chat request options."""
 
+import os
 from collections.abc import Mapping
 from math import isfinite
 
@@ -12,8 +13,11 @@ _SYSTEM_PROMPT = "include_venice_system_prompt"
 class VeniceProvider(OpenAIProvider):
     _models_path = "/models?type=text"
 
-    def __init__(self, *, venice_parameters: Mapping[str, bool] | None = None, timeout: float = 180) -> None:
-        super().__init__(VENICE_BASE_URL, api_key_env="VENICE_API_KEY", timeout=timeout)
+    def __init__(
+        self, *, venice_parameters: Mapping[str, bool] | None = None, timeout: float = 180,
+        environment: Mapping[str, str] = os.environ,
+    ) -> None:
+        super().__init__(VENICE_BASE_URL, api_key_env="VENICE_API_KEY", timeout=timeout, environment=environment)
         parameters = dict(venice_parameters or {})
         if parameters.get(_SYSTEM_PROMPT, False) is not False:
             raise ProviderError("Novela sends include_venice_system_prompt as false for Venice.")

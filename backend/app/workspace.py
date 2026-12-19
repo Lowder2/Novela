@@ -22,10 +22,10 @@ def validate_id(value: str) -> str:
     return value
 
 
-def replace_file(path: Path, contents: bytes) -> None:
+def replace_file(path: Path, contents: bytes, *, temp_prefix: str | None = None) -> None:
     if path.parent.resolve(strict=True) != path.parent:
         raise WorkspaceError("The destination folder was redirected.")
-    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+    with NamedTemporaryFile(dir=path.parent, prefix=temp_prefix, delete=False) as stream:
         temporary = Path(stream.name)
         try:
             stream.write(contents)
@@ -171,6 +171,54 @@ class Workspace:
             return self.resolve(path, missing_ok=missing_ok)
         raise WorkspaceError("Select a Story Bible, directive, memory, outline, notes or original document.")
 
+
+    def remove_chapter(self, chapter_id: str) -> str:
+        from .character_profiles import read_profile
+        from .context import previous_chapter_id
+        from .continuity import read_records
+
+        chapter = self.chapters[chapter_id]
+        if chapter.metadata["status"].strip().casefold() == "locked":
+            raise WorkspaceError("Unlock this chapter before deleting it.")
+        if len(self.order) == 1:
+            raise WorkspaceError("A novel needs at least one chapter. Add another chapter first.")
+
+        position = self.order.index(chapter_id)
+        order = self.order[:position] + self.order[position + 1:]
+        prefix = f"chapters/{chapter_id}/"
+        for other_id in order:
+            other = self.chapters[other_id]
+            if other.metadata.get("timeline_after") == chapter_id:
+                raise WorkspaceError(f"{other.path}: change timeline_after before deleting its anchor.")
+            if any(path.startswith(prefix) for path in path_list(other, "context")):
+                raise WorkspaceError(f"Remove this chapter from the saved context of '{other.metadata['title']}' first.")
+            document, records = read_records(self, other_id)
+            for record in records:
+                if chapter_id in (record.origin_chapter, record.available_after, record.reader_reveal_after):
+                    raise WorkspaceError(f"{document.path}: update the linked continuity record before deleting.")
+
+        for path in self.document_paths():
+            if path.startswith(prefix) or path.startswith("directives/"):
+                continue
+            if path.startswith("chapters/") and path.endswith(("/outline.md", "/notes.md")):
+                continue
+            doc = self.read(path)
+            if doc.metadata.get("available_after") == chapter_id:
+                raise WorkspaceError(f"{path}: change available_after before deleting this chapter.")
+            if path.startswith("bible/characters/") and "character_profile" in doc.metadata:
+                profile = read_profile(doc)
+                if profile and (any(item.after_chapter == chapter_id for item in profile.changes)
+                                or any(item.available_after == chapter_id for item in profile.outfits)):
+                    raise WorkspaceError(f"{path}: update the character profile dates before deleting this chapter.")
+
+        review = [item for item in self.context_review if item != chapter_id]
+        if position < len(order):
+            following = order[position]
+            if following not in review and previous_chapter_id(self, following) == chapter_id:
+                review.append(following)
+        # Membership is defined by project.md. Keep all chapter files for recovery.
+        self.update_project({"chapter_order": order, "context_review_chapters": review})
+        return order[min(position, len(order) - 1)]
 
     def save_order(self, order: list[str]) -> None:
         from .context import previous_chapter_id, validate_reordered_context

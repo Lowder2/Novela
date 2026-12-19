@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock
@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.exception_handlers import request_validation_exception_handler
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
@@ -35,6 +35,7 @@ from .generation import DraftGeneration, GenerationError
 from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
+from .settings import REPO_ROOT, WORKSPACE_HOME, LocalSettings, validate_workspace_home
 from .venice import VeniceProvider
 from .workspace import DraftMode, Workspace, create_workspace, replace_file
 
@@ -42,6 +43,12 @@ from .workspace import DraftMode, Workspace, create_workspace, replace_file
 class OpenWorkspace(BaseModel):
     model_config = ConfigDict(extra="forbid")
     workspace_id: str
+
+
+class SaveSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    workspace_home: str = Field(max_length=4096)
+    venice_api_key: SecretStr | None = Field(default=None, max_length=2048)
 
 
 class PreviewDraft(BaseModel):
@@ -79,6 +86,12 @@ class EditChapter(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=240)
     canon_status: Literal["canonical", "noncanonical"] | None = None
     status: Literal["draft", "locked"] | None = None
+
+
+class RemoveChapter(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    manuscript_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class WorkspaceTitle(BaseModel):
@@ -280,58 +293,71 @@ def _validate_local_request(request: Request) -> None:
             raise HTTPException(415, f"{request.method} requests require application/json.")
 
 
-def provider_from_environment() -> OpenAIProvider:
-    url = os.environ.get("NOVELA_PROVIDER_URL")
+def provider_from_environment(environment: Mapping[str, str] = os.environ) -> OpenAIProvider:
+    url = environment.get("NOVELA_PROVIDER_URL")
     if not url:
-        return VeniceProvider()
-    model = os.environ.get("NOVELA_PROVIDER_MODEL", "")
-    capacity = os.environ.get("NOVELA_PROVIDER_CONTEXT_TOKENS", "")
+        return VeniceProvider(environment=environment)
+    model = environment.get("NOVELA_PROVIDER_MODEL", "")
+    capacity = environment.get("NOVELA_PROVIDER_CONTEXT_TOKENS", "")
     if not model or any(char.isspace() for char in model) or not re.fullmatch(r"[1-9][0-9]{0,9}", capacity):
         raise ProviderError("Configure an exact custom model ID and a positive context capacity.")
-    key_env = os.environ.get("NOVELA_PROVIDER_KEY_ENV") or None
+    key_env = environment.get("NOVELA_PROVIDER_KEY_ENV") or None
     if key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
         raise ProviderError("Configure the custom API key by environment variable name.")
     if key_env is None and not url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
         raise ProviderError("Configure an API key environment variable for remote providers.")
     if key_env is None and not re.match(r"^http://(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)", url):
         raise ProviderError("Keyless custom providers must use a loopback HTTP endpoint.")
-    token_field = os.environ.get("NOVELA_PROVIDER_TOKEN_FIELD") or "max_completion_tokens"
+    token_field = environment.get("NOVELA_PROVIDER_TOKEN_FIELD") or "max_completion_tokens"
     if token_field not in {"max_tokens", "max_completion_tokens"}:
         raise ProviderError("Configure max_tokens or max_completion_tokens for the custom provider.")
     return OpenAIProvider(
         url, api_key_env=key_env, manual_model=ModelInfo(model, int(capacity)),
-        request_usage=os.environ.get("NOVELA_PROVIDER_STREAM_USAGE") == "true", completion_token_field=token_field,
+        request_usage=environment.get("NOVELA_PROVIDER_STREAM_USAGE") == "true", completion_token_field=token_field,
+        environment=environment,
     )
 
 
 def create_app(
     roots: Sequence[Path | str] | None = None,
     *, provider: OpenAIProvider | None = None, workspace_home: Path | str | None = None,
+    settings_dir: Path | None = None,
 ) -> FastAPI:
-    """Create the local API. Only startup-configured roots can become active."""
+    """Create the local API for explicitly configured and app-created workspaces."""
+    if settings_dir is None and roots is None:
+        settings_dir = REPO_ROOT
+    settings = LocalSettings(settings_dir.resolve()) if settings_dir is not None else None
+    environment = settings.environment if settings else os.environ
     if roots is None:
-        roots = [path for path in os.environ.get("NOVELA_WORKSPACES", "").split(os.pathsep) if path]
-    configured = dict.fromkeys(Path(path).resolve(strict=True) for path in roots)
-    workspaces = {str(index): path for index, path in enumerate(configured, start=1)}
-    workspace_home = workspace_home or os.environ.get("NOVELA_WORKSPACE_HOME")
-    home = Path(workspace_home).resolve(strict=True) if workspace_home else None
-    if home is not None:
-        for root in sorted(home.iterdir()):
-            if (re.fullmatch(r"novel-[0-9a-f]{32}", root.name) and root.is_dir()
-                    and root.resolve() == root and root not in configured and (root / "project.md").is_file()):
-                workspaces[root.name] = root
-    provider = provider if provider is not None else provider_from_environment()
+        roots = [path for path in environment.get("NOVELA_WORKSPACES", "").split(os.pathsep) if path]
+    configured = dict.fromkeys(Path(path).resolve() for path in roots)
+    explicit_workspaces = {str(index): path for index, path in enumerate(configured, start=1)}
+    workspace_home = workspace_home or environment.get(WORKSPACE_HOME) or (settings.default_home if settings else None)
+    home = Path(workspace_home).expanduser().resolve() if workspace_home else None
+    provider = provider if provider is not None else provider_from_environment(environment)
     guard = Lock()
     active_id: str | None = None
     active_service: DraftGeneration | None = None
     active_response: _DraftResponse | None = None
-    workspace_names = {}
-    for key, path in workspaces.items():
-        if key.startswith("novel-"):
-            try:
-                workspace_names[key] = Workspace(path).project.metadata["title"]
-            except WorkspaceError:
-                pass
+
+    def discover(folder: Path | None) -> tuple[dict[str, Path], dict[str, str]]:
+        available = dict(explicit_workspaces)
+        names = {}
+        if folder is not None and folder.is_dir():
+            for root in sorted(folder.iterdir()):
+                if (re.fullmatch(r"novel-[0-9a-f]{32}", root.name) and root.is_dir()
+                        and root.resolve() == root and root not in configured and (root / "project.md").is_file()):
+                    available[root.name] = root
+                    try:
+                        names[root.name] = Workspace(root).project.metadata["title"]
+                    except (OSError, WorkspaceError):
+                        pass
+        return available, names
+
+    try:
+        workspaces, workspace_names = discover(home)
+    except OSError:
+        workspaces, workspace_names = dict(explicit_workspaces), {}
 
     app = FastAPI(
         title="Novela", dependencies=[Depends(_validate_local_request)],
@@ -342,6 +368,8 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError):
+        if request.url.path == "/api/settings":
+            return JSONResponse({"detail": "Enter a valid workspace folder and Venice API key."}, status_code=422)
         if request.url.path.startswith(("/api/character-images", "/api/character-analysis", "/api/bible-import")):
             return JSONResponse({"detail": [{"loc": item["loc"], "msg": item["msg"]} for item in error.errors()]},
                                 status_code=422)
@@ -395,14 +423,54 @@ def create_app(
             raise WorkspaceError("The configured workspace root was redirected.")
         return Workspace(root)
 
+    def workspace_listing() -> dict:
+        available = {key: path for key, path in workspaces.items() if path.is_dir()}
+        recent = None
+        if settings and settings.last_workspace:
+            recent = next((key for key, path in available.items()
+                           if settings.workspace_key(path) == settings.last_workspace), None)
+        return {
+            "active_workspace_id": active_id if active_id in available else None,
+            "last_workspace_id": recent,
+            "can_create": home is not None,
+            "workspaces": [{"id": key, "name": workspace_names.get(key, path.name)} for key, path in available.items()],
+        }
+
     @app.get("/api/workspaces")
     def list_workspaces():
         with guard:
-            return {
-                "active_workspace_id": active_id,
-                "can_create": home is not None,
-                "workspaces": [{"id": key, "name": workspace_names.get(key, path.name)} for key, path in workspaces.items()],
-            }
+            return workspace_listing()
+
+    def require_settings() -> LocalSettings:
+        if settings is None:
+            raise HTTPException(409, "This Novela server does not use a local .env file.")
+        return settings
+
+    @app.get("/api/settings")
+    def get_settings():
+        with guard:
+            return require_settings().describe(home)
+
+    @app.put("/api/settings")
+    def save_settings(options: SaveSettings):
+        nonlocal home, workspaces, workspace_names, active_id, active_service
+        with guard:
+            require_idle()
+            local_settings = require_settings()
+            folder = validate_workspace_home(options.workspace_home.strip())
+            key = options.venice_api_key.get_secret_value() if options.venice_api_key is not None else None
+            try:
+                available, names = discover(folder) if folder != home else (workspaces, workspace_names)
+                local_settings.save(folder, key)
+            except (OSError, UnicodeError):
+                raise HTTPException(422, "Could not read the workspace folder or save the local .env file.") from None
+            if active_id is not None:
+                if available.get(active_id) != workspaces[active_id] or not workspaces[active_id].is_dir():
+                    active_id, active_service = None, None
+                elif key is not None:
+                    active_service = DraftGeneration(workspaces[active_id], provider)
+            home, workspaces, workspace_names = folder, available, names
+            return workspace_listing()
 
     @app.post("/api/workspaces")
     def open_workspace(selection: OpenWorkspace):
@@ -417,6 +485,8 @@ def create_app(
                 service = DraftGeneration(root, provider)
                 service.recover_interrupted()
                 active_id, active_service = selection.workspace_id, service
+            if settings:
+                settings.remember(root)
             return {"workspace_id": active_id, "title": project.project.metadata["title"]}
 
     @app.post("/api/workspaces/create", status_code=201)
@@ -426,11 +496,16 @@ def create_app(
             require_idle()
             if home is None:
                 raise HTTPException(409, "Configure NOVELA_WORKSPACE_HOME to create workspaces.")
+            if home.resolve() != home:
+                raise WorkspaceError("The configured workspace directory was redirected.")
+            home.mkdir(parents=True, exist_ok=True)
             root = create_workspace(home, options.title)
             active_service = DraftGeneration(root, provider)
             workspaces[root.name] = root
             workspace_names[root.name] = options.title.strip()
             active_id = root.name
+            if settings:
+                settings.remember(root)
             return {"workspace_id": active_id}
 
     @app.get("/api/project")
@@ -557,6 +632,21 @@ def create_app(
             if chapter is None:
                 raise HTTPException(404, "Chapter not found.")
             return chapter_payload(workspace, chapter_id, chapter)
+
+    @app.post("/api/chapters/{chapter_id}/remove")
+    def remove_chapter(chapter_id: str, options: RemoveChapter, request: Request):
+        nonlocal active_service
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            chapter = workspace.chapters.get(chapter_id)
+            if chapter is None:
+                raise HTTPException(404, "Chapter not found.")
+            if chapter.sha256 != options.manuscript_sha256:
+                raise HTTPException(409, "The manuscript changed. Reload the chapter before deleting.")
+            next_id = workspace.remove_chapter(chapter_id)
+            # Discard pending approvals that could still target the removed chapter.
+            active_service = DraftGeneration(workspace.root, provider)
+            return {"chapter_id": next_id}
 
     @app.put("/api/chapters/{chapter_id}")
     def save_chapter(chapter_id: str, edit: EditChapter, request: Request):

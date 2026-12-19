@@ -48,7 +48,12 @@ textarea { display: block; resize: vertical; }
 .workspace-picker { display: flex; align-items: center; gap: 0.65rem; min-width: 0; }
 .workspace-picker label { font-size: 0.82rem; font-weight: 500; margin: 0; }
 .workspace-picker select { min-width: 0; max-width: min(18rem, 45vw); background: #2b4538; border-color: #627b6d; }
-.new-workspace { color: var(--ink); }
+.workspace-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; color: var(--ink); }
+.use-default-folder { margin: 0.45rem 0 1rem; }
+.settings-check { display: flex; align-items: center; gap: 0.45rem; margin-top: 0.65rem; font-weight: 400; }
+.settings-check input { width: auto; }
+.workspace-dialog .hint { margin-top: 0.65rem; }
+.workspace-dialog select { width: 100%; }
 .workspace-dialog {
   width: min(28rem, calc(100% - 2rem));
   padding: clamp(1.25rem, 4vw, 2rem);
@@ -58,6 +63,9 @@ textarea { display: block; resize: vertical; }
   color: var(--ink);
 }
 .workspace-dialog::backdrop { background: rgb(30 48 40 / 55%); }
+.delete-chapter { color: #883522; }
+.workspace-dialog .delete-chapter { background: #883522; color: white; }
+.workspace-dialog p { overflow-wrap: anywhere; }
 .workspace-dialog h2 { margin-bottom: 1.25rem; }
 .workspace-dialog [role='alert'] { margin-top: 0.55rem; }
 .workspace-dialog .actions { justify-content: flex-end; margin-top: 1.25rem; }
@@ -78,7 +86,7 @@ textarea { display: block; resize: vertical; }
 }
 [role='alert'], .notice { color: #7a3325; overflow-wrap: anywhere; }
 .welcome { max-width: 48rem; margin: clamp(3rem, 13vh, 10rem) auto; padding: 0 1.5rem; }
-.welcome h1, .chapter-heading h1 { font-size: clamp(2rem, 4vw, 3.8rem); line-height: 1.03; }
+.chapter-heading h1 { font-size: clamp(2rem, 4vw, 3.8rem); line-height: 1.03; }
 .welcome button { margin-top: 0.65rem; }
 
 .workspace-layout {
@@ -217,6 +225,8 @@ dd { margin: 0; font-weight: 600; }
 }
 
 @media (max-width: 580px) {
+  .masthead { flex-wrap: wrap; gap: 0.5rem; }
+  .brand { flex-basis: 7rem; }
   .workspace-layout { display: block; }
   .chapters { border-right: 0; border-bottom: 1px solid var(--line); }
   .chapters h2 { margin-bottom: 0.5rem; }
