@@ -18,6 +18,7 @@ from .chapter_records import (
 )
 from .continuity import ExcerptChoice, selected_excerpts
 from .context import build_context, estimate_tokens
+from .character_profiles import ProfileChoice
 from .metadata import WorkspaceError, manuscript_bytes
 from .providers import (
     ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage,
@@ -179,7 +180,9 @@ class DraftGeneration:
         self._pending: _PendingDraft | None = None
         self._catalog: list[ModelInfo] = []
         from .editorial import EditorialReview
+        from .character_analysis import CharacterAnalysis
         self.editorial = EditorialReview(self)
+        self.character_analysis = CharacterAnalysis(self)
 
     def refresh_models(self) -> list[ModelInfo]:
         self._catalog = self._provider.list_models()
@@ -198,6 +201,7 @@ class DraftGeneration:
         context_hashes: dict[str, str] | None = None,
         project_sha256: str | None = None,
         continuity: list[ExcerptChoice] | None = None,
+        profiles: list[ProfileChoice] | None = None,
     ) -> dict:
         """Preview offline. A new preview replaces the previous pending approval."""
         with _exclusive_generation():
@@ -211,7 +215,7 @@ class DraftGeneration:
                 context_capacity=context_capacity, operation=operation, selection=selection,
                 manuscript_sha256=manuscript_sha256, draft_mode=draft_mode,
                 context_paths=context_paths, context_hashes=context_hashes, project_sha256=project_sha256,
-                continuity=continuity,
+                continuity=continuity, profiles=profiles,
             )
             request = self._provider.prepare_completion(**preview["request_preview"])
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
@@ -510,7 +514,7 @@ class DraftGeneration:
         _require_direct_path(result_path)
         with result_path.open(encoding="utf-8") as stream:
             result = json.load(stream)
-        if result.get("operation") in {"chapter_record", "editorial_review"}:
+        if result.get("operation") in {"chapter_record", "editorial_review", "character_profile_analysis"}:
             raise FileNotFoundError("Draft run not found.")
         candidate = directory / "candidate.md"
         if candidate.exists() or candidate.is_symlink():
@@ -535,7 +539,7 @@ class DraftGeneration:
                 continue
             _require_direct_path(path)
             result = json.loads(path.read_text(encoding="utf-8"))
-            if result["chapter_id"] == chapter_id and result.get("operation") not in {"chapter_record", "editorial_review"}:
+            if result["chapter_id"] == chapter_id and result.get("operation") not in {"chapter_record", "editorial_review", "character_profile_analysis"}:
                 results.append(result)
         return sorted(results, key=lambda result: result["started_at"], reverse=True)
 

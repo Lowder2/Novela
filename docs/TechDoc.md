@@ -40,7 +40,7 @@ These observations motivate the design, but do not isolate the effects of model 
 - Select a text model, generate a draft, continue or revise selected text; accept manually.
 - Track run status, elapsed time, word count, token usage and estimated cost.
 - Venice is the first tested provider. Support a manually configured OpenAI-compatible endpoint through the same thin client; additional provider adapters only when needed.
-- No SQL, SQLite, vector database, embeddings, autonomous agents, queues, background worker service, automated lore extraction, cloud accounts, subscriptions or hosted manuscript service. No image/audio/video tooling in MVP. Provider terms and model capabilities still apply.
+- No SQL, SQLite, vector database, embeddings, autonomous agents, queues, background worker service, automated lore extraction, cloud accounts, subscriptions or hosted manuscript service. Character profiles can use optional local PNG and JPEG reference images for separately approved descriptive analysis. Image generation, image editing, and audio and video tooling remain outside the MVP. Provider terms and model capabilities still apply.
 
 ### Open-source direction
 
@@ -568,3 +568,29 @@ The fictional quick-draft comparison measures UTF-8 bytes in message content and
 | --- | ---: | ---: | ---: | ---: |
 | Empty context and no directives | 547 | 399 | 137 | 100 |
 | Five selected references and one shared directive | 2,678 | 2,209 | 670 | 553 |
+
+### Milestone 4.5 — Story Bible sources and reconciliation
+
+Story Bible Import accepts local text, Markdown and pasted text. Preview is read-only. UTF-8 and UTF-8 with BOM are detected. Windows-1252 requires an explicit choice and can be previewed without replacing undecodable bytes. Unknown formats can be archived raw. No account integration or undocumented export schema is assumed. Source files are archived verbatim and pasted text is stored as its UTF-8 representation.
+
+Each ordered source batch uses its SHA-256 identity under `.novela-sources/<snapshot>/`. The manifest records source labels, encoding, byte digests and half-open Unicode character ranges over decoded text. It also records unassigned, skipped, linked and reviewed merge decisions. Existing entries remain untouched. Merge creates a new draft and keeps the reviewed copy of the matching saved file.
+
+Confirmation binds the sources, split and duplicate decisions, workspace, project hash and saved entry hashes. The app stages the original bytes and validated Markdown before publishing a manifest. New imported files remain undiscoverable and ineligible until the final manifest exists. The import view can resume a staged write against the same project and saved entries. It can also roll back generated drafts that still match their staged hashes while retaining the source bytes. Repeated byte-identical batches return the existing snapshot.
+
+An author-selected Paige snapshot governs comparisons until explicit transfer. The author reviews each imported reference and chooses its availability chapter. A different baseline invalidates earlier imported approvals until reviewed again. A conflicting reference needs explicit reconciliation while Paige governs. Transfer records the selected baseline ID and time in project metadata. Transfer leaves drafts in draft and preserves source snapshots. Source archives and comparison artifacts are outside all writing context paths.
+
+### Milestone 4.6 — Versioned character profiles
+
+A character retains its stable Markdown path and ordinary front matter. Structured conversion adds profile version 1, optional field records, outfit variants and chapter-keyed changes in YAML. Each attribute has a stable ID, editable group and label, multiline value and visibility. The editor keeps unknown profile properties and optional custom fields. Conversion saves the exact preceding body under the timestamp-independent body digest in the private source area. The Markdown body becomes the optional compact writing reference after review. Legacy characters continue to send their full chosen body and display a warning.
+
+The same renderer serves creative previews, editorial evidence and offline CLI preview. The CLI accepts repeatable `--context PATH`, an explicit `--no-context` selection and repeatable `--profile JSON` choices. It includes approved eligible appearance and personality cues, explicitly selected extra fields and at most one selected outfit. Private fields never enter the renderer. At a flashback, the value comes from the latest canonical change at or before the existing timeline boundary. An outfit can have the same availability boundary. Profile or reference edits require review again. An existing approved preview freezes the full saved character hash, so subsequent changes invalidate delivery. Imported profiles also remain subject to Story Bible source reconciliation.
+
+Local mapping proposes fields from labeled passages. Selected text analysis requires a separate single-use approval, shows the provider request and available cost estimate, and validates exact source excerpts and proposal fields. Proposals remain reviewable. A visible reaction can be marked as a single reaction, and the author decides which fields to use. Appearance and visual continuity is an optional editorial pass using the same selected evidence controls.
+
+### Milestone 4.7 — Local visual references and selected-image analysis
+
+Visual references belong to a stable character path and are stored under `.novela-assets/characters/<entry-id>/`. The loopback server uses Pillow to verify, fully decode and re-encode single PNG or JPEG images within byte and pixel limits. The normalized local copy uses the displayed orientation and excludes source EXIF, comments and other embedded metadata. The author can remove that copy. The original file stays where the author selected it. Thumbnails display the digest-bound copy that can be sent.
+
+The image analysis preview shows the provider, requested model, ordered copies and digests, exact text, comparison fields, response format and completion budget. Local attachment operations need no model connection. Only an approved analysis sends images. The catalog must confirm vision, and the app conservatively allows one image or two when the catalog confirms multiple images without an exact limit. Image token consumption and total estimated charge are unknown before submission. Reported usage is recorded and can support a provider-rate estimate when the necessary rates are available. The Venice integration uses text and image parts and reads the catalog capability fields. [Venice vision request format](https://docs.venice.ai/guides/features/vision) · [Venice model catalog](https://docs.venice.ai/api-reference/endpoint/models/list)
+
+Approvals bind the workspace, project, saved character, profile version, exact selected copies and order, and prepared request. Novela checks sources before model dispatch, before recording results and when reviewing or adding observations to a profile. Vision runs share the existing generation lock, cancellation and explicit retry policy. Run JSON has request digests and validated observations, with no image bytes or encoded image data. Obscured observations have no value. Review decisions retain per-view evidence and uncertainty. Adding a reviewed observation explicitly creates a selection-only field or variant and leaves existing facts in place. Images and run artifacts stay outside ordinary generation context.

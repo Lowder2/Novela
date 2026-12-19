@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .chapter_records import body_digest
+from .character_profiles import ProfileChoice
 from .context import estimate_tokens, prose_excerpt, prose_messages, prose_source, select_chapter_context
 from .continuity import Digest, ExcerptChoice, occurrences, selected_excerpts
 from .generation import (
@@ -24,8 +25,9 @@ from .workspace import Workspace, replace_file
 if TYPE_CHECKING:
     from .generation import DraftGeneration
 
-PassKind = Literal["dialogue", "continuity", "sequencing", "prose"]
+PassKind = Literal["dialogue", "continuity", "sequencing", "prose", "appearance"]
 JOBS = {
+    "appearance": "Check visual and appearance continuity. Cite contradictions separately from opportunities to reintroduce a character through action, viewpoint or clothing fit. Flag repetitive reliance on a single feature. Allow deliberate changes and omissions.",
     "dialogue": "Check dialogue and personality for unsupported shifts in voice, behavior or knowledge. Allow growth, humor, stress and deliberate formality.",
     "continuity": "Check lore and continuity, including chronology, promises, terminology and premature knowledge. Preserve uncertainty.",
     "sequencing": "Trace entrances, exits, movements and object transfers. Cite both sides of apparent physical or sequencing conflicts.",
@@ -48,6 +50,7 @@ class StrictModel(BaseModel):
 
 class Evidence(StrictModel):
     context_paths: list[str] = Field(default_factory=list, max_length=20)
+    profiles: list[ProfileChoice] = Field(default_factory=list, max_length=20)
     continuity: list[ExcerptChoice] = Field(default_factory=list, max_length=20)
 
 
@@ -65,7 +68,7 @@ class ReviewOptions(StrictModel):
     manuscript_sha256: Digest
     project_sha256: Digest
     candidate_id: str | None = None
-    passes: list[PassSettings] = Field(min_length=1, max_length=4)
+    passes: list[PassSettings] = Field(min_length=1, max_length=5)
     retain_prompt: bool = False
     retry_batch_id: str | None = None
 
@@ -153,7 +156,7 @@ def review_capabilities(model: ModelInfo) -> dict:
 
 
 def _evidence(workspace: Workspace, chapter_id: str, options: Evidence):
-    references, chapters, _ = select_chapter_context(workspace, chapter_id, options.context_paths)
+    references, chapters, _ = select_chapter_context(workspace, chapter_id, options.context_paths, options.profiles)
     documents = references + chapters
     snippets, hashes = selected_excerpts(workspace, chapter_id, options.continuity)
     hashes.update({doc.path: doc.sha256 for doc in documents})

@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, put, streamApproval, streamDraft, type Chapter, type Model, type Result } from './api';
 import type { ContinuityChoice } from './Continuity';
+import type { ProfileChoice, ProfileContext } from './api';
+import { ProfileContextChoices } from './CharacterProfile';
 
 const passes = [
   ['dialogue', 'Dialogue and personality'],
   ['continuity', 'Lore and continuity'],
   ['sequencing', 'Action and sequencing'],
   ['prose', 'Prose authenticity'],
+  ['appearance', 'Appearance and visual continuity'],
 ] as const;
 type Pass = typeof passes[number][0];
 type Decision = 'open' | 'dismissed' | 'manual' | 'selected';
@@ -14,7 +17,7 @@ type Preferences = {
   shared: string; enabled: Pass[]; overrides: Partial<Record<Pass, string>>;
   structured: Partial<Record<Pass, boolean>>;
 };
-type Evidence = { context_paths: string[]; continuity: ContinuityChoice[] };
+type Evidence = { context_paths: string[]; continuity: ContinuityChoice[]; profiles?: ProfileChoice[] };
 type Finding = {
   id: string; pass: Pass; quote: string; priority: string; reason: string; evidence: string; suggestion: string;
   location: string; span: [number, number] | null; decision: Decision; evidence_verified: boolean;
@@ -43,7 +46,7 @@ type ReplacementPreview = {
     estimated_input_tokens: number; reserved_completion_tokens: number; estimated_cost_usd: number | null; status: string;
   };
 };
-type EvidenceFile = { path: string; label: string };
+type EvidenceFile = { path: string; label: string; profile_context?: ProfileContext };
 
 const defaults: Preferences = {
   shared: '', enabled: ['dialogue', 'continuity', 'sequencing'], overrides: {}, structured: {},
@@ -66,11 +69,17 @@ function EvidencePicker({ files, continuity, value, onChange }: {
   return <details className="optional">
     <summary>Evidence ({value.context_paths.length + value.continuity.length})</summary>
     {!files.length && !continuity.length && <p className="hint">No eligible files or selected continuity excerpts.</p>}
-    {files.map(file => <label key={file.path} className="context-choice">
-      <input type="checkbox" checked={value.context_paths.includes(file.path)} onChange={e => onChange({ ...value,
-        context_paths: e.target.checked ? [...value.context_paths, file.path] : value.context_paths.filter(path => path !== file.path),
-      })} />{file.label}
-    </label>)}
+    {files.map(file => <div key={file.path}>
+      <label className="context-choice">
+        <input type="checkbox" checked={value.context_paths.includes(file.path)} onChange={e => onChange({ ...value,
+          context_paths: e.target.checked ? [...value.context_paths, file.path] : value.context_paths.filter(path => path !== file.path),
+          profiles: value.profiles?.filter(choice => choice.path !== file.path),
+        })} />{file.label}
+      </label>
+      {value.context_paths.includes(file.path) && <ProfileContextChoices file={file}
+        choice={value.profiles?.find(choice => choice.path === file.path)}
+        onChange={choice => onChange({ ...value, profiles: [...(value.profiles ?? []).filter(item => item.path !== file.path), choice] })} />}
+    </div>)}
     {continuity.map(choice => <label key={choice.id} className="context-choice">
       <input type="checkbox" checked={value.continuity.some(item => item.id === choice.id)} onChange={e => onChange({ ...value,
         continuity: e.target.checked ? [...value.continuity, choice] : value.continuity.filter(item => item.id !== choice.id),
@@ -175,8 +184,8 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       const settings = passes.filter(([kind]) => kinds.includes(kind)).map(([kind]) => {
         const previous = retry?.passes.find(row => row.kind === kind);
         if (previous?.settings) {
-          const { context_paths, continuity, model, max_completion_tokens, structured } = previous.settings;
-          return { kind, context_paths, continuity, model, max_completion_tokens, structured };
+          const { context_paths, continuity, profiles, model, max_completion_tokens, structured } = previous.settings;
+          return { kind, context_paths, continuity, profiles, model, max_completion_tokens, structured };
         }
         const model = previous?.requested_model || prefs.overrides[kind] || sharedModel;
         const caps = available.find(item => item.id === model)?.review_capabilities;
@@ -201,7 +210,12 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       setProgress('Waiting for approval validation…');
       try {
         await streamApproval<Batch>('/reviews', approval, workspaceId, abort.signal, event => {
-          if (event.kind === 'start') { run = event.data.run_id; setActiveRun(run); }
+          if (event.kind === 'start') {
+            run = event.data.run_id;
+            setActiveRun(run);
+            setEvidence(previous => Object.fromEntries(Object.entries(previous).map(([key, value]) =>
+              [key, { ...value, profiles: [] }])));
+          }
           if (event.kind === 'review_progress') setProgress(labelFor(event.data.kind) + ' · ' + event.data.status);
           if (event.kind === 'done') {
             setBatches(previous => [event.data, ...previous.filter(item => item.run_id !== event.data.run_id)]);

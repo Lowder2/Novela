@@ -232,9 +232,60 @@ dd { margin: 0; font-weight: 600; }
 .story-bible label { margin-block: 0.45rem 0.2rem; }
 .story-bible nav { margin-top: 0.3rem; }
 .story-bible nav small, .bible-status { text-transform: capitalize; }
+
+
+.bible-source-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 24rem;
+  overflow: auto;
+  padding: 0.75rem;
+}
+
+.bible-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 1rem;
+}
+
+.bible-comparison > div {
+  min-width: 0;
+}
+
+.visual-references {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+}
+
+.visual-comparison {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+
+.visual-reference {
+  margin: 0.5rem 0;
+}
+
+.visual-reference img {
+  display: block;
+  width: 100%;
+  max-height: 13rem;
+  object-fit: contain;
+}
+
+.visual-digest {
+  overflow-wrap: anywhere;
+}
+
 .bible-editor h1 { margin-bottom: 0.85rem; }
+
+
 .bible-editor textarea, .bible-editor select { margin-bottom: 0.6rem; }
+
+
 .bible-editor .notice li { overflow-wrap: anywhere; }
+
+
 .bible-editor .notice small { display: block; }
 .bible-entry .actions { margin-top: 0.7rem; }
 .bible-advanced { margin-top: 1.5rem; overflow-wrap: anywhere; }

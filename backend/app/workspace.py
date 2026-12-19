@@ -150,10 +150,14 @@ class Workspace:
             for name in ("manuscript", "outline", "notes", "original", "summary")
             if (self.root / "chapters" / chapter_id / f"{name}.md").exists()
         )
+        from .bible_import import IMPORTED, provenance
+
         safe_paths = []
         for path in sorted(paths):
             try:
                 self.resolve(path)
+                if IMPORTED.search(path):
+                    provenance(self, path)
             except WorkspaceError:
                 continue
             safe_paths.append(path)

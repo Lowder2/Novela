@@ -2,12 +2,15 @@
 
 import json
 import re
+from dataclasses import replace
 from math import ceil
 from pathlib import Path
 from unicodedata import normalize
 
 from .bible import describe_entry
+from .bible_import import assert_reviewed
 from .chapter_records import body_digest, read_summary
+from .character_profiles import ProfileChoice, is_character, read_profile, render_profile
 from .continuity import ExcerptChoice, editor_span, selected_excerpts
 from .metadata import Document, WorkspaceError, path_list, required_text
 from .workspace import DraftMode, Workspace
@@ -71,18 +74,30 @@ def _check_canon(document: Document, warnings: list[str]) -> None:
 
 def select_chapter_context(
     workspace: Workspace, chapter_id: str, paths: list[str],
+    profiles: list[ProfileChoice] | None = None,
 ) -> tuple[list[Document], list[Document], list[str]]:
     """Validate explicit references for both chapter saves and draft previews."""
     boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
     warnings: list[str] = []
     references: list[Document] = []
     chapter_context: list[Document] = []
+    choices = {choice.path: choice for choice in profiles or []}
+    if len(choices) != len(profiles or []) or choices.keys() - set(paths):
+        raise WorkspaceError("Choose details for selected characters only, once per character.")
     for path in dict.fromkeys(paths):
         parts = path.split("/")
         is_summary = len(parts) == 3 and parts[0] == "chapters" and parts[2] == "summary.md"
         document = None if is_summary else workspace.read(path)
         if parts[0] == "bible" or path == "memory/shared.md":
             _check_canon(document, warnings)
+            assert_reviewed(workspace, document)
+            if profile := read_profile(document):
+                text, _ = render_profile(workspace, document, profile, boundary, choices.get(path))
+                document = replace(document, body=text)
+            elif path in choices:
+                raise WorkspaceError(f"{path}: choose details from a structured character profile.")
+            elif is_character(path):
+                warnings.append(f"{path}: this legacy entry sends its full Markdown body. Convert it for compact context.")
             group = references
         elif len(parts) == 3 and parts[0] == "chapters":
             reference_id, filename = parts[1:]
@@ -111,6 +126,8 @@ def select_chapter_context(
             group = chapter_context
         else:
             raise WorkspaceError(f"{path}: unsupported context source")
+        if path in choices and parts[0] != "bible":
+            raise WorkspaceError("Profile choices must name a Story Bible character.")
         _check_timeline(document, boundary, workspace.order)
         group.append(document)
     return references, chapter_context, warnings
@@ -249,6 +266,7 @@ def build_context(
     context_hashes: dict[str, str] | None = None,
     project_sha256: str | None = None,
     continuity: list[ExcerptChoice] | None = None,
+    profiles: list[ProfileChoice] | None = None,
 ) -> dict:
     """Return a complete, serializable preview or fail without dropping any source."""
     _positive(target_words, "target_words")
@@ -308,6 +326,7 @@ def build_context(
         document = workspace.read(path)
         if required_text(document, "status") != "approved":
             raise WorkspaceError(f"{path}: directive must be approved")
+        assert_reviewed(workspace, document)
         add(path, "directives")
     if model_profile is not None:
         workspace.resolve(model_profile)
@@ -319,7 +338,7 @@ def build_context(
 
     selected_paths = path_list(chapter, "context", required=True) if context_paths is None else context_paths
     groups["references"], groups["chapter_context"], warnings = select_chapter_context(
-        workspace, chapter_id, selected_paths,
+        workspace, chapter_id, selected_paths, profiles,
     )
     for document in groups["references"] + groups["chapter_context"]:
         expected = (context_hashes or {}).get(document.path)
