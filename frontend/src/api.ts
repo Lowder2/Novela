@@ -49,6 +49,7 @@ export type Model = {
   id: string;
   context_capacity: number | null;
   offline: boolean | null;
+  review_capabilities?: { structured: boolean; low_reasoning: boolean };
 };
 
 export type Operation = 'draft' | 'continue' | 'revise';
@@ -145,11 +146,22 @@ export async function saveChapter(chapterId: string, edit: ChapterEdit, workspac
 export async function streamDraft(
   approvalId: string, workspaceId: string, signal: AbortSignal, onEvent: (event: DraftEvent) => void,
 ): Promise<void> {
-  const response = await request('/generations', {
-    ...jsonRequest({ approval_id: approvalId }), signal,
-  }, workspaceId);
+  return streamApproval<Result>('/generations', approvalId, workspaceId, signal, event => {
+    if (event.kind !== 'review_progress') onEvent(event);
+  });
+}
+
+type ApprovalEvent<T> =
+  | Exclude<DraftEvent, { kind: 'done' }>
+  | { kind: 'review_progress'; data: { kind: string; status: string } }
+  | { kind: 'done'; data: T };
+
+export async function streamApproval<T>(
+  path: string, approvalId: string, workspaceId: string, signal: AbortSignal, onEvent: (event: ApprovalEvent<T>) => void,
+): Promise<void> {
+  const response = await request(path, { ...jsonRequest({ approval_id: approvalId }), signal }, workspaceId);
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
-    throw new Error('The local API did not return a draft stream.');
+    throw new Error('The local API did not return a generation stream.');
   }
 
   const reader = response.body.getReader();
@@ -159,14 +171,14 @@ export async function streamDraft(
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) throw new Error('The draft stream closed before reporting its result.');
+      if (done) throw new Error('The stream closed before reporting its result.');
       buffer += decoder.decode(value, { stream: true });
 
       for (let boundary = buffer.indexOf('\n\n'); boundary >= 0; boundary = buffer.indexOf('\n\n')) {
         const lines = buffer.slice(0, boundary).split('\n');
         buffer = buffer.slice(boundary + 2);
         const kind = lines.find(line => line.startsWith('event: '))?.slice(7);
-        if (kind !== 'start' && kind !== 'delta' && kind !== 'done' && kind !== 'error') continue;
+        if (kind !== 'start' && kind !== 'delta' && kind !== 'done' && kind !== 'review_progress' && kind !== 'error') continue;
         const data = JSON.parse(lines.filter(line => line.startsWith('data: '))
           .map(line => line.slice(6)).join('\n'));
         if (kind === 'error') throw new Error(data.message);
@@ -201,6 +213,7 @@ export type LoreSuggestion = {
   matches: (BibleSummary & { body?: string; contains_fact?: boolean })[];
 };
 export type ChapterRecord = {
+  continuity_proposals?: import('./Continuity').ContinuityProposal[];
   summary: { body: string; sha256: string; source_body_sha256: string } | null;
   stale: boolean;
   suggestions: LoreSuggestion[];

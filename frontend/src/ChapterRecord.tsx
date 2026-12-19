@@ -1,9 +1,16 @@
+import type { ContinuityProposal } from './Continuity';
 import type { ReactNode } from 'react';
 import type { ChapterRecord, LoreSuggestion, Preview } from './api';
 import { categoryLabel } from './StoryBible';
 
 export function ChapterRecordView({ record, edit, preview, model, busy, canPrepare, modelOffline, proseWords,
+  savedBody, proposeContinuity, onProposeContinuity, onReviewProposal, onDismissProposal,
   onModelChange, onPrepare, onApprove, onBack, onEdit, onSave, onCancelEdit, onUseSuggestion, renderMarkdown, renderPreview }: {
+  savedBody: string;
+  proposeContinuity: boolean;
+  onProposeContinuity: (value: boolean) => void;
+  onReviewProposal: (proposal: ContinuityProposal) => void;
+  onDismissProposal: (proposal: ContinuityProposal) => void;
   record: ChapterRecord | null;
   edit: string | null;
   preview: Preview | null;
@@ -30,10 +37,15 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
       {edit !== null ? (
         <form onSubmit={event => { event.preventDefault(); onSave(); }}>
           <fieldset disabled={busy}>
-            <label htmlFor="recap-edit">Summary Markdown</label>
-            <textarea id="recap-edit" rows={12} value={edit} required onChange={event => onEdit(event.target.value)} />
+            {record?.stale && <div className="reading-columns">
+              <section><h3>Current saved prose</h3>{renderMarkdown(savedBody)}</section>
+              <section><label htmlFor="recap-edit">Summary Markdown</label>
+                <textarea id="recap-edit" rows={12} value={edit} required onChange={event => onEdit(event.target.value)} /></section>
+            </div>}
+            {!record?.stale && <><label htmlFor="recap-edit">Summary Markdown</label>
+            <textarea id="recap-edit" rows={12} value={edit} required onChange={event => onEdit(event.target.value)} /></>}
             <div className="actions">
-              <button className="primary" type="submit" disabled={!edit.trim()}>Save summary</button>
+              <button className="primary" type="submit" disabled={!edit.trim()}>{record?.stale ? 'Confirm against saved prose' : 'Save summary'}</button>
               <button type="button" onClick={onCancelEdit}>Discard edits</button>
             </div>
           </fieldset>
@@ -46,7 +58,7 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
             {summary ? 'Back to manuscript' : 'Skip and return to manuscript'}
           </button>
           {summary && <button type="button" disabled={busy} onClick={() => onEdit(summary.body)}>
-            Edit summary
+            {record?.stale ? 'Review and confirm summary' : 'Edit summary'}
           </button>}
         </div>
         {summary && renderMarkdown(summary.body)}
@@ -79,12 +91,24 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
             ))}
           </section>
         )}
+        {!!record?.continuity_proposals?.length && <section>
+          <h3>Proposed continuity details</h3>
+          {record.continuity_proposals.map(proposal => <article className="notice" key={proposal.index}>
+            <p>{proposal.description || proposal.kind}</p><blockquote>{proposal.evidence}</blockquote>
+            <div className="actions">
+              <button disabled={busy} onClick={() => onReviewProposal(proposal)}>Review and save detail</button>
+              <button disabled={busy} onClick={() => onDismissProposal(proposal)}>Dismiss</button>
+            </div>
+          </article>)}
+        </section>}
         {record && (
           <div className="record-generation">
             {!proseWords && <p className="hint">Save some manuscript prose before generating a summary.</p>}
             <label htmlFor="record-model">Summary model</label>
             <input id="record-model" list="models" value={model} autoComplete="off" disabled={busy}
               onChange={event => onModelChange(event.target.value)} />
+            <label><input type="checkbox" checked={proposeContinuity} disabled={busy}
+              onChange={event => onProposeContinuity(event.target.checked)} /> Suggest continuity details</label>
             <button type="button" disabled={busy || !canPrepare || !model.trim() || modelOffline} onClick={onPrepare}>
               {summary ? 'Preview regeneration' : 'Generate summary and suggest lore'}
             </button>

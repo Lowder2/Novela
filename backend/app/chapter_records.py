@@ -1,5 +1,6 @@
 """Validate and store chapter recaps derived from saved manuscript prose."""
 
+import json
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from .bible import Category, duplicate_entries, read_entry
+from .continuity import Proposal, occurrences, read_records
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown
 from .workspace import Workspace, replace_file
 
@@ -24,6 +26,13 @@ INSTRUCTION = (
     'Each suggestion needs a short exact quote from the chapter as evidence. '
     'Use empty arrays where appropriate. Do not write file paths or change canon.'
 )
+
+PROPOSAL_INSTRUCTION = (
+    " Also include continuity_proposals, up to five durable details with kind, subjects, description "
+    "and a short exact evidence quotation. Kinds are detail, promise, object, trait, relationship, "
+    "knowledge and foreshadowing. Use an empty array when appropriate."
+)
+
 
 RecapText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2400)]
 
@@ -49,6 +58,10 @@ class ChapterAnalysis(BaseModel):
     ending_state: RecapText
     unresolved: list[RecapText] = Field(max_length=30)
     lore_suggestions: list[LoreSuggestion] = Field(max_length=12)
+
+
+class ExtendedAnalysis(ChapterAnalysis):
+    continuity_proposals: list[Proposal] = Field(default_factory=list, max_length=5)
 
 
 class SavedLore(BaseModel):
@@ -83,6 +96,8 @@ def read_summary(workspace: Workspace, chapter_id: str) -> Document | None:
 
 
 def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) -> list[dict]:
+    if summary.metadata.get("manually_confirmed"):
+        return []
     run_id = summary.metadata.get("run_id")
     if run_id is None:
         return []
@@ -120,10 +135,56 @@ def chapter_record(workspace: Workspace, chapter_id: str) -> dict:
         result["suggestions"] = _lore_for_summary(workspace, chapter_id, summary)
     except WorkspaceError as error:
         result["suggestions_issue"] = str(error)
+    if not result["stale"] and not summary.metadata.get("manually_confirmed"):
+        run_id = summary.metadata.get("run_id", "")
+        if isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{32}", run_id):
+            path = workspace.root / "runs" / run_id / "continuity-proposals.json"
+            try:
+                if path.is_file() and path.resolve(strict=True) == path:
+                    stored = json.loads(path.read_bytes())
+                    if stored["body_sha256"] == digest:
+                        try:
+                            _, accepted = read_records(workspace, chapter_id)
+                        except WorkspaceError:
+                            accepted = []
+                        body = workspace.chapters[chapter_id].body
+                        pending = []
+                        for index, raw in enumerate(stored["items"]):
+                            if index in stored.get("dismissed", []):
+                                continue
+                            item = Proposal.model_validate(raw)
+                            marked = {record.occurrence for record in accepted if not record.dismissed
+                                      and record.kind == item.kind and record.evidence == item.evidence
+                                      and record.source_body_sha256 == digest}
+                            if len(marked) < len(occurrences(body, item.evidence)):
+                                pending.append({"index": index} | item.model_dump())
+                        result["continuity_proposals"] = pending
+            except (OSError, ValueError, KeyError, TypeError):
+                result["suggestions_issue"] = "Continuity proposals could not be read."
     return result
 
 
-def edit_summary(workspace: Workspace, chapter_id: str, expected: str, body: str) -> bool:
+def dismiss_proposal(workspace: Workspace, chapter_id: str, expected: str, index: int) -> None:
+    summary = read_summary(workspace, chapter_id)
+    run_id = summary.metadata.get("run_id") if summary else None
+    if (summary is None or summary.sha256 != expected or summary.metadata.get("manually_confirmed")
+            or not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id)):
+        raise WorkspaceError("The continuity proposal changed or is unavailable.")
+    path = workspace.root / "runs" / run_id / "continuity-proposals.json"
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise WorkspaceError("The continuity proposal file is unavailable.")
+    stored = json.loads(path.read_bytes())
+    if (stored.get("body_sha256") != body_digest(workspace.chapters[chapter_id].body)
+            or not 0 <= index < len(stored["items"])):
+        raise WorkspaceError("The continuity proposal changed or is unavailable.")
+    dismissed = stored.setdefault("dismissed", [])
+    if index not in dismissed:
+        dismissed.append(index)
+        replace_file(path, json.dumps(stored, ensure_ascii=False).encode("utf-8"))
+
+
+def edit_summary(workspace: Workspace, chapter_id: str, expected: str, body: str,
+                 confirm_body_sha256: str | None = None) -> bool:
     summary = read_summary(workspace, chapter_id)
     if summary is None or summary.sha256 != expected:
         return False
@@ -133,7 +194,15 @@ def edit_summary(workspace: Workspace, chapter_id: str, expected: str, body: str
     original = path.read_bytes()
     if sha256(original).hexdigest() != expected:
         return False
-    updated = edit_markdown(original, summary, body, {})
+    fields = {}
+    if confirm_body_sha256 is not None:
+        chapter = workspace.read(workspace.chapters[chapter_id].path)
+        if body_digest(chapter.body) != confirm_body_sha256:
+            return False
+        fields = {"source_body_sha256": confirm_body_sha256, "manually_confirmed": True,
+                  "analysis_source_body_sha256": summary.metadata.get(
+                      "analysis_source_body_sha256", summary.metadata["source_body_sha256"])}
+    updated = edit_markdown(original, summary, body, fields)
     if updated != original:
         replace_file(path, updated)
     return True
@@ -151,11 +220,11 @@ def _render_summary(analysis: ChapterAnalysis) -> str:
 
 def save_analysis(
     root: Path, chapter_id: str, digest: str, expected_summary: str | None,
-    directory: Path, response: str, cancelled: Event | None,
+    directory: Path, response: str, cancelled: Event | None, propose_continuity: bool = False,
 ) -> bool:
     """Publish the summary only after its linked lore file has been written."""
     try:
-        analysis = ChapterAnalysis.model_validate_json(response)
+        analysis = (ExtendedAnalysis if propose_continuity else ChapterAnalysis).model_validate_json(response)
     except ValidationError:
         raise WorkspaceError("The model did not return a valid chapter record. Review the model and retry.") from None
     workspace = Workspace(root)
@@ -164,6 +233,16 @@ def save_analysis(
         raise WorkspaceError("The saved manuscript changed during analysis. Prepare a new preview.")
     if any(not item.evidence.strip() or item.evidence not in chapter.body for item in analysis.lore_suggestions):
         raise WorkspaceError("The model returned lore evidence that does not occur in the saved manuscript.")
+    proposals = analysis.continuity_proposals if isinstance(analysis, ExtendedAnalysis) else []
+    if any(not item.evidence.strip() or item.evidence not in chapter.body for item in proposals):
+        raise WorkspaceError("The model returned continuity evidence that does not occur in the saved manuscript.")
+    if proposals:
+        unique = {}
+        for item in proposals:
+            unique.setdefault((item.kind, item.evidence), item.model_dump())
+        replace_file(directory / "continuity-proposals.json", json.dumps(
+            {"body_sha256": digest, "items": list(unique.values())}, ensure_ascii=False,
+        ).encode("utf-8"))
     lore = SavedLore(chapter_id=chapter_id, source_body_sha256=digest, suggestions=analysis.lore_suggestions)
     replace_file(directory / "lore.json", (lore.model_dump_json(indent=2) + "\n").encode("utf-8"))
     target = workspace.resolve(summary_path(chapter_id), missing_ok=True)
@@ -183,6 +262,8 @@ def save_analysis(
         updated = new_markdown(metadata, recap)
     else:
         document = parse_markdown(original.decode("utf-8"), summary_path(chapter_id))
+        if document.metadata.get("manually_confirmed"):
+            metadata.update(manually_confirmed=False, analysis_source_body_sha256=digest)
         updated = edit_markdown(original, document, recap, metadata)
     if cancelled is not None and cancelled.is_set():
         return False

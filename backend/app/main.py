@@ -21,9 +21,11 @@ from .author_tools import MAX_SOURCE_LENGTH, ImportSplit, ParagraphRhythm, impor
 from .bible import (
     Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
 )
-from .chapter_records import body_digest, chapter_record, edit_summary, prose_word_count, summary_path
+from .chapter_records import body_digest, chapter_record, dismiss_proposal, edit_summary, prose_word_count, summary_path
+from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
 from .context import estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
 from .generation import DraftGeneration, GenerationError
+from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
 from .venice import VeniceProvider
@@ -53,6 +55,7 @@ class PreviewDraft(BaseModel):
     context_paths: list[str] | None = None
     context_hashes: dict[str, str] | None = None
     project_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    continuity: list[ExcerptChoice] = Field(default_factory=list, max_length=20)
 
 
 class ApproveDraft(BaseModel):
@@ -163,12 +166,19 @@ class PreviewChapterRecord(BaseModel):
     source_body_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     model: str
     regenerate: bool = False
+    propose_continuity: bool = False
 
 
 class EditChapterRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     body: str
+    confirm_body_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class DismissContinuity(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class EditOutline(BaseModel):
@@ -191,10 +201,10 @@ def _event(kind: str, data: dict) -> str:
 
 
 class _DraftResponse(StreamingResponse):
-    def __init__(self, service: DraftGeneration, approval_id: str, release):
+    def __init__(self, stream, approval_id: str, release):
         self.cancelled = Event()
         self.run_id: str | None = None
-        self._events = service.stream(approval_id, self.cancelled)
+        self._events = stream(approval_id, self.cancelled)
         self._release = release
         super().__init__(self._stream_events(), media_type="text/event-stream")
 
@@ -578,7 +588,7 @@ def create_app(
             workspace = writable_workspace(request)
             if chapter_id not in workspace.chapters:
                 raise HTTPException(404, "Chapter not found.")
-            if not edit_summary(workspace, chapter_id, edit.sha256, edit.body):
+            if not edit_summary(workspace, chapter_id, edit.sha256, edit.body, edit.confirm_body_sha256):
                 raise HTTPException(409, "The chapter summary changed. Reopen it before saving.")
             return chapter_record(load_workspace(workspace.root), chapter_id)
 
@@ -588,6 +598,41 @@ def create_app(
             _, service = require_active(request)
             require_idle()
             return service.prepare_chapter_record(chapter_id, **options.model_dump())
+
+    @app.post("/api/chapters/{chapter_id}/continuity")
+    def get_continuity(chapter_id: str, options: ContextSuggestions, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            workspace = load_workspace(root)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            return suggestions(workspace, chapter_id, options.instruction, options.summaries)
+
+    @app.put("/api/chapters/{chapter_id}/continuity")
+    def put_continuity(chapter_id: str, edit: SaveDetail, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            return {"id": save_detail(workspace, chapter_id, edit)}
+
+    @app.post("/api/chapters/{chapter_id}/continuity/{record_id}/dismiss")
+    def post_continuity_dismiss(chapter_id: str, record_id: str, edit: DismissContinuity, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            dismiss_detail(workspace, chapter_id, record_id, edit.sha256)
+            return {"dismissed": True}
+
+    @app.post("/api/chapters/{chapter_id}/record/proposals/{index}/dismiss")
+    def post_proposal_dismiss(chapter_id: str, index: int, edit: DismissContinuity, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            dismiss_proposal(workspace, chapter_id, edit.sha256, index)
+            return chapter_record(workspace, chapter_id)
 
     @app.put("/api/chapters/{chapter_id}/outline", deprecated=True)
     def save_outline(chapter_id: str, edit: EditOutline, request: Request):
@@ -779,7 +824,8 @@ def create_app(
             _, service = require_active(request)
             require_idle()
             return {"models": [
-                {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline}
+                {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline,
+                 **({"review_capabilities": review_capabilities(model)} if any(review_capabilities(model).values()) else {})}
                 for model in service.refresh_models()
             ]}
 
@@ -788,7 +834,8 @@ def create_app(
         with guard:
             _, service = require_active(request)
             require_idle()
-            return service.prepare(**options.model_dump(exclude_unset=True))
+            fields = options.model_dump(exclude_unset=True, exclude={"continuity"})
+            return service.prepare(**fields, continuity=options.continuity)
 
     @app.post("/api/generations")
     def generate(approval: ApproveDraft, request: Request):
@@ -796,8 +843,62 @@ def create_app(
         with guard:
             _, service = require_active(request)
             require_idle()
-            active_response = _DraftResponse(service, approval.approval_id, release)
+            active_response = _DraftResponse(service.stream, approval.approval_id, release)
             return active_response
+
+    @app.post("/api/reviews/preview")
+    def preview_reviews(options: ReviewOptions, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            try:
+                return service.editorial.prepare(options)
+            except FileNotFoundError:
+                raise HTTPException(404, "Review batch not found.") from None
+
+    @app.post("/api/reviews")
+    def run_reviews(approval: ApproveDraft, request: Request):
+        nonlocal active_response
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            active_response = _DraftResponse(service.editorial.stream, approval.approval_id, release)
+            return active_response
+
+    @app.get("/api/reviews/source")
+    def review_source(chapter_id: str, request: Request, candidate_id: str | None = None):
+        with guard:
+            root, service = require_active(request)
+            snapshot = service.editorial._snapshot(load_workspace(root), chapter_id, candidate_id)
+            return snapshot.binding() | {"body": snapshot.body}
+
+    @app.get("/api/reviews")
+    def list_reviews(chapter_id: str, request: Request):
+        with guard:
+            root, service = require_active(request)
+            if chapter_id not in load_workspace(root).chapters:
+                raise HTTPException(404, "Chapter not found.")
+            return {"batches": [service.editorial.public(batch) for batch in service.editorial.list(chapter_id)]}
+
+    @app.put("/api/reviews/{run_id}/findings/{finding_id}")
+    def save_review_decision(run_id: str, finding_id: str, edit: ReviewDecision, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            try:
+                return service.editorial.decide(run_id, finding_id, edit.decision)
+            except FileNotFoundError:
+                raise HTTPException(404, "Finding or review batch not found.") from None
+
+    @app.post("/api/reviews/revision/preview")
+    def preview_review_revision(options: RevisionOptions, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            try:
+                return service.editorial.prepare_revision(options)
+            except FileNotFoundError:
+                raise HTTPException(404, "Review batch not found.") from None
 
     @app.post("/api/generations/{run_id}/cancel", status_code=202)
     def cancel_generation(run_id: str, request: Request):
