@@ -114,6 +114,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const reading = useRef<HTMLTextAreaElement | null>(null);
   const route = '/reviews?chapter_id=' + encodeURIComponent(chapterId);
   const available = models.filter(model => model.offline !== true);
+  const sharedModel = prefs.shared.trim();
   const batch = batches.find(value => value.run_id === batchId);
   const matchingSource = !!source && source.source_body_sha256 === batch?.source.source_body_sha256;
   const retrySourceMatches = matchingSource && source?.candidate_id === batch?.source.candidate_id &&
@@ -177,7 +178,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           const { context_paths, continuity, model, max_completion_tokens, structured } = previous.settings;
           return { kind, context_paths, continuity, model, max_completion_tokens, structured };
         }
-        const model = previous?.requested_model || prefs.overrides[kind] || prefs.shared;
+        const model = previous?.requested_model || prefs.overrides[kind] || sharedModel;
         const caps = available.find(item => item.id === model)?.review_capabilities;
         return { kind, model, ...(evidence[kind] ?? noEvidence), max_completion_tokens: limits[kind] ?? 1600,
           structured: !!caps?.structured && !!prefs.structured[kind] };
@@ -299,13 +300,15 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     </>}
     <fieldset disabled={pending}>
       <legend>Review passes</legend>
-      <label>Shared review model <select value={prefs.shared} onChange={e => updatePrefs({ ...prefs, shared: e.target.value })}>
-        <option value="">Choose model</option>
-        {available.map(model => <option key={model.id}>{model.id}</option>)}
-      </select></label>
-      <button onClick={onRefreshModels}>Refresh review models</button>
+      <label htmlFor="shared-review-model">Shared review model</label>
+      <input id="shared-review-model" list="review-models" value={prefs.shared} autoComplete="off"
+        onChange={e => updatePrefs({ ...prefs, shared: e.target.value })} />
+      <datalist id="review-models">
+        {available.map(model => <option key={model.id} value={model.id} />)}
+      </datalist>
+      <button type="button" onClick={onRefreshModels}>Refresh review models</button>
       {passes.map(([kind, title]) => {
-        const model = available.find(item => item.id === (prefs.overrides[kind] || prefs.shared));
+        const model = available.find(item => item.id === (prefs.overrides[kind] || sharedModel));
         return <div className="notice" key={kind}>
           <label className="context-choice"><input type="checkbox" checked={prefs.enabled.includes(kind)}
             onChange={e => updatePrefs({ ...prefs, enabled: e.target.checked ? [...prefs.enabled, kind] :
@@ -325,7 +328,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
         </div>;
       })}
       <button disabled={!source || !prefs.enabled.length || prefs.enabled.some(kind =>
-        !available.some(model => model.id === (prefs.overrides[kind] || prefs.shared)))} onClick={() => prepare()}>
+        !available.some(model => model.id === (prefs.overrides[kind] || sharedModel)))} onClick={() => prepare()}>
         Preview reviews
       </button>
       {preview && <section className="notice">

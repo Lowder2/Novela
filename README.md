@@ -122,11 +122,13 @@ Use an existing private directory for `NOVELA_WORKSPACE_HOME`. Novela creates se
 
 Open [Novela on loopback](http://127.0.0.1:8001). For frontend development, run `npm --prefix frontend run dev` with the API running on port 8001, then open [the Vite development view](http://127.0.0.1:5173).
 
-1. Select **New workspace** or open an existing novel. Use **Manage chapters** to insert a chapter or move it in the reading order.
-2. Edit the manuscript and use **Choose chapter context** to select eligible files. **Selected paths and order** lets you adjust the order and remove missing references. The file browser opens Markdown and YAML front matter for the Story Bible, notes, originals, directives and memory. Mark directives `status: approved` before selecting them as shared writing directives.
+1. Select **New workspace** or open an existing novel. In the chapter list, **+ Add chapter** inserts after the selected chapter. **+ Add chapter at end** appends to the novel. Use the arrows or drag a chapter title to change its position.
+2. Edit the manuscript and use **Choose chapter context** to select eligible files. **Selected paths and order** lets you adjust the order and remove missing references. In the draft panel, **Advanced draft settings → Workspace files** opens existing Markdown files. **Shared writing directives** in the same menu selects approved instructions for drafting, continuing and revising across the novel.
 3. Choose **Draft chapter**, **Continue manuscript** or **Revise a passage** and enter your instruction. For revision, highlight the passage in the manuscript field. If there is an older outline, **Use as instruction** previews its contents and constraints before you replace your current instruction.
 4. Choose the model and select **Preview request** to inspect the sources, size and full provider payload. Lock a manuscript to protect it from edits and candidate acceptance.
 5. **Approve and generate** sends the displayed request and may incur charges. In **Compare**, review the candidate and explicitly accept or reject it. **Stop stream** requests cancellation and can wait until the provider sends data or times out. Previous runs appear under **Saved candidates**. **Copy all** copies the complete Markdown from the manuscript or candidate.
+
+To check paragraph length locally, open **Author preferences** beside **Target words**, enable paragraph rhythm checks, and save the preferred range for this novel.
 
 ### Provider configuration
 

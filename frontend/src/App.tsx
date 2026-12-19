@@ -8,6 +8,7 @@ import { ChapterRecordView } from './ChapterRecord';
 import { DraftContext, contextTitle } from './DraftContext';
 import { AuthorPreferences, ParagraphCheck } from './AuthorPreferences';
 import { ManuscriptImport } from './ManuscriptImport';
+import { AddChapterDialog, ChapterList } from './ChapterList';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
@@ -162,10 +163,9 @@ export default function App() {
   const [workspaceTitle, setWorkspaceTitle] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
   const workspaceDialog = useRef<HTMLDialogElement>(null);
-  const [chapterTitle, setChapterTitle] = useState('');
-  const [openingNotes, setOpeningNotes] = useState('');
+  const [addPosition, setAddPosition] = useState<number | null>(null);
   const [showImport, setShowImport] = useState(false);
-  const [documentPath, setDocumentPath] = useState('');
+  const [showAuthorPreferences, setShowAuthorPreferences] = useState(false);
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
   const [chapter, setChapter] = useState<Chapter | null>(null);
@@ -302,7 +302,7 @@ export default function App() {
     const next = await api<Project>('/project', undefined, expectedId);
     if (next.workspace_id !== expectedId) throw new Error('The active workspace changed. Reload the workspace list.');
     if (project?.workspace_id !== next.workspace_id) {
-      setOpeningNotes('');
+      setAddPosition(null);
       setBibleSearch('');
       setOptions(previous => ({
         ...previous, operation: 'draft', instruction: '',
@@ -367,17 +367,16 @@ export default function App() {
     });
   }
 
-  function insertChapter() {
-    if (!project) return;
+  function insertChapter(title: string, notes: string) {
+    if (!project || addPosition === null) return;
     void perform('Inserting chapter…', async () => {
       const created = await api<{ chapter_id: string }>('/chapters', {
-        title: chapterTitle,
-        opening_notes: openingNotes,
-        position: project.chapters.findIndex(item => item.id === chapterId) + 1,
+        title,
+        opening_notes: notes,
+        position: addPosition,
         project_sha256: project.sha256,
       }, project.workspace_id);
-      setChapterTitle('');
-      setOpeningNotes('');
+      setAddPosition(null);
       await loadProject(project.workspace_id, created.chapter_id);
     });
   }
@@ -398,17 +397,18 @@ export default function App() {
       setProject(await api<Project>('/project', undefined, project.workspace_id));
       setPreview(null);
       setRecordPreview(null);
+      setShowAuthorPreferences(false);
       setNotice('Author preferences saved.');
     });
   }
 
-  function moveChapter(direction: number) {
+  function moveChapter(id: string, destination: number) {
     if (!project) return;
     const order = project.chapters.map(item => item.id);
-    const index = order.indexOf(chapterId);
-    const destination = index + direction;
-    if (index < 0 || destination < 0 || destination >= order.length) return;
-    [order[index], order[destination]] = [order[destination], order[index]];
+    const index = order.indexOf(id);
+    if (index < 0 || index === destination || destination < 0 || destination >= order.length) return;
+    order.splice(index, 1);
+    order.splice(destination, 0, id);
     void perform('Moving chapter…', async () => {
       await put('/project/order', { order, project_sha256: project.sha256 }, project.workspace_id);
       setPreview(null);
@@ -429,19 +429,6 @@ export default function App() {
       setProject(await api<Project>('/project', undefined, project.workspace_id));
       setPreview(null);
       setDraft(null);
-    });
-  }
-
-  function newDocument() {
-    if (!project) return;
-    void perform('Creating document…', async () => {
-      const created = await api<LibraryDocument>('/documents', { path: documentPath.trim() }, project.workspace_id);
-      setDocumentPath('');
-      setBibleEntry(null);
-      setFile(created);
-      setFileEdit(created.markdown);
-      setPreview(null);
-      await loadFiles(chapterId, project.workspace_id);
     });
   }
 
@@ -933,6 +920,10 @@ export default function App() {
   const visibleBibleEntries = bibleEntries.filter(entry => matchesBible(entry, bibleSearch));
   const currentFileEntry = files.find(entry => entry.path === file?.path)?.bible;
   const entryBeingEdited = !!editor || editingBible || fileEdit !== null || recordEdit !== null;
+  const workspaceFiles = files.filter(entry => entry.editable && !entry.bible);
+  const directivePaths = project
+    ? [...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
+    : [];
   const bibleAvailability = project?.chapters.find(item => item.id === bibleEntry?.available_after)?.title;
 
   return (
@@ -996,41 +987,18 @@ export default function App() {
         </main>
       ) : (
         <div className="workspace-layout">
+          {addPosition !== null && <AddChapterDialog after={project.chapters[addPosition - 1]?.title}
+            disabled={!!busy} error={error} onClose={() => setAddPosition(null)} onAdd={insertChapter} />}
+          {showAuthorPreferences && <AuthorPreferences preference={project.paragraph_rhythm} disabled={!!busy}
+            error={error} onClose={() => setShowAuthorPreferences(false)} onSave={saveAuthorPreferences} />}
           {showImport && <ManuscriptImport project={project} position={chapterPosition + 1}
             onClose={() => setShowImport(false)} onImported={loadImportedChapters} />}
           <aside className="chapters" aria-label="Chapter navigation">
             <h2>{project.title}</h2>
-            <nav aria-label="Chapters">
-              {project.chapters.map(item => (
-                <button key={item.id} aria-current={chapterId === item.id ? 'true' : undefined}
-                  disabled={!!busy || entryBeingEdited} onClick={() => void perform('Loading chapter…', () => loadChapter(item.id, project.workspace_id))}>
-                  <span>{item.title}</span>
-                  <small>{item.status}{item.canon_status === 'noncanonical' ? ' · noncanonical' : ''}
-                    {project.context_review_chapters.includes(item.id) ? ' · Review context' : ''}</small>
-                </button>
-              ))}
-            </nav>
-            <details className="optional">
-              <summary>Manage chapters</summary>
-              <form onSubmit={event => { event.preventDefault(); insertChapter(); }}>
-                <fieldset disabled={!!busy || entryBeingEdited}>
-                  <label htmlFor="new-chapter-title">Chapter title</label>
-                  <input id="new-chapter-title" required maxLength={240} value={chapterTitle}
-                    onChange={event => setChapterTitle(event.target.value)} />
-                  <label htmlFor="opening-notes">Opening notes (optional)</label>
-                  <textarea id="opening-notes" rows={3} value={openingNotes}
-                    onChange={event => setOpeningNotes(event.target.value)} />
-                  <button type="submit">Insert after selected chapter</button>
-                  <div className="actions">
-                    <button type="button" disabled={chapterPosition <= 0} onClick={() => moveChapter(-1)}>Move earlier</button>
-                    <button type="button" disabled={chapterPosition >= project.chapters.length - 1} onClick={() => moveChapter(1)}>Move later</button>
-                  </div>
-                </fieldset>
-              </form>
-              <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
-            </details>
-            <AuthorPreferences preference={project.paragraph_rhythm} disabled={!!busy || entryBeingEdited}
-              onSave={saveAuthorPreferences} />
+            <ChapterList project={project} selected={chapterId} disabled={!!busy || entryBeingEdited}
+              onSelect={id => void perform('Loading chapter…', () => loadChapter(id, project.workspace_id))}
+              onAdd={position => { setError(''); setAddPosition(position); }} onMove={moveChapter} />
+            <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
             <section className="story-bible" aria-labelledby="story-bible-title">
               <h3 id="story-bible-title">Story Bible</h3>
               <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => startBibleEntry()}>New entry</button>
@@ -1051,34 +1019,6 @@ export default function App() {
                 </nav>
               </>}
             </section>
-            <nav aria-label="Workspace files">
-              <FileGroups entries={files.filter(entry => entry.editable && !entry.bible)} render={entry => (
-                <button disabled={!!busy || entryBeingEdited}
-                  aria-current={file?.path === entry.path ? 'true' : undefined}
-                  onClick={() => openFile(entry.path)}>{entry.path}</button>
-              )} />
-            </nav>
-            <details className="optional">
-              <summary>New document</summary>
-              <form onSubmit={event => { event.preventDefault(); newDocument(); }}>
-                <fieldset disabled={!!busy || entryBeingEdited}>
-                  <label htmlFor="new-document-path">Workspace-relative Markdown path</label>
-                  <input id="new-document-path" required placeholder="directives/new-note.md"
-                    value={documentPath} onChange={event => setDocumentPath(event.target.value)} />
-                  <button type="submit">Create document</button>
-                </fieldset>
-              </form>
-            </details>
-            <details className="optional">
-              <summary>Shared writing directives</summary>
-              <fieldset disabled={!!busy || entryBeingEdited}>
-                {[...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
-                  .map(path => <label className="context-choice" key={path}>
-                    <input type="checkbox" checked={project.shared_directives.includes(path)}
-                      onChange={event => setDirective(path, event.target.checked)} />{path}
-                  </label>)}
-              </fieldset>
-            </details>
           </aside>
 
           <main className="writing">
@@ -1376,7 +1316,7 @@ export default function App() {
               <>
                 {showDraftingUpdate && (
                   <div className="notice">
-                    <p>Drafting now starts with your instruction. Existing outlines are in Workspace files. If this chapter has an outline, you can choose Use as instruction to review its text and saved constraints.</p>
+                    <p>Drafting now starts with your instruction. Find existing outlines under Advanced draft settings → Workspace files. If this chapter has an outline, you can choose Use as instruction to review its text and saved constraints.</p>
                     <button type="button" onClick={() => {
                       setShowDraftingUpdate(false);
                       try {
@@ -1432,10 +1372,15 @@ export default function App() {
                     ) : (
                       <button type="button" onClick={() => setShowOutlineInstruction(true)}>Use as instruction</button>
                     ))}
-                    <label htmlFor="words" className="target-words">Target words
-                      <input id="words" type="number" min="1" required value={options.target_words || ''}
-                        onChange={event => changeOption('target_words', Number(event.target.value))} />
-                    </label>
+                    <div className="draft-length">
+                      <label htmlFor="words" className="target-words">Target words
+                        <input id="words" type="number" min="1" required value={options.target_words || ''}
+                          onChange={event => changeOption('target_words', Number(event.target.value))} />
+                      </label>
+                      <button type="button" aria-haspopup="dialog" onClick={() => {
+                        setError(''); setShowAuthorPreferences(true);
+                      }}>Author preferences</button>
+                    </div>
                     <details className="optional">
                       <summary>Advanced draft settings</summary>
                       <label htmlFor="completion">Maximum output tokens</label>
@@ -1446,6 +1391,23 @@ export default function App() {
                       <label htmlFor="profile">Workspace-relative profile path</label>
                       <input id="profile" value={options.model_profile} placeholder="memory/model-profiles/…"
                         onChange={event => changeOption('model_profile', event.target.value)} />
+                      {directivePaths.length > 0 && <details className="optional">
+                        <summary>Shared writing directives</summary>
+                        <p className="hint">Checked directives are included when drafting, continuing, or revising any chapter in this novel.</p>
+                        {directivePaths.map(path => <label className="context-choice" key={path}>
+                          <input type="checkbox" checked={project.shared_directives.includes(path)}
+                            onChange={event => setDirective(path, event.target.checked)} />{path}
+                        </label>)}
+                      </details>}
+                      {workspaceFiles.length > 0 && <details className="optional">
+                        <summary>Workspace files</summary>
+                        <nav aria-label="Workspace files">
+                          <FileGroups entries={workspaceFiles} render={entry => (
+                            <button type="button" aria-current={file?.path === entry.path ? 'true' : undefined}
+                              onClick={() => openFile(entry.path)}>{entry.path}</button>
+                          )} />
+                        </nav>
+                      </details>}
                     </details>
                     <button type="submit" className="primary" disabled={catalogLoading || !options.instruction.trim()
                       || (options.operation === 'revise' && !selection)}>Preview request</button>

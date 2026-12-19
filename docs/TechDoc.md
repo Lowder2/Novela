@@ -353,7 +353,7 @@ The writing panel submits the effective reference list and hashes from the visib
 
 ### Author preferences and manuscript import
 
-Optional paragraph-rhythm checks use the workspace's `paragraph_rhythm` preference. Authors choose a minimum and maximum words per paragraph. Python counts prose in the current manuscript editor or candidate and reports outliers with original line numbers and excerpts. Headings, code fences, quotes, lists, tables and scene dividers are outside the prose check. Findings are advisory and do not change manuscripts, generation settings, or acceptance rules.
+Optional paragraph-rhythm checks use the workspace's `paragraph_rhythm` preference. The **Author preferences** dialog beside **Target words** in Draft settings lets authors enable checks and choose a minimum and maximum words per paragraph. Python counts prose in the current manuscript editor or candidate and reports outliers with original line numbers and excerpts. Headings, code fences, quotes, lists, tables and scene dividers are outside the prose check. Findings are advisory and do not change manuscripts, generation settings, or acceptance rules.
 
 **Import manuscript** accepts UTF-8 Markdown or plain text from a local file or pasting. Preview can split at level-one headings, level-two headings, or lines starting with Chapter, or treat the source as one chapter. The preview displays source line numbers and excerpts. The author selects a subset and the backend preserves its source order and exact section text. The original file stays untouched. Preview and import run locally and require no model calls.
 
@@ -364,6 +364,10 @@ Import requires matching project and preview digests. Selected sections enter as
 The writing view provides a workspace picker, chapter insertion and ordering, lock controls, full-text Markdown copying for manuscripts and candidates, a searchable Story Bible and a separate file browser for directives, memory and chapter documents. The context picker displays Story Bible titles and eligibility, with ordered path editing for missing or stale references. The generation panel shows the exact provider payload, ordered manifest and token budget. Candidate review shows status, elapsed time, word count, available usage and known cost estimates.
 
 The workspace layout groups the following controls.
+
+The sidebar chapter list scrolls independently. The Add chapter button above it inserts after the selected chapter, and the button at the bottom appends to the novel. Both open a dialog for the title and optional opening notes. Authors can move any chapter one position with its arrow buttons or drag its title to an insertion line. Both gestures submit the new order through the same validated project-order endpoint and keep the current manuscript open.
+
+The left sidebar groups chapter navigation and manuscript import with the Story Bible. Advanced draft settings on the right provides access to existing workspace Markdown files and shared writing directives when available. The general-purpose New document shortcut has been removed from the writing view.
 
 ```text
 +------------------+----------------------------+-------------------+
