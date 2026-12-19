@@ -14,6 +14,7 @@ from app.character_images import attach_image, image_bytes, list_images, remove_
 from app.generation import DraftGeneration, GenerationError
 from app.metadata import WorkspaceError
 from app.providers import CompletionResult, ModelInfo, ProviderError, TextDelta, TokenUsage
+from app.settings import CompletionLimits
 from app.workspace import Workspace
 from test_character_profiles import MIRA, profile_options
 from test_generation import MODEL, MockVenice
@@ -55,11 +56,12 @@ def observation(identifier, field, value, evidence, visibility="visible"):
     return {"field": field, "image_id": identifier, "value": value, "evidence": evidence, "visibility": visibility}
 
 
-def test_approved_image_batch_compare_adopt_and_later_text_only(workspace):
+@pytest.mark.parametrize("limits_enabled", [False, True])
+def test_approved_image_batch_compare_adopt_and_later_text_only(workspace, limits_enabled):
     save_profile(Workspace(workspace), EditProfile.model_validate(profile_options(workspace)))
     provider = MockVenice()
     provider.catalog = [catalog()]
-    service = DraftGeneration(workspace, provider)
+    service = DraftGeneration(workspace, provider, CompletionLimits(limits_enabled, 1500))
     front, original = attach(workspace)
     side, _ = attach(workspace, "green", "JPEG", "Side")
     assert provider.requests == [] and provider.catalog_reads == 0
@@ -77,6 +79,8 @@ def test_approved_image_batch_compare_adopt_and_later_text_only(workspace):
     options = VisualAnalysis(path=MIRA, model=MODEL, images=[side["id"], front["id"]], compare_fields=["hair"])
     view = service.character_analysis.prepare_visual(options)
     assert view["estimated_cost_usd"] is None and "unknown" in view["warning"]
+    assert view["max_cost_usd"] is None
+    assert view["max_completion_tokens"] == (1500 if limits_enabled else None)
     assert view["estimated_input_tokens"] < 1400
     assert view["images"] == [side, front] and view["structured"]
     assert "data:image" not in str(view) and "Black braid" in str(view) and "Family secret" not in str(view)
@@ -92,6 +96,11 @@ def test_approved_image_batch_compare_adopt_and_later_text_only(workspace):
     assert [row["value"] for row in result["proposals"]] == ["Possibly green", "Blue", ""]
     assert provider.catalog_reads == 2 and len(provider.requests) == 1
     payload = provider.requests[0].payload()
+    assert "max_tokens" not in payload
+    if limits_enabled:
+        assert payload["max_completion_tokens"] == view["request_preview"]["max_completion_tokens"] == 1500
+    else:
+        assert "max_completion_tokens" not in payload and "max_completion_tokens" not in view["request_preview"]
     assert payload["venice_parameters"]["include_venice_system_prompt"] is False
     assert payload["response_format"]["type"] == "json_schema"
     parts = payload["messages"][1]["content"]

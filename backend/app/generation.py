@@ -13,7 +13,7 @@ from threading import Event, Lock
 from uuid import uuid4
 
 from .chapter_records import (
-    INSTRUCTION, OUTPUT_TOKENS, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
+    INSTRUCTION, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
     body_digest, prose_word_count, read_summary, save_analysis,
 )
 from .continuity import ExcerptChoice, selected_excerpts
@@ -24,6 +24,7 @@ from .providers import (
     ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage,
     supports_response_schema,
 )
+from .settings import CompletionLimits
 from .workspace import DraftMode, Workspace, replace_file
 
 
@@ -111,6 +112,27 @@ def _estimated_cost(rates: dict[str, float] | None, usage: TokenUsage | None) ->
     ) / 1_000_000
 
 
+def _completion_budget(
+    input_tokens: int, limit: int | None, model: ModelInfo | None, *,
+    margin: int = 256, capacity_limit: int | None = None,
+) -> dict:
+    catalog_capacity = model.context_capacity if model else None
+    capacity = min((value for value in (capacity_limit, catalog_capacity) if value is not None), default=None)
+    total = input_tokens + (limit or 0) + margin
+    rates = model.pricing_usd_per_million if model else None
+    # Pricing the entire context window at the highest known token rate avoids
+    # understating the scenario when the prompt token estimate is off.
+    maximum = (catalog_capacity * max(rates.values()) / 1_000_000
+               if limit is None and catalog_capacity is not None and rates else None)
+    return {
+        "estimated_input_tokens": input_tokens, "reserved_completion_tokens": limit, "safety_margin": margin,
+        "estimated_total_tokens": total, "context_capacity": capacity,
+        "status": "unknown" if capacity is None else "exceeded" if total > capacity else "within",
+        "estimated_cost_usd": _estimated_cost(rates, TokenUsage(input_tokens, limit)) if limit is not None else None,
+        "max_cost_usd": maximum,
+    }
+
+
 def _candidate_checks(text: str, result: dict) -> dict:
     visible_words = prose_word_count(text)
     warnings = []
@@ -169,7 +191,9 @@ def merge_candidate(body: str, candidate: str, request: dict) -> str:
 class DraftGeneration:
     """A backend service bound to one explicitly opened workspace and provider."""
 
-    def __init__(self, root: Path | str, provider: OpenAIProvider) -> None:
+    def __init__(
+        self, root: Path | str, provider: OpenAIProvider, completion_limits: CompletionLimits = CompletionLimits(),
+    ) -> None:
         try:
             self._root = Path(root).resolve(strict=True)
         except (OSError, RuntimeError):
@@ -177,12 +201,20 @@ class DraftGeneration:
         if not self._root.is_dir():
             raise GenerationError("The workspace root must be a directory.")
         self._provider = provider
+        self.completion_limits = completion_limits
         self._pending: _PendingDraft | None = None
         self._catalog: list[ModelInfo] = []
         from .editorial import EditorialReview
         from .character_analysis import CharacterAnalysis
         self.editorial = EditorialReview(self)
         self.character_analysis = CharacterAnalysis(self)
+
+    def configure_completion_limits(self, limits: CompletionLimits) -> None:
+        if self.completion_limits != limits:
+            self.completion_limits = limits
+            self._pending = None
+            self.editorial.invalidate_preview()
+            self.character_analysis.pending = None
 
     def refresh_models(self) -> list[ModelInfo]:
         self._catalog = self._provider.list_models()
@@ -192,7 +224,7 @@ class DraftGeneration:
         self, chapter_id: str, *, model: str,
         instruction: str | None = None,
         target_words: int = 1000, model_profile: str | None = None,
-        max_completion_tokens: int = 2048, context_capacity: int | None = None,
+        max_completion_tokens: int | None = None, context_capacity: int | None = None,
         safety_margin: int = 256, retain_prompt: bool = False,
         operation: str = "draft", selection: tuple[int, int] | None = None,
         draft_mode: DraftMode | None = None,
@@ -208,32 +240,27 @@ class DraftGeneration:
             _require_direct_path(self._root)
             if type(retain_prompt) is not bool:
                 raise GenerationError("Prompt retention requires an explicit Boolean choice.")
+            limit = self.completion_limits.effective(max_completion_tokens)
+            catalog_model = next((item for item in self._catalog if item.id == model and item.offline is not True), None)
+            catalog_capacity = catalog_model.context_capacity if catalog_model else None
             preview = build_context(
                 self._root, chapter_id, model=model, instruction=instruction,
                 target_words=target_words, model_profile=model_profile,
-                max_completion_tokens=max_completion_tokens, safety_margin=safety_margin,
-                context_capacity=context_capacity, operation=operation, selection=selection,
+                max_completion_tokens=limit, safety_margin=safety_margin,
+                context_capacity=context_capacity if context_capacity is not None else catalog_capacity,
+                operation=operation, selection=selection,
                 manuscript_sha256=manuscript_sha256, draft_mode=draft_mode,
                 context_paths=context_paths, context_hashes=context_hashes, project_sha256=project_sha256,
                 continuity=continuity, profiles=profiles,
             )
             request = self._provider.prepare_completion(**preview["request_preview"])
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
-            total_tokens = input_tokens + max_completion_tokens + safety_margin
-            budget = preview["budget"]
-            budget.update(estimated_input_tokens=input_tokens, estimated_total_tokens=total_tokens)
-            catalog_model = next((item for item in self._catalog if item.id == model), None)
-            if catalog_model is not None:
-                budget["estimated_cost_usd"] = _estimated_cost(
-                    catalog_model.pricing_usd_per_million, TokenUsage(input_tokens, max_completion_tokens)
-                )
-            if context_capacity is not None and total_tokens > context_capacity:
-                if budget["status"] != "exceeded":
-                    preview["warnings"].append("The full request estimate exceeds the supplied capacity.")
-                budget["status"] = "exceeded"
+            budget = _completion_budget(input_tokens, limit, catalog_model, margin=safety_margin, capacity_limit=context_capacity)
+            if budget["status"] == "exceeded" and preview["budget"]["status"] != "exceeded":
+                preview["warnings"].append("The full request estimate exceeds the context capacity.")
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, tuple(preview["source_hashes"].items()),
-                total_tokens, context_capacity, retain_prompt, operation, preview["draft_mode"],
+                budget["estimated_total_tokens"], context_capacity, retain_prompt, operation, preview["draft_mode"],
                 preview.get("selection"), target_words, continuity=tuple(continuity or ()),
             )
             return preview | {
@@ -241,6 +268,7 @@ class DraftGeneration:
                 "provider_url": request.url,
                 "request_preview": request.payload(),
                 "retain_prompt": retain_prompt,
+                "budget": budget,
             }
 
     def prepare_chapter_record(
@@ -264,16 +292,16 @@ class DraftGeneration:
             model_info = next((item for item in self._catalog if item.id == model), None)
             structured = supports_response_schema(model_info)
             analysis_model = ExtendedAnalysis if propose_continuity else ChapterAnalysis
+            limit = self.completion_limits.effective(None)
             request = self._provider.prepare_completion(model, [
                 {"role": "system", "content": INSTRUCTION + (PROPOSAL_INSTRUCTION if propose_continuity else "")},
                 {"role": "user", "content": chapter.body},
-            ], OUTPUT_TOKENS, response_schema=analysis_model.model_json_schema() if structured else None)
+            ], limit, response_schema=analysis_model.model_json_schema() if structured else None)
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
-            margin = 256
-            total = input_tokens + OUTPUT_TOKENS + margin
-            capacity = model_info.context_capacity if model_info else None
+            budget = _completion_budget(input_tokens, limit, model_info)
             self._pending = _PendingDraft(
-                uuid4().hex, request, chapter_id, ((chapter.path, digest),), total, capacity,
+                uuid4().hex, request, chapter_id, ((chapter.path, digest),),
+                budget["estimated_total_tokens"], budget["context_capacity"],
                 False, "chapter_record", "quick", None, 0, summary.sha256 if summary else None,
                 propose_continuity=propose_continuity, structured_analysis=structured,
             )
@@ -281,15 +309,8 @@ class DraftGeneration:
                 "approval_id": self._pending.approval_id, "provider_url": request.url,
                 "request_preview": request.payload(),
                 "manifest": [{"path": chapter.path, "estimated_tokens": estimate_tokens(chapter.body)}],
-                "warnings": ["Model context capacity is unknown."] if capacity is None else [],
-                "budget": {
-                    "estimated_input_tokens": input_tokens, "reserved_completion_tokens": OUTPUT_TOKENS,
-                    "safety_margin": margin, "estimated_total_tokens": total, "context_capacity": capacity,
-                    "status": "unknown" if capacity is None else "exceeded" if total > capacity else "within",
-                    "estimated_cost_usd": _estimated_cost(
-                        model_info.pricing_usd_per_million, TokenUsage(input_tokens, OUTPUT_TOKENS)
-                    ) if model_info else None,
-                },
+                "warnings": ["Model context capacity is unknown."] if budget["status"] == "unknown" else [],
+                "budget": budget,
             }
 
     def run(self, approval_id: str) -> dict:
@@ -452,6 +473,8 @@ class DraftGeneration:
                                 ) if event.resolved_model in (None, model.id) else None,
                                 error=_provider_diagnostic(event.error) if event.error is not None else None,
                             )
+                            if record_run and event.finish_reason == "length" and not result["error"]:
+                                result["error"] = {"message": "The provider reached its output limit before completing the chapter record."}
                             break
                     else:
                         result.update(status="cancelled")

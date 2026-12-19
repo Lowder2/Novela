@@ -1,25 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage, streamApproval, type Chapter, type ChapterSummary, type Model } from './api';
+import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
 
 export type VisualImage = { id: string; name: string; label: string; mime: string; width: number; height: number;
   bytes: number; sha256: string; embedded_metadata: boolean };
 
 export type AnalysisPreview = { approval_id: string; provider_url: string; model: string; structured: boolean;
   warning?: string; images?: VisualImage[];
-  request_preview: object; max_completion_tokens: number; estimated_cost_usd: number | null; estimated_input_tokens: number };
+  request_preview: object; max_completion_tokens: number | null; estimated_cost_usd: number | null;
+  max_cost_usd: number | null; estimated_input_tokens: number };
 export type AnalysisResult<T> = { run_id: string; status: string; started_at?: string; proposals: T[]; estimated_cost_usd: number | null;
   usage?: Record<string, number | null>; error?: { message: string } | null };
 
-export function useProfileAnalysis<T>(workspaceId: string) {
+export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey: string) {
   const [models, setModels] = useState<Model[]>([]);
-  const [preview, setPreview] = useState<AnalysisPreview>();
+  const [prepared, setPrepared] = useState<{ value: AnalysisPreview; settingsKey: string }>();
   const [result, setResult] = useState<AnalysisResult<T>>();
   const [issue, setIssue] = useState('');
   const [busy, setBusy] = useState(false);
   const [runId, setRunId] = useState('');
   const controller = useRef<AbortController>(null);
+  const preview = prepared?.settingsKey === completionSettingsKey ? prepared.value : undefined;
 
   useEffect(() => () => controller.current?.abort(), [workspaceId]);
+  function setPreview(value: AnalysisPreview | undefined) {
+    setPrepared(value ? { value, settingsKey: completionSettingsKey } : undefined);
+  }
   async function act(task: () => Promise<void>) {
     setBusy(true); setIssue('');
     try { await task(); } catch (error) { setIssue(errorMessage(error)); }
@@ -65,8 +71,8 @@ export function AnalysisRequest({ value, sendLabel, onSend, onDiscard }: {
 }) {
   return <div className="notice">
     <p>{value.provider_url} · {value.model} · {value.structured ? 'JSON schema' : 'JSON instructions'}</p>
-    <p>Text estimate {value.estimated_input_tokens.toLocaleString()} tokens · Completion budget {value.max_completion_tokens.toLocaleString()}
-      {' · '}{value.estimated_cost_usd === null ? 'Estimated charge unknown' : 'Estimated charge $' + value.estimated_cost_usd.toFixed(6)}</p>
+    <p>Text estimate {value.estimated_input_tokens.toLocaleString()} tokens · {completionBudgetLabel(value.max_completion_tokens)}</p>
+    <p className="hint">{previewCostLabel(value.max_completion_tokens, value.estimated_cost_usd, value.max_cost_usd)}</p>
     <details className="optional" open><summary>Outgoing request</summary>
       <pre className="bible-source-text">{JSON.stringify(value.request_preview, null, 2)}</pre>
     </details>
@@ -78,10 +84,20 @@ export function AnalysisRequest({ value, sendLabel, onSend, onDiscard }: {
 export type TextProfileProposal = { field: string; value: string; evidence: string; scope: string; group: string;
   source: string; speaker: string };
 
-export function TextProfileAnalysis({ path, original, chapters, workspaceId, onUse }: {
-  path: string; original: string; chapters: ChapterSummary[]; workspaceId: string; onUse: (item: TextProfileProposal) => void;
+export function AnalysisUsage({ result }: { result: AnalysisResult<unknown> }) {
+  return <>
+    {result.usage?.prompt_tokens != null && <> · {result.usage.prompt_tokens.toLocaleString()} reported input tokens</>}
+    {result.usage?.completion_tokens != null && <> · {result.usage.completion_tokens.toLocaleString()} output tokens</>}
+    {result.usage?.reasoning_tokens != null && <> ({result.usage.reasoning_tokens.toLocaleString()} reasoning)</>}
+    {result.estimated_cost_usd != null && <> · Estimated USD {result.estimated_cost_usd.toFixed(8)}</>}
+  </>;
+}
+
+export function TextProfileAnalysis({ path, original, chapters, workspaceId, completionSettingsKey, onUse }: {
+  path: string; original: string; chapters: ChapterSummary[]; workspaceId: string; completionSettingsKey: string;
+  onUse: (item: TextProfileProposal) => void;
 }) {
-  const analysis = useProfileAnalysis<TextProfileProposal>(workspaceId);
+  const analysis = useProfileAnalysis<TextProfileProposal>(workspaceId, completionSettingsKey);
   const [model, setModel] = useState('');
   const [chapter, setChapter] = useState('');
   const [source, setSource] = useState(original);
@@ -135,7 +151,7 @@ export function TextProfileAnalysis({ path, original, chapters, workspaceId, onU
     </fieldset>
     {analysis.runId && <button onClick={() => void analysis.cancel()}>Stop profile analysis</button>}
     {analysis.result && <>
-      <p role="status">{analysis.result.status} {analysis.result.error?.message}</p>
+      <p role="status">{analysis.result.status} {analysis.result.error?.message}<AnalysisUsage result={analysis.result} /></p>
       {analysis.result.proposals.map((item, index) => <div className="notice" key={index}>
         <p>{item.field} · {item.scope.replaceAll('_', ' ')} · {item.speaker || item.source}</p>
         <p>{item.value}</p><blockquote>{item.evidence}</blockquote>

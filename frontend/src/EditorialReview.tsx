@@ -3,6 +3,8 @@ import { api, errorMessage, put, streamApproval, streamDraft, type Chapter, type
 import type { ContinuityChoice } from './Continuity';
 import type { ProfileChoice, ProfileContext } from './api';
 import { ProfileContextChoices } from './CharacterProfile';
+import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
+import type { CompletionSettings } from './api';
 
 const passes = [
   ['dialogue', 'Dialogue and personality', 'Check character voice, dialogue, and behavioral consistency.'],
@@ -16,6 +18,7 @@ type Decision = 'open' | 'dismissed' | 'manual' | 'selected';
 type Preferences = {
   shared: string; enabled: Pass[]; overrides: Partial<Record<Pass, string>>;
   sharedStructured: boolean; structured: Partial<Record<Pass, boolean>>;
+  sharedLimit: string; limits: Partial<Record<Pass, string>>;
 };
 type Evidence = { context_paths: string[]; continuity: ContinuityChoice[]; profiles?: ProfileChoice[] };
 type Finding = {
@@ -26,7 +29,7 @@ type ReviewPass = {
   kind: Pass; status: string; findings: Finding[]; limited?: boolean;
   requested_model: string; resolved_model?: string; estimated_cost_usd?: number | null;
   usage?: Record<string, number | null>; error?: { message: string };
-  settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number; structured: boolean };
+  settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number | null; structured: boolean };
 };
 type Source = { chapter_id: string; body: string; candidate_id: string | null; creative_model: string | null;
   manuscript_sha256: string; project_sha256: string; source_body_sha256: string };
@@ -35,24 +38,26 @@ type Batch = {
   started_at: string; retryable_passes: Pass[]; stale: boolean; revision_ready: boolean; retry_of: string | null; error?: { message: string };
 };
 type BatchPreview = {
-  approval_id: string; estimated_cost_usd: number | null; unpriced_passes: Pass[];
+  approval_id: string; estimated_cost_usd: number | null; max_cost_usd: number | null; unpriced_passes: Pass[];
   passes: { kind: Pass; model: string; provider_url: string; sources: string[]; request_preview: object; estimated_input_tokens: number;
-    estimated_total_tokens: number; max_completion_tokens: number; context_capacity: number | null;
-    budget_status: string; estimated_cost_usd: number | null }[];
+    estimated_total_tokens: number; max_completion_tokens: number | null; context_capacity: number | null;
+    budget_status: string; estimated_cost_usd: number | null; max_cost_usd: number | null }[];
 };
 type ReplacementPreview = {
   sources: string[];
   approval_id: string; request_preview: object; selected: string; budget: {
-    estimated_input_tokens: number; reserved_completion_tokens: number; estimated_cost_usd: number | null; status: string;
+    estimated_input_tokens: number; reserved_completion_tokens: number | null; estimated_cost_usd: number | null;
+    max_cost_usd: number | null; status: string;
   };
 };
 type EvidenceFile = { path: string; label: string; profile_context?: ProfileContext };
 
 const defaults: Preferences = {
   shared: '', enabled: ['dialogue', 'continuity', 'sequencing'], overrides: {}, sharedStructured: false, structured: {},
+  sharedLimit: '', limits: {},
 };
 const noEvidence: Evidence = { context_paths: [], continuity: [] };
-const defaultCompletionCeiling = '1600';
+const validOverride = (value: number) => Number.isInteger(value) && value >= 128 && value <= 12000;
 const money = (value?: number | null) => value == null ? 'Unpriced' : '$' + value.toFixed(6);
 const labelFor = (kind: string) => passes.find(([value]) => value === kind)?.[1] ?? kind;
 const evidenceCount = (value: Evidence = noEvidence) => value.context_paths.length + value.continuity.length;
@@ -92,10 +97,12 @@ function EvidenceChoices({ files, continuity, value, onChange }: {
 }
 
 export function EditorialReview({ chapter, chapterId, workspaceId, projectId, projectHash, candidateId, models, catalogVersion,
+  completionSettings,
   catalogLoading, catalogError, files, continuity,
   busy, unsaved, retainPrompt, onRefreshModels, onAction, onClose, onSaved, onManualEdit, renderProse, renderCandidateStatus, onCopyCandidate }: {
   chapter: Chapter; chapterId: string; workspaceId: string; projectId: string; projectHash: string; candidateId: string | null;
   models: Model[]; catalogVersion: number; catalogLoading: boolean; catalogError: string;
+  completionSettings: CompletionSettings;
   files: EvidenceFile[]; continuity: ContinuityChoice[]; busy: boolean; unsaved: boolean; retainPrompt: boolean;
   onRefreshModels: () => void; onAction: (label: string, action: () => Promise<void>) => void;
   onClose: () => void; onSaved: () => Promise<void>; onManualEdit: (span: [number, number] | null) => void;
@@ -113,8 +120,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   } | null>(null);
   const [evidence, setEvidence] = useState<Partial<Record<Pass, Evidence>>>({});
   const [evidencePass, setEvidencePass] = useState<Pass | null>(null);
-  const [sharedLimit, setSharedLimit] = useState(defaultCompletionCeiling);
-  const [limits, setLimits] = useState<Partial<Record<Pass, string>>>({});
+  const { completion_limits_enabled: limitsEnabled, default_completion_tokens: defaultCeiling } = completionSettings;
   const [showKeep, setShowKeep] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
   const [error, setError] = useState('');
@@ -136,7 +142,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const available = models.filter(model => model.offline !== true);
   const sharedModel = prefs.shared.trim();
   const modelFor = (kind: Pass) => prefs.overrides[kind] || sharedModel;
-  const limitFor = (kind: Pass) => Number(limits[kind] || sharedLimit);
+  const limitOverrideFor = (kind: Pass) => prefs.limits[kind] || prefs.sharedLimit;
   const supportsStructured = (model: string) => !!available.find(item => item.id === model)?.review_capabilities?.structured;
   const selectedPass = evidencePass ?? prefs.enabled[0] ?? passes[0][0];
   const source = loadedSource?.chapter_id === chapterId && loadedSource.candidate_id === candidateId &&
@@ -188,6 +194,11 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     if (preview) previewHeading.current?.focus();
   }, [preview]);
 
+  useEffect(() => {
+    setPrepared(null);
+    setReplacementPreview(null);
+  }, [limitsEnabled, defaultCeiling]);
+
   function updatePrefs(value: Preferences) {
     setPrefs(value);
     setPrepared(null);
@@ -221,7 +232,9 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           return { kind, context_paths, continuity, profiles, model, max_completion_tokens, structured };
         }
         const model = previous?.requested_model || modelFor(kind);
-        return { kind, model, ...(evidence[kind] ?? noEvidence), max_completion_tokens: limitFor(kind),
+        const override = Number(limitOverrideFor(kind));
+        return { kind, model, ...(evidence[kind] ?? noEvidence),
+          max_completion_tokens: validOverride(override) ? override : undefined,
           structured: supportsStructured(model) && (prefs.structured[kind] ?? prefs.sharedStructured) };
       });
       const result = await api<BatchPreview>('/reviews/preview', {
@@ -328,7 +341,8 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     }
   }
   const pending = working || busy;
-  const validLimits = prefs.enabled.every(kind => Number.isInteger(limitFor(kind)) && limitFor(kind) >= 128 && limitFor(kind) <= 12000);
+  const validLimits = !limitsEnabled || prefs.enabled.every(kind => !limitOverrideFor(kind) || validOverride(Number(limitOverrideFor(kind))));
+  const previewLimit = preview?.passes[0]?.max_completion_tokens ?? null;
   const missingModel = prefs.enabled.some(kind => !available.some(model => model.id === modelFor(kind)));
   const modelOptions = available.map(model => <option key={model.id} value={model.id}>{model.id}</option>);
   const unavailableOption = (model?: string) => model && !available.some(item => item.id === model)
@@ -447,15 +461,16 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       <details className="review-disclosure review-advanced">
         <summary>Advanced settings</summary>
         <div className="review-shared-settings">
-          <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000} value={sharedLimit}
-            onChange={e => { setSharedLimit(e.target.value); setPrepared(null); }} /></label>
+          {limitsEnabled && <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000}
+            value={prefs.sharedLimit} placeholder={String(defaultCeiling)}
+            onChange={e => updatePrefs({ ...prefs, sharedLimit: e.target.value })} /></label>}
           <label className="context-choice"><input type="checkbox" checked={prefs.sharedStructured}
             disabled={!passes.some(([kind]) => supportsStructured(modelFor(kind)))}
             onChange={e => updatePrefs({ ...prefs, sharedStructured: e.target.checked })} />
             Use structured output where supported</label>
         </div>
         <div className="review-header">
-          <p className="hint">Leave a pass completion ceiling blank to use the shared ceiling.</p>
+          {limitsEnabled && <p className="hint">A blank ceiling uses the shared review ceiling or the global default.</p>}
           <button type="button" disabled={!passes.some(([kind]) => prefs.overrides[kind])}
             onClick={() => updatePrefs({ ...prefs, overrides: {} })}>Use shared model for all</button>
         </div>
@@ -473,8 +488,9 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
                   {modelOptions}
                 </select>
               </div>
-              <label>Completion ceiling <input type="number" min={128} max={12000} value={limits[kind] ?? ''} placeholder={sharedLimit}
-                onChange={e => { setLimits({ ...limits, [kind]: e.target.value }); setPrepared(null); }} /></label>
+              {limitsEnabled && <label>Completion ceiling <input type="number" min={128} max={12000}
+                value={prefs.limits[kind] ?? ''} placeholder={prefs.sharedLimit || String(defaultCeiling)}
+                onChange={e => updatePrefs({ ...prefs, limits: { ...prefs.limits, [kind]: e.target.value } })} /></label>}
               <div>
                 <label htmlFor={`review-structured-${kind}`}>Structured output</label>
                 <select id={`review-structured-${kind}`} disabled={!canStructure}
@@ -498,14 +514,16 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       </button>
       {preview && <section className="review-batch-preview" aria-labelledby="review-preview-heading">
         <h3 id="review-preview-heading" ref={previewHeading} tabIndex={-1}>Review preview</h3>
-        <p><strong>Total estimated cost · {money(preview.estimated_cost_usd)}</strong> · {preview.passes.length}{' '}
+        {previewLimit === null && <p>{completionBudgetLabel(null)}</p>}
+        <p><strong>{previewCostLabel(previewLimit, preview.estimated_cost_usd, preview.max_cost_usd)}</strong> · {preview.passes.length}{' '}
           {preview.passes.length === 1 ? 'request' : 'requests'}</p>
         {!!preview.unpriced_passes.length && <p className="hint">Unpriced passes · {preview.unpriced_passes.map(labelFor).join(', ')}</p>}
         {preview.passes.map(pass => <section key={pass.kind} className="review-request">
           <h4>{labelFor(pass.kind)}</h4>
-          <p>{pass.model} · Estimated cost {money(pass.estimated_cost_usd)}</p>
+          <p>{pass.model} · {previewCostLabel(pass.max_completion_tokens, pass.estimated_cost_usd, pass.max_cost_usd)}</p>
           <p className="hint">{pass.estimated_input_tokens.toLocaleString()} estimated input tokens ·
-            {' '}{pass.max_completion_tokens.toLocaleString()} completion ceiling · {pass.estimated_total_tokens.toLocaleString()} with margin
+            {pass.max_completion_tokens !== null && <> {' '}{completionBudgetLabel(pass.max_completion_tokens)} ·</>}
+            {' '}{pass.estimated_total_tokens.toLocaleString()} with margin
             {pass.context_capacity ? ' / ' + pass.context_capacity.toLocaleString() + ' capacity' : ' · capacity unknown'}</p>
           {pass.budget_status === 'exceeded' && <p className="notice">This request exceeds model capacity. Adjust evidence, completion ceiling, or model.</p>}
           {pass.budget_status === 'unknown' && <p className="notice">This model is unavailable or lacks a known context capacity. Refresh the catalog or choose an available model.</p>}
@@ -590,9 +608,11 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           </details>
           <button disabled={!samePassage || !revisionModel} onClick={prepareRevision}>Preview replacement request</button>
           {replacementPreview && <details open className="optional">
-            <summary>Replacement request · {money(replacementPreview.budget.estimated_cost_usd)}</summary>
+            <summary>Replacement request</summary>
             <p>{replacementPreview.budget.estimated_input_tokens} estimated input tokens ·
-              {' '}{replacementPreview.budget.reserved_completion_tokens} completion ceiling</p>
+              {' '}{completionBudgetLabel(replacementPreview.budget.reserved_completion_tokens)}</p>
+            <p className="hint">{previewCostLabel(replacementPreview.budget.reserved_completion_tokens,
+              replacementPreview.budget.estimated_cost_usd, replacementPreview.budget.max_cost_usd)}</p>
             {replacementPreview.sources.length > 0 && (
               <ul className="sources">{replacementPreview.sources.map((path, index) => (
                 <li key={path + ':' + index}>{path}</li>

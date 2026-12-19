@@ -4,6 +4,7 @@ import json
 import os
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock
@@ -35,7 +36,7 @@ from .generation import DraftGeneration, GenerationError
 from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
-from .settings import REPO_ROOT, WORKSPACE_HOME, LocalSettings, validate_workspace_home
+from .settings import MAX_COMPLETION_SETTING, REPO_ROOT, WORKSPACE_HOME, CompletionLimits, LocalSettings, validate_workspace_home
 from .venice import VeniceProvider
 from .workspace import DraftMode, Workspace, create_workspace, replace_file
 
@@ -49,6 +50,8 @@ class SaveSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     workspace_home: str = Field(max_length=4096)
     venice_api_key: SecretStr | None = Field(default=None, max_length=2048)
+    completion_limits_enabled: bool | None = None
+    default_completion_tokens: int | None = Field(default=None, ge=1, le=MAX_COMPLETION_SETTING)
 
 
 class PreviewDraft(BaseModel):
@@ -58,7 +61,7 @@ class PreviewDraft(BaseModel):
     instruction: str | None = None
     target_words: int = Field(default=1000, gt=0)
     model_profile: str | None = None
-    max_completion_tokens: int = Field(default=2048, gt=0)
+    max_completion_tokens: int | None = Field(default=None, gt=0)
     context_capacity: int | None = Field(default=None, gt=0)
     safety_margin: int = Field(default=256, ge=0)
     retain_prompt: bool = False
@@ -340,6 +343,12 @@ def create_app(
     active_service: DraftGeneration | None = None
     active_response: _DraftResponse | None = None
 
+    def completion_limits() -> CompletionLimits:
+        return settings.completion_limits if settings else CompletionLimits()
+
+    def generation_for(root: Path) -> DraftGeneration:
+        return DraftGeneration(root, provider, completion_limits())
+
     def discover(folder: Path | None) -> tuple[dict[str, Path], dict[str, str]]:
         available = dict(explicit_workspaces)
         names = {}
@@ -369,7 +378,8 @@ def create_app(
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, error: RequestValidationError):
         if request.url.path == "/api/settings":
-            return JSONResponse({"detail": "Enter a valid workspace folder and Venice API key."}, status_code=422)
+            return JSONResponse({"detail": "Check the workspace folder, Venice API key, and default completion ceiling."},
+                                status_code=422)
         if request.url.path.startswith(("/api/character-images", "/api/character-analysis", "/api/bible-import")):
             return JSONResponse({"detail": [{"loc": item["loc"], "msg": item["msg"]} for item in error.errors()]},
                                 status_code=422)
@@ -434,6 +444,7 @@ def create_app(
             "last_workspace_id": recent,
             "can_create": home is not None,
             "workspaces": [{"id": key, "name": workspace_names.get(key, path.name)} for key, path in available.items()],
+            **asdict(completion_limits()),
         }
 
     @app.get("/api/workspaces")
@@ -459,16 +470,20 @@ def create_app(
             local_settings = require_settings()
             folder = validate_workspace_home(options.workspace_home.strip())
             key = options.venice_api_key.get_secret_value() if options.venice_api_key is not None else None
+            changes = options.model_dump(exclude={"workspace_home", "venice_api_key"}, exclude_none=True)
+            limits = replace(local_settings.completion_limits, **changes) if changes else None
             try:
                 available, names = discover(folder) if folder != home else (workspaces, workspace_names)
-                local_settings.save(folder, key)
+                local_settings.save(folder, key, limits)
             except (OSError, UnicodeError):
                 raise HTTPException(422, "Could not read the workspace folder or save the local .env file.") from None
             if active_id is not None:
                 if available.get(active_id) != workspaces[active_id] or not workspaces[active_id].is_dir():
                     active_id, active_service = None, None
                 elif key is not None:
-                    active_service = DraftGeneration(workspaces[active_id], provider)
+                    active_service = generation_for(workspaces[active_id])
+                elif active_service is not None:
+                    active_service.configure_completion_limits(local_settings.completion_limits)
             home, workspaces, workspace_names = folder, available, names
             return workspace_listing()
 
@@ -482,7 +497,7 @@ def create_app(
                 raise HTTPException(404, "Workspace is not configured.")
             project = load_workspace(root)
             if selection.workspace_id != active_id:
-                service = DraftGeneration(root, provider)
+                service = generation_for(root)
                 service.recover_interrupted()
                 active_id, active_service = selection.workspace_id, service
             if settings:
@@ -500,7 +515,7 @@ def create_app(
                 raise WorkspaceError("The configured workspace directory was redirected.")
             home.mkdir(parents=True, exist_ok=True)
             root = create_workspace(home, options.title)
-            active_service = DraftGeneration(root, provider)
+            active_service = generation_for(root)
             workspaces[root.name] = root
             workspace_names[root.name] = options.title.strip()
             active_id = root.name
@@ -645,7 +660,7 @@ def create_app(
                 raise HTTPException(409, "The manuscript changed. Reload the chapter before deleting.")
             next_id = workspace.remove_chapter(chapter_id)
             # Discard pending approvals that could still target the removed chapter.
-            active_service = DraftGeneration(workspace.root, provider)
+            active_service = generation_for(workspace.root)
             return {"chapter_id": next_id}
 
     @app.put("/api/chapters/{chapter_id}")

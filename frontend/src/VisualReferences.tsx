@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
 import { encodeFile } from './BibleImport';
-import { AnalysisRequest, useProfileAnalysis, type AnalysisResult, type VisualImage } from './ProfileAnalysis';
+import { AnalysisRequest, AnalysisUsage, useProfileAnalysis, type AnalysisResult, type VisualImage } from './ProfileAnalysis';
 import type { Profile, ProfileDetails } from './CharacterProfile';
 
 type Action = 'keep' | 'proposed' | 'variant' | 'edit' | 'dismiss';
@@ -28,11 +28,11 @@ function Thumbnail({ path, image, workspaceId }: { path: string; image: VisualIm
   </figure>;
 }
 
-export function VisualReferences({ path, workspaceId, profile, canAdopt, onAdopt }: {
-  path: string; workspaceId: string; profile: Profile | null; canAdopt: boolean;
+export function VisualReferences({ path, workspaceId, completionSettingsKey, profile, canAdopt, onAdopt }: {
+  path: string; workspaceId: string; completionSettingsKey: string; profile: Profile | null; canAdopt: boolean;
   onAdopt: (details: ProfileDetails) => Promise<void>;
 }) {
-  const analysis = useProfileAnalysis<Observation>(workspaceId);
+  const analysis = useProfileAnalysis<Observation>(workspaceId, completionSettingsKey);
   const [images, setImages] = useState<VisualImage[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [fields, setFields] = useState<string[]>([]);
@@ -162,10 +162,7 @@ export function VisualReferences({ path, workspaceId, profile, canAdopt, onAdopt
     </select></label>}
     {run && <section className="optional">
       <h3>Compare observations</h3>
-      <p role="status">{run.status} {run.error?.message}
-        {run.usage?.prompt_tokens != null && ' · ' + run.usage.prompt_tokens + ' reported input tokens'}
-        {run.usage?.completion_tokens != null && ' · ' + run.usage.completion_tokens + ' output tokens'}
-        {run.estimated_cost_usd != null && ' · estimated $' + run.estimated_cost_usd.toFixed(6)}</p>
+      <p role="status">{run.status} {run.error?.message}<AnalysisUsage result={run} /></p>
       <fieldset disabled={analysis.busy}>
         {run.proposals.map((item, index) => {
           const choice = decisions[index];

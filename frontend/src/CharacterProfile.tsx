@@ -43,8 +43,8 @@ export function ProfileContextChoices({ file, choice, onChange }: {
   </details>;
 }
 
-export function CharacterProfile({ entry, workspaceId, chapters, onSave }: {
-  entry: BibleEntry; workspaceId: string; chapters: ChapterSummary[]; onSave: () => Promise<void>;
+export function CharacterProfile({ entry, workspaceId, completionSettingsKey, chapters, onSave }: {
+  entry: BibleEntry; workspaceId: string; completionSettingsKey: string; chapters: ChapterSummary[]; onSave: () => Promise<void>;
 }) {
   const [details, setDetails] = useState<ProfileDetails>();
   const [profile, setProfile] = useState<Profile>(empty);
@@ -220,6 +220,7 @@ export function CharacterProfile({ entry, workspaceId, chapters, onSave }: {
       {tab === 'Original' && <>
         <pre className="bible-source-text">{details.original}</pre>
         <TextProfileAnalysis path={entry.path} original={details.original} chapters={chapters} workspaceId={workspaceId}
+          completionSettingsKey={completionSettingsKey}
           onUse={item => add(item.group, item.field, item.value, isPersonality(item.group) ? 'personality' : 'appearance', item)} />
         {(details.suggestions ?? []).map(suggestion => <details className="optional" key={suggestion.start}>
           <summary>{suggestion.group} · {suggestion.label}</summary>
@@ -235,7 +236,7 @@ export function CharacterProfile({ entry, workspaceId, chapters, onSave }: {
       <div className="actions"><button className="primary" disabled={!dirty && !approve} onClick={() => void save()}>
         {details.profile ? 'Save profile' : 'Convert and save profile'}</button></div>
     </fieldset>
-    <VisualReferences path={entry.path} workspaceId={workspaceId} profile={details.profile}
+    <VisualReferences path={entry.path} workspaceId={workspaceId} completionSettingsKey={completionSettingsKey} profile={details.profile}
       canAdopt={!!details.profile && !dirty && !busy} onAdopt={async result => { receive(result); await onSave(); }} />
   </section>;
 }

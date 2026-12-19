@@ -210,6 +210,8 @@ def test_workspace_to_accepted_draft_through_http(api, workspace):
         "last_workspace_id": None,
         "can_create": False,
         "workspaces": [{"id": "1", "name": "novel"}, {"id": "2", "name": "other-novel"}],
+        "completion_limits_enabled": False,
+        "default_completion_tokens": 2048,
     }
     assert headers["Cache-Control"] == "no-store"
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
@@ -1077,6 +1079,71 @@ def test_last_workspace_survives_restart_and_root_reordering(workspace, tmp_path
         assert request(port, "/api/workspaces")[1]["last_workspace_id"] is None
 
 
+def test_completion_setting_persists_and_invalidates_pending_approvals(workspace, tmp_path, monkeypatch):
+    for name in ("NOVELA_COMPLETION_LIMITS_ENABLED", "NOVELA_DEFAULT_COMPLETION_TOKENS"):
+        monkeypatch.delenv(name, raising=False)
+    provider = MockVenice()
+    settings_dir = tmp_path / "configuration"
+    settings_dir.mkdir()
+    home = str(tmp_path / "fictional-workspaces")
+    headers = {"X-Novela-Workspace": "1"}
+    draft_options = {"chapter_id": "arrival", "model": MODEL}
+    ws = Workspace(workspace)
+    chapter = ws.chapters["arrival"]
+    reviews_options = {"chapter_id": "arrival", "manuscript_sha256": chapter.sha256,
+                       "project_sha256": ws.project.sha256, "passes": [{"kind": "dialogue", "model": MODEL}]}
+    source = "bible/characters/mira.md"
+    analysis_options = {"path": source, "model": MODEL, "start": 0, "end": len(ws.read(source).body.replace("\r\n", "\n"))}
+
+    def preview_request(port, path, options):
+        status, prepared, _ = request(port, path, options, headers=headers)
+        assert status == 200, prepared
+        return prepared
+
+    with serve(create_app([workspace], provider=provider, settings_dir=settings_dir)) as port:
+        request(port, "/api/workspaces", {"workspace_id": "1"})
+        request(port, "/api/models/refresh", {}, headers=headers)
+        initial = request(port, "/api/settings")[1]
+        assert initial["completion_limits_enabled"] is False and initial["default_completion_tokens"] == 2048
+        draft = preview_request(port, "/api/context/preview", draft_options | {"max_completion_tokens": 655})
+        assert {"max_completion_tokens", "max_tokens"}.isdisjoint(draft["request_preview"])
+        reviews = preview_request(port, "/api/reviews/preview", reviews_options)
+        analysis = preview_request(port, "/api/character-analysis/text/preview", analysis_options)
+        update = {"workspace_home": home, "completion_limits_enabled": True, "default_completion_tokens": 1725}
+        assert request(port, "/api/settings", update | {"default_completion_tokens": 0}, method="PUT")[0] == 422
+        status, state, _ = request(port, "/api/settings", update, method="PUT")
+        assert status == 200 and state["completion_limits_enabled"] is True
+        for path, old in [("/api/generations", draft), ("/api/reviews", reviews), ("/api/character-analysis", analysis)]:
+            status, events, _ = request(port, path, {"approval_id": old["approval_id"]}, headers=headers)
+            assert status == 200 and stream_events(events)[0][0] == "error"
+        enabled = preview_request(port, "/api/context/preview", draft_options)
+        assert enabled["request_preview"]["max_completion_tokens"] == 1725
+        assert request(port, "/api/settings", {"workspace_home": home, "default_completion_tokens": 1800},
+                       method="PUT")[0] == 200
+        status, events, _ = request(port, "/api/generations", {"approval_id": enabled["approval_id"]}, headers=headers)
+        assert status == 200 and stream_events(events)[0][0] == "error"
+
+    with serve(create_app([workspace], provider=provider, settings_dir=settings_dir)) as port:
+        request(port, "/api/workspaces", {"workspace_id": "1"})
+        assert request(port, "/api/settings")[1]["completion_limits_enabled"] is True
+        enabled = preview_request(port, "/api/context/preview", draft_options)
+        assert enabled["request_preview"]["max_completion_tokens"] == 1800
+        assert request(port, "/api/settings", {"workspace_home": home, "completion_limits_enabled": False},
+                       method="PUT")[0] == 200
+        status, events, _ = request(port, "/api/generations", {"approval_id": enabled["approval_id"]}, headers=headers)
+        assert status == 200 and stream_events(events)[0][0] == "error"
+
+    with serve(create_app([workspace], provider=provider, settings_dir=settings_dir)) as port:
+        request(port, "/api/workspaces", {"workspace_id": "1"})
+        restored = request(port, "/api/settings")[1]
+        assert restored["completion_limits_enabled"] is False and restored["default_completion_tokens"] == 1800
+        assert request(port, "/api/settings", {"workspace_home": home, "completion_limits_enabled": True},
+                       method="PUT")[0] == 200
+        enabled = preview_request(port, "/api/context/preview", draft_options)
+        assert enabled["request_preview"]["max_completion_tokens"] == 1800
+    assert provider.requests == []
+
+
 def test_settings_save_apply_and_keep_api_key_write_only(tmp_path, monkeypatch):
     from app import providers
     from app.settings import LocalSettings
@@ -1092,6 +1159,8 @@ def test_settings_save_apply_and_keep_api_key_write_only(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: mock_user)
     monkeypatch.delenv("NOVELA_WORKSPACE_HOME", raising=False)
     monkeypatch.delenv("VENICE_API_KEY", raising=False)
+    monkeypatch.delenv("NOVELA_COMPLETION_LIMITS_ENABLED", raising=False)
+    monkeypatch.delenv("NOVELA_DEFAULT_COMPLETION_TOKENS", raising=False)
     dot_env = tmp_path / ".env"
     untouched = b"# Fictional test configuration\r\nexport OTHER_SETTING='other value'\r\n"
     dot_env.write_bytes(untouched)
@@ -1106,6 +1175,8 @@ def test_settings_save_apply_and_keep_api_key_write_only(tmp_path, monkeypatch):
             "workspace_home": str(default_home),
             "default_workspace_home": str(default_home),
             "venice_api_key_configured": False,
+            "completion_limits_enabled": False,
+            "default_completion_tokens": 2048,
         }
         assert not default_home.exists()
         changes = {"workspace_home": str(new_home), "venice_api_key": fictional_key}

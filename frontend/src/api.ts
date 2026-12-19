@@ -1,4 +1,9 @@
-export type WorkspaceList = {
+export type CompletionSettings = {
+  completion_limits_enabled: boolean;
+  default_completion_tokens: number;
+};
+
+export type WorkspaceList = CompletionSettings & {
   can_create: boolean;
   active_workspace_id: string | null;
   last_workspace_id: string | null;
@@ -62,7 +67,7 @@ export type DraftOptions = {
   model: string;
   instruction: string;
   target_words: number;
-  max_completion_tokens: number;
+  max_completion_tokens?: number;
   model_profile: string;
 };
 
@@ -74,12 +79,13 @@ export type Preview = {
   warnings: string[];
   budget: {
     estimated_input_tokens: number;
-    reserved_completion_tokens: number;
+    reserved_completion_tokens: number | null;
     safety_margin: number;
     estimated_total_tokens: number;
     context_capacity: number | null;
     status: string;
     estimated_cost_usd?: number | null;
+    max_cost_usd: number | null;
   };
 };
 

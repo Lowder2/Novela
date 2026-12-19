@@ -25,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     preview.add_argument("--model-profile")
     preview.add_argument("--model", help="Explicit model ID; required with --provider, never queried by preview")
     preview.add_argument("--provider", choices=("venice",), help="Show the provider's exact streaming request body offline")
-    preview.add_argument("--max-completion-tokens", type=int, default=2048)
+    preview.add_argument("--max-completion-tokens", type=int, help="Explicit output ceiling for this offline preview")
     preview.add_argument("--context-capacity", type=int, help="Author-supplied model capacity; not queried")
     preview.add_argument("--safety-margin", type=int, default=256)
     context = preview.add_mutually_exclusive_group()

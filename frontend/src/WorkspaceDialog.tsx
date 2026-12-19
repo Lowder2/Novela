@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, errorMessage } from './api';
+import { api, errorMessage, type CompletionSettings } from './api';
 
-type LocalSettings = {
+type LocalSettings = CompletionSettings & {
   workspace_home: string;
   default_workspace_home: string;
   venice_api_key_configured: boolean;
 };
 
-export type SettingsUpdate = {
+export type SettingsUpdate = CompletionSettings & {
   workspace_home: string;
   venice_api_key?: string;
 };
@@ -44,6 +44,10 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
   const [folder, setFolder] = useState('');
   const [key, setKey] = useState('');
   const [removeKey, setRemoveKey] = useState(false);
+  const [limitsEnabled, setLimitsEnabled] = useState(false);
+  const [defaultCeiling, setDefaultCeiling] = useState('');
+  const ceiling = Number(defaultCeiling);
+  const validCeiling = Number.isInteger(ceiling) && ceiling >= 1 && ceiling <= 2_147_483_647;
 
   useEffect(() => {
     let mounted = true;
@@ -51,6 +55,8 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
       if (mounted) {
         setSettings(values);
         setFolder(values.workspace_home);
+        setLimitsEnabled(values.completion_limits_enabled);
+        setDefaultCeiling(String(values.default_completion_tokens));
       }
     }).catch(failure => { if (mounted) setLoadError(errorMessage(failure)); });
     return () => { mounted = false; };
@@ -62,8 +68,11 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
       {!settings && !loadError && <p role="status">Loading settings…</p>}
       <form onSubmit={event => {
         event.preventDefault();
-        if (!settings || !folder.trim() || busy) return;
-        const update: SettingsUpdate = { workspace_home: folder.trim() };
+        if (!settings || !folder.trim() || busy || (limitsEnabled && !validCeiling)) return;
+        const update: SettingsUpdate = {
+          workspace_home: folder.trim(), completion_limits_enabled: limitsEnabled,
+          default_completion_tokens: validCeiling ? ceiling : settings.default_completion_tokens,
+        };
         if (removeKey) update.venice_api_key = '';
         else if (key.trim()) update.venice_api_key = key.trim();
         onSave(update);
@@ -85,12 +94,25 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
               Remove configured key
             </label>
           )}
+          <label className="settings-check">
+            <input type="checkbox" checked={limitsEnabled} disabled={busy}
+              onChange={event => setLimitsEnabled(event.target.checked)} />
+            Enable completion token limits
+          </label>
+          {limitsEnabled ? <>
+            <label htmlFor="default-completion-ceiling">Default completion ceiling (tokens)</label>
+            <input id="default-completion-ceiling" type="number" min={1} max={2147483647} required disabled={busy}
+              value={defaultCeiling} onChange={event => setDefaultCeiling(event.target.value)} />
+            <p className="hint">Used when a workflow has no override. Novela checks the selected model's capacity at preview and approval.</p>
+          </> : <p className="hint">Provider-managed completion budget. Your saved ceiling is kept for when you enable limits again.</p>}
           <p className="hint">Settings are saved to the local .env file.</p>
         </>}
         {error && <p role="alert">{error}</p>}
         <div className="actions">
           <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={busy || !settings || !folder.trim()}>{busy ? 'Saving…' : 'Save settings'}</button>
+          <button className="primary" disabled={busy || !settings || !folder.trim() || (limitsEnabled && !validCeiling)}>
+            {busy ? 'Saving…' : 'Save settings'}
+          </button>
         </div>
       </form>
     </WorkspaceDialog>
