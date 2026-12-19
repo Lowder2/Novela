@@ -289,11 +289,12 @@ The instance method `recover_interrupted()` marks persisted running records inco
 
 ### Implemented local API
 
-Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WORKSPACES` lists explicitly configured roots. An optional existing `NOVELA_WORKSPACE_HOME` authorizes creation beneath that directory. The server assigns opaque directory names to new workspaces and discovers these folders again at startup. HTTP clients specify workspace IDs. File edits require `X-Novela-Workspace`. The API serializes writes, validates workspace selection and same-origin JSON requests, and disables response caching. FastAPI serves the compiled Vite build when present.
+Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WORKSPACES` lists explicitly configured roots. The workspace home authorizes creation beneath that directory and defaults to the current user's Documents/Novela folder. The server assigns opaque directory names to new workspaces and discovers these folders again at startup. HTTP clients specify workspace IDs. File edits require `X-Novela-Workspace`. The API serializes writes, validates workspace selection and same-origin JSON requests, and disables response caching. FastAPI serves the compiled Vite build when present.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `GET/POST /api/workspaces`, `POST /api/workspaces/create` | List, open or create a workspace. |
+| `GET/POST /api/workspaces`, `POST /api/workspaces/create` | List, open or create a workspace. The list identifies the last successfully opened workspace when it is still available. |
+| `GET/PUT /api/settings` | Read the workspace folder and key status or update the two managed fields in the root .env file. The credential is write-only. |
 | `GET /api/project`, `PUT /api/project/order`, `PUT /api/project/directives` | Read project metadata, save a validated chapter order or select shared directives. A move that would make an eligible saved reference future returns 422 before writing. |
 | `POST /api/chapters`, `GET/PUT /api/chapters/{id}` | Insert chapters, edit manuscripts, select context and explicitly lock or unlock a chapter. Manual manuscript saves keep content-addressed snapshots under `.novela-revisions/`. |
 | `PUT /api/chapters/{id}/outline` | Legacy endpoint for Structured Draft clients. The writing panel uses Workspace files to view or edit existing outline Markdown. |
@@ -347,6 +348,8 @@ The draft panel shows each selected reference and the approximate token count fo
 
 Reordering requires the active workspace ID, a current project hash, an idle workspace, a permutation of the existing chapter IDs and a position after each chapter's explicit timeline anchor. The backend checks every chapter's saved context under the current order and compares the timeline eligibility of those eligible references under the proposed order. Newly future references block the move with the dependent chapter, reference and a remedy. Existing problems such as stale recaps remain visible in context validation. A rejected move leaves workspace files untouched.
 
+The manuscript toolbar offers confirmed chapter removal through POST /api/chapters/{id}/remove. It requires an idle workspace, current project and manuscript hashes, an unlocked chapter and at least one remaining chapter. Saved context, timeline, continuity and profile references must be resolved first. One atomic project edit removes the ID from reading order and review flags and flags the affected successor for review. The chapter folder and runs remain on disk for manual recovery. Pending approvals expire and the editor selects the following chapter or the preceding one at the end.
+
 A legal move writes the order and review flags together in one hash-checked atomic update to `project.md`. The review list retains existing flags and adds chapters whose effective predecessor changed, including transitions to or from no predecessor. A no-op returns without writing. Locked chapters can be reordered. After a successful move the writing view refreshes the previous recap under the saved preference, keeps manual context choices and invalidates outstanding previews.
 
 The writing panel submits the effective reference list and hashes from the visible choices. The backend rechecks context eligibility and source hashes at preview and again on approval. An explicit empty list omits chapter references while keeping the writer's selected shared directives. API and CLI callers using saved chapter context retain that behavior. No recap is a substitute for another chapter's missing summary.
@@ -384,9 +387,11 @@ The left sidebar groups chapter navigation and manuscript import with the Story 
 
 Use plain text editing first. Make metadata selection a file tree with checkboxes. Context Preview should list exact sources and allow reading the payload. Generation status distinguishes waiting for provider, streaming prose and terminal status; elapsed time is observed, not a fabricated completion estimate. Show word count based on a documented local counting rule, and warn when a completed draft misses the requested length. Add a simple workspace picker and provider settings screen. No need for a chat interface, multiple collaborators or elaborate rich text in the MVP.
 
-When `NOVELA_WORKSPACE_HOME` is configured and the workspace list is empty, open the create-novel dialog on load. The author can dismiss it or enter a title and create the first novel. With existing workspaces, the picker remains available and the New workspace button opens the same dialog on demand.
+On startup, the writing view reopens the current or last successfully opened workspace. The last selection is stored in the ignored local-settings.json file as a stable identifier for a configured folder. If there is no usable selection, the workspace picker opens as a modal with options to choose a novel, create one or open Settings.
 
-The draft panel attempts to load the model catalog when an active workspace opens. The author can retry the catalog request and type an exact model ID. Target words sets the requested prose length. The panel defaults the completion budget to two tokens per target word with a minimum of 2,048, and exposes a manual override in Advanced draft settings. The actual budget appears in the request preview, where the existing capacity check accounts for both prompt and completion tokens.
+Settings saves `NOVELA_WORKSPACE_HOME` and `VENICE_API_KEY` to the ignored root .env file and applies changes immediately. It keeps unrelated entries and exposes only the credential's configured status. The default workspace folder is created on first novel creation. Switching the home directory refreshes workspace discovery.
+
+The draft panel attempts to load the model catalog after a manual workspace selection. Startup restoration and settings saves stay local. The author can refresh the catalog on demand and type an exact model ID. Target words sets the requested prose length. The panel defaults the completion budget to two tokens per target word with a minimum of 2,048, and exposes a manual override in Advanced draft settings. The actual budget appears in the request preview, where the existing capacity check accounts for both prompt and completion tokens.
 
 The manuscript, completed candidate, and comparison reading views render Markdown headings, emphasis, lists and scene breaks. The renderer ignores raw HTML and displays image alt text without fetching embedded images. Editing and range selection for revision use the original Markdown so source offsets remain exact. Copy manuscript writes the complete chapter body as Markdown to the clipboard.
 
@@ -406,7 +411,7 @@ The Venice adapter snapshots the documented USD per-million-token rates at gener
 
 Preflight estimate: warn if the configured monthly budget or per-run cap would be exceeded. A local budget is not a provider-enforced spending limit. Do not automatically retry billable requests. Handle 400 (fix request), 401/403 (credentials or access), 402 (check funding), 429 (respect Retry-After if present), and transient 5xx (show failure, allow deliberate retry). [10]
 
-Keep keys in `.env`/environment (generic profiles reference environment variable names), never in browser, Markdown or request logs. Bind to localhost; validate Origin/Host and restrict development CORS to the frontend origin. Render Markdown with raw HTML disabled or sanitized. Unpublished manuscript fragments sent to the API leave the machine. Venice documents different privacy modes; check the actual selected model rather than assume all upstream providers are zero-retention. [11] Keep local data backed up and delete run logs on demand. Do not send irrelevant personal data or credentials in context.
+Keep keys in `.env`/environment. The settings form submits a key to the loopback API and clears the form when saved. Browser storage, settings responses, Markdown and request logs contain no credentials. Bind to localhost; validate Origin/Host and restrict development CORS to the frontend origin. Render Markdown with raw HTML disabled or sanitized. Unpublished manuscript fragments sent to the API leave the machine. Venice documents different privacy modes; check the actual selected model rather than assume all upstream providers are zero-retention. [11] Keep local data backed up and delete run logs on demand. Do not send irrelevant personal data or credentials in context.
 
 ## 9. Editorial workflow mapping
 
@@ -427,7 +432,7 @@ The vertical slice is implemented and one authorized Venice draft was streamed a
 
 ### Phase B: usable editor
 
-The core editor is implemented. Provider configuration currently uses backend environment variables. An editable provider settings screen remains open.
+The core editor is implemented. Local settings can edit the Venice API key and workspace directory. Custom provider configuration uses backend environment variables.
 
 - Workspace picker, file tree, chapter editor, chapter insertion, metadata checkboxes, provider and model settings.
 - Candidate accept/reject, continue/revise, lock protection and local revisions.

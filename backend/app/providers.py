@@ -176,6 +176,10 @@ def _sse_events(lines: Iterable[bytes]) -> Iterator[tuple[bytes, bytes]]:
         yield event, b"\n".join(data)
 
 
+def is_bearer_token(value: str) -> bool:
+    return re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value) is not None
+
+
 class OpenAIProvider:
     """Prepare requests offline and make network calls only through explicit methods."""
 
@@ -185,6 +189,7 @@ class OpenAIProvider:
         self, base_url: str, *, api_key_env: str | None, timeout: float = 180,
         request_usage: bool = True, manual_model: ModelInfo | None = None,
         completion_token_field: Literal["max_tokens", "max_completion_tokens"] = "max_completion_tokens",
+        environment: Mapping[str, str] = os.environ,
     ) -> None:
         try:
             url = urlsplit(base_url)
@@ -203,6 +208,7 @@ class OpenAIProvider:
         self._base_path = url.path.rstrip("/")
         self._connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
         self._api_key_env = api_key_env
+        self._environment = environment
         self._timeout = timeout
         self._request_usage = request_usage
         self._manual_model = manual_model
@@ -362,8 +368,8 @@ class OpenAIProvider:
         key = None
         headers = {"Accept": accept}
         if self._api_key_env is not None:
-            key = os.environ.get(self._api_key_env, "").strip()
-            if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", key):
+            key = self._environment.get(self._api_key_env, "").strip()
+            if not is_bearer_token(key):
                 raise ProviderError("Set the configured provider environment variable to a valid API key.")
             headers["Authorization"] = f"Bearer {key}"
         if body is not None:

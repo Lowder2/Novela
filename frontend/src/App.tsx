@@ -12,6 +12,7 @@ import { BibleImport, ViewOriginal } from './BibleImport';
 import { CharacterProfile } from './CharacterProfile';
 import type { ProfileChoice } from './api';
 import { AddChapterDialog, ChapterList } from './ChapterList';
+import { WorkspaceDialog, WorkspaceSettings, type SettingsUpdate } from './WorkspaceDialog';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
@@ -165,8 +166,11 @@ export default function App() {
   const [canCreate, setCanCreate] = useState(false);
   const [workspaceTitle, setWorkspaceTitle] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
-  const workspaceDialog = useRef<HTMLDialogElement>(null);
+  const [dialog, setDialog] = useState<'pick' | 'create' | 'settings' | null>(null);
+  const [workspaceChoice, setWorkspaceChoice] = useState('');
+  const [workspaceListReady, setWorkspaceListReady] = useState(false);
   const [addPosition, setAddPosition] = useState<number | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [showBibleImport, setShowBibleImport] = useState(false);
   const [profileChoices, setProfileChoices] = useState<Record<string, ProfileChoice>>({});
@@ -205,7 +209,6 @@ export default function App() {
   const [models, setModels] = useState<Model[] | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState('');
-  const catalogWorkspace = useRef<string | null>(null);
   const catalogRequest = useRef(0);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [runs, setRuns] = useState<Result[]>([]);
@@ -311,6 +314,7 @@ export default function App() {
     if (project?.workspace_id !== next.workspace_id) {
       setAddPosition(null);
       setBibleSearch('');
+      clearModelCatalog();
       setOptions(previous => ({
         ...previous, operation: 'draft', instruction: '',
       }));
@@ -325,6 +329,18 @@ export default function App() {
     if (next.chapters[0]) await loadChapter(preferredId ?? next.chapters[0].id, expectedId);
   }
 
+  function updateWorkspaceList(listing: WorkspaceList) {
+    setWorkspaces(listing.workspaces);
+    setCanCreate(listing.can_create);
+    setWorkspaceListReady(true);
+    setWorkspaceChoice(preferred => listing.workspaces.some(item => item.id === preferred) ? preferred : '');
+  }
+
+  function showWorkspaceDialog(next: typeof dialog) {
+    setWorkspaceError('');
+    setDialog(next);
+  }
+
   function loadWorkspaces() {
     void perform('Loading workspaces…', async () => {
       const [listing, configuredProvider] = await Promise.all([
@@ -332,26 +348,46 @@ export default function App() {
         api<{ name: string; base_url: string }>('/providers'),
       ]);
       setProvider(configuredProvider);
-      setWorkspaces(listing.workspaces);
-      setCanCreate(listing.can_create);
-      if (listing.active_workspace_id) await loadProject(listing.active_workspace_id);
-      else {
-        setProject(null);
-        setChapterId('');
-        resetChapter();
+      updateWorkspaceList(listing);
+      const id = listing.active_workspace_id ?? listing.last_workspace_id;
+      if (id) {
+        try {
+          if (!listing.active_workspace_id) await api('/workspaces', { workspace_id: id });
+          await loadProject(id);
+          setDialog(null);
+          return;
+        } catch (failure) {
+          setWorkspaceError('Could not reopen the last workspace. ' + errorMessage(failure));
+        }
+      } else {
+        setWorkspaceError('');
       }
+      setProject(null);
+      setChapterId('');
+      resetChapter();
+      setDialog('pick');
     });
   }
 
   useEffect(loadWorkspaces, []);
 
-  useEffect(() => {
-    if (canCreate && workspaces.length === 0) workspaceDialog.current?.showModal();
-  }, [canCreate, workspaces.length]);
-
-  function showWorkspaceDialog() {
-    setWorkspaceError('');
-    workspaceDialog.current?.showModal();
+  function openWorkspace(id: string) {
+    void perform('Opening workspace…', async () => {
+      setWorkspaceError('');
+      try {
+        await api('/workspaces', { workspace_id: id });
+        await loadProject(id);
+        setDialog(null);
+        void refreshModels(id);
+      } catch (failure) {
+        if (dialog === 'pick') {
+          setProject(null);
+          setWorkspaceError(errorMessage(failure));
+        } else {
+          throw failure;
+        }
+      }
+    });
   }
 
   function createWorkspace() {
@@ -359,18 +395,42 @@ export default function App() {
     if (!title) return;
     void perform('Creating workspace…', async () => {
       setWorkspaceError('');
-      let created: { workspace_id: string };
       try {
-        created = await api('/workspaces/create', { title });
+        const created = await api<{ workspace_id: string }>('/workspaces/create', { title });
+        setWorkspaceTitle('');
+        updateWorkspaceList(await api<WorkspaceList>('/workspaces'));
+        await loadProject(created.workspace_id);
+        setDialog(null);
+        void refreshModels(created.workspace_id);
       } catch (failure) {
         setWorkspaceError(errorMessage(failure));
-        return;
       }
-      workspaceDialog.current?.close();
-      setWorkspaceTitle('');
-      const listing = await api<WorkspaceList>('/workspaces');
-      setWorkspaces(listing.workspaces);
-      await loadProject(created.workspace_id);
+    });
+  }
+
+  function saveSettings(values: SettingsUpdate) {
+    void perform('Saving settings…', async () => {
+      setWorkspaceError('');
+      try {
+        const listing = await put<WorkspaceList>('/settings', values);
+        updateWorkspaceList(listing);
+        if (values.venice_api_key !== undefined) {
+          clearModelCatalog();
+          setPreview(null);
+          setRecordPreview(null);
+        }
+        if (project && listing.active_workspace_id === project.workspace_id) {
+          setDialog(null);
+          setNotice('Settings saved.');
+        } else {
+          setProject(null);
+          setChapterId('');
+          resetChapter();
+          setDialog('pick');
+        }
+      } catch (failure) {
+        setWorkspaceError(errorMessage(failure));
+      }
     });
   }
 
@@ -463,13 +523,14 @@ export default function App() {
     }
   }
 
-  const workspaceId = project?.workspace_id;
-  useEffect(() => {
-    if (!workspaceId || catalogWorkspace.current === workspaceId) return;
-    catalogWorkspace.current = workspaceId;
+  function clearModelCatalog() {
+    catalogRequest.current += 1;
     setModels(null);
-    void refreshModels(workspaceId);
-  }, [workspaceId]);
+    setCatalogError('');
+    setCatalogLoading(false);
+  }
+
+  const workspaceId = project?.workspace_id;
 
   const automaticOutputLimit = Math.max(2048, options.target_words * 2);
   const model = models?.find(item => item.id === options.model.trim());
@@ -569,6 +630,20 @@ export default function App() {
       ]);
       setChapter(updated);
       setNotice('Document saved.');
+    });
+  }
+
+  function deleteChapter() {
+    if (!project || !chapter || locked || project.chapters.length < 2) return;
+    void perform('Deleting chapter…', async () => {
+      const next = await api<{ chapter_id: string }>('/chapters/' + encodeURIComponent(chapterId) + '/remove', {
+        project_sha256: project.sha256,
+        manuscript_sha256: chapter.manuscript.sha256,
+      }, project.workspace_id);
+      setConfirmDelete(false);
+      setOptions(previous => ({ ...previous, operation: 'draft', instruction: '' }));
+      await loadProject(project.workspace_id, next.chapter_id);
+      setNotice('Chapter removed. Its files are still in chapters/' + chapterId + '/.');
     });
   }
 
@@ -949,37 +1024,58 @@ export default function App() {
         <div className="workspace-picker">
           <label htmlFor="workspace">Workspace</label>
           <select id="workspace" value={project?.workspace_id ?? ''} disabled={!!busy || entryBeingEdited || !workspaces.length}
-            onChange={event => {
-              const id = event.target.value;
-              void perform('Opening workspace…', async () => {
-                await api('/workspaces', { workspace_id: id });
-                await loadProject(id);
-              });
-            }}>
+            onChange={event => openWorkspace(event.target.value)}>
             <option value="" disabled>Choose a workspace</option>
             {workspaces.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
           </select>
         </div>
-        {canCreate && <button className="new-workspace" type="button" onClick={showWorkspaceDialog}
-          disabled={!!busy || entryBeingEdited}>New workspace</button>}
+        <div className="workspace-actions">
+          {canCreate && <button type="button" onClick={() => showWorkspaceDialog('create')}
+            disabled={!!busy || entryBeingEdited}>New workspace</button>}
+          <button type="button" onClick={() => showWorkspaceDialog('settings')}
+            disabled={!!busy || entryBeingEdited}>Settings</button>
+        </div>
       </header>
 
-      {canCreate && <dialog className="workspace-dialog" ref={workspaceDialog} aria-labelledby="workspace-dialog-title"
-        onCancel={event => { if (busy) event.preventDefault(); }}>
+      {dialog === 'pick' && <WorkspaceDialog key="pick" title="Open a workspace" busy={!!busy} onClose={() => setDialog(null)}>
+        <form onSubmit={event => { event.preventDefault(); if (workspaceChoice) openWorkspace(workspaceChoice); }}>
+          {workspaces.length > 0 ? <>
+            <label htmlFor="workspace-choice">Novel</label>
+            <select id="workspace-choice" value={workspaceChoice} disabled={!!busy}
+              onChange={event => setWorkspaceChoice(event.target.value)}>
+              <option value="" disabled>Choose a workspace</option>
+              {workspaces.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+            </select>
+          </> : <p>{canCreate ? 'No novels found in the configured workspace folder.' : 'No workspaces are configured.'}</p>}
+          {workspaceError && <p role="alert">{workspaceError}</p>}
+          <div className="actions">
+            <button type="button" disabled={!!busy} onClick={() => showWorkspaceDialog('settings')}>Settings</button>
+            {canCreate && <button type="button" disabled={!!busy} onClick={() => showWorkspaceDialog('create')}>New workspace</button>}
+            {workspaces.length > 0 && <button className="primary" disabled={!!busy || !workspaceChoice}>
+              {busy ? 'Opening…' : 'Open workspace'}
+            </button>}
+          </div>
+        </form>
+      </WorkspaceDialog>}
+
+      {dialog === 'create' && <WorkspaceDialog key="create" title="Create a novel" busy={!!busy}
+        onClose={() => showWorkspaceDialog(project ? null : 'pick')}>
         <form onSubmit={event => { event.preventDefault(); createWorkspace(); }}>
-          <h2 id="workspace-dialog-title">{workspaces.length ? 'Create a novel' : 'Create your first novel'}</h2>
           <label htmlFor="workspace-title">Novel title</label>
-          <input id="workspace-title" autoFocus required maxLength={240} value={workspaceTitle}
+          <input id="workspace-title" required maxLength={240} value={workspaceTitle}
             disabled={!!busy} onChange={event => setWorkspaceTitle(event.target.value)} />
           {workspaceError && <p role="alert">{workspaceError}</p>}
           <div className="actions">
-            <button type="button" disabled={!!busy} onClick={() => workspaceDialog.current?.close()}>Cancel</button>
+            <button type="button" disabled={!!busy} onClick={() => showWorkspaceDialog(project ? null : 'pick')}>Cancel</button>
             <button className="primary" disabled={!!busy || !workspaceTitle.trim()}>
               {busy ? 'Creating…' : 'Create novel'}
             </button>
           </div>
         </form>
-      </dialog>}
+      </WorkspaceDialog>}
+
+      {dialog === 'settings' && <WorkspaceSettings busy={!!busy} error={workspaceError} onSave={saveSettings}
+        onClose={() => showWorkspaceDialog(project || !workspaceListReady ? null : 'pick')} />}
 
       {(busy || error || notice) && (
         <div className="feedback">
@@ -990,17 +1086,23 @@ export default function App() {
       )}
 
       {!project ? (
-        <main className="welcome">
-          <h1>{canCreate && !workspaces.length ? 'No novels yet' : 'Open a novel'}</h1>
-          {workspaces.length > 0
-            ? <p>Choose a workspace to read its chapters and prepare a draft.</p>
-            : !canCreate && <p>Start the local API with a novel folder in <code>NOVELA_WORKSPACES</code>, then reload the list. Set <code>NOVELA_WORKSPACE_HOME</code> to an existing folder to create a novel here.</p>}
-          {canCreate && !workspaces.length
-            ? <button className="primary" type="button" disabled={!!busy} onClick={showWorkspaceDialog}>Create a novel</button>
-            : <button disabled={!!busy} onClick={loadWorkspaces}>Reload workspaces</button>}
+        !busy && !dialog && <main className="welcome">
+          {workspaceListReady
+            ? <button className="primary" type="button" onClick={() => showWorkspaceDialog('pick')}>Open workspace</button>
+            : <button type="button" onClick={loadWorkspaces}>Reload workspaces</button>}
         </main>
       ) : (
         <div className="workspace-layout">
+          {confirmDelete && chapter && <WorkspaceDialog title="Delete chapter?" busy={!!busy}
+            onClose={() => { setConfirmDelete(false); setError(''); }}>
+            <p>Remove <strong>{String(title)}</strong> from this novel?</p>
+            <p className="hint">The chapter files will stay in <code>chapters/{chapterId}/</code> for manual recovery.</p>
+            {error && <p role="alert">{error}</p>}
+            <div className="actions">
+              <button type="button" disabled={!!busy} onClick={() => { setConfirmDelete(false); setError(''); }}>Cancel</button>
+              <button type="button" className="delete-chapter" disabled={!!busy} onClick={deleteChapter}>Delete chapter</button>
+            </div>
+          </WorkspaceDialog>}
           {addPosition !== null && <AddChapterDialog after={project.chapters[addPosition - 1]?.title}
             disabled={!!busy} error={error} onClose={() => setAddPosition(null)} onAdd={insertChapter} />}
           {showAuthorPreferences && <AuthorPreferences preference={project.paragraph_rhythm} disabled={!!busy}
@@ -1232,6 +1334,9 @@ export default function App() {
                   <button disabled={!chapter.manuscript.body}
                     aria-label="Copy all manuscript text"
                     onClick={() => void copyAll(chapter.manuscript.body, 'Manuscript')}>Copy all</button>
+                  <button className="delete-chapter" type="button" disabled={!!busy || locked || project.chapters.length === 1}
+                    title={locked ? 'Unlock this chapter first' : project.chapters.length === 1 ? 'Add another chapter first' : undefined}
+                    onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter</button>
                 </div>}
                 {options.operation === 'revise' && chapter ? (
                   <>

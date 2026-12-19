@@ -1,10 +1,13 @@
 import json
 import shutil
 import socket
+from contextlib import contextmanager
+from pathlib import Path
 from hashlib import sha256
 from http.client import HTTPConnection
 from threading import Event, Thread
 from time import monotonic, sleep
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -26,6 +29,12 @@ def api(workspace, tmp_path):
     update_metadata(second, "project.md", id="other", title="Other Harbor")
     provider = MockVenice()
     app = create_app([workspace, second], provider=provider)
+    with serve(app) as port:
+        yield port, provider
+
+
+@contextmanager
+def serve(app):
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -37,7 +46,7 @@ def api(workspace, tmp_path):
             while not server.started and thread.is_alive() and monotonic() < deadline:
                 sleep(0.01)
             assert server.started
-            yield port, provider
+            yield port
         finally:
             server.should_exit = True
             thread.join(5)
@@ -198,6 +207,7 @@ def test_workspace_to_accepted_draft_through_http(api, workspace):
     assert status == 200
     assert listing == {
         "active_workspace_id": None,
+        "last_workspace_id": None,
         "can_create": False,
         "workspaces": [{"id": "1", "name": "novel"}, {"id": "2", "name": "other-novel"}],
     }
@@ -1045,6 +1055,139 @@ def test_author_can_insert_reorder_lock_and_create_documents(api, workspace):
     assert request(port, "/api/documents", note, headers=headers)[0] == 201
     assert request(port, "/api/documents", note, headers=headers)[0] == 409
     assert request(port, "/api/documents", {"path": "bible/../../escape.md"}, headers=headers)[0] == 422
+
+
+def test_last_workspace_survives_restart_and_root_reordering(workspace, tmp_path):
+    other = tmp_path / "other"
+    shutil.copytree(workspace, other)
+    settings = tmp_path / "configuration"
+    settings.mkdir()
+    with serve(create_app([workspace, other], provider=MockVenice(), settings_dir=settings)) as port:
+        assert request(port, "/api/workspaces")[1]["last_workspace_id"] is None
+        assert request(port, "/api/workspaces", {"workspace_id": "2"})[0] == 200
+        assert request(port, "/api/workspaces", {"workspace_id": "missing"})[0] == 404
+
+    with serve(create_app([other, workspace], provider=MockVenice(), settings_dir=settings)) as port:
+        listing = request(port, "/api/workspaces")[1]
+        assert listing["active_workspace_id"] is None
+        assert listing["last_workspace_id"] == "1"
+        assert request(port, "/api/workspaces", {"workspace_id": listing["last_workspace_id"]})[0] == 200
+
+    with serve(create_app([workspace], provider=MockVenice(), settings_dir=settings)) as port:
+        assert request(port, "/api/workspaces")[1]["last_workspace_id"] is None
+
+
+def test_settings_save_apply_and_keep_api_key_write_only(tmp_path, monkeypatch):
+    from app import providers
+    from app.settings import LocalSettings
+
+    transport = Mock()
+    response = MagicMock(status=200)
+    response.read.return_value = b'{"data":[{"id":"fictional-model"}]}'
+    response.__enter__.return_value = response
+    transport.return_value.getresponse.return_value = response
+    monkeypatch.setattr(providers, "HTTPSConnection", transport)
+    monkeypatch.delenv("NOVELA_PROVIDER_URL", raising=False)
+    mock_user = tmp_path / "User"
+    monkeypatch.setattr(Path, "home", lambda: mock_user)
+    monkeypatch.delenv("NOVELA_WORKSPACE_HOME", raising=False)
+    monkeypatch.delenv("VENICE_API_KEY", raising=False)
+    dot_env = tmp_path / ".env"
+    untouched = b"# Fictional test configuration\r\nexport OTHER_SETTING='other value'\r\n"
+    dot_env.write_bytes(untouched)
+    default_home = mock_user / "Documents" / "Novela"
+    new_home = tmp_path / "New workspace's folder"
+    fictional_key = "fictional-venice-key"
+
+    with serve(create_app([], settings_dir=tmp_path)) as port:
+        status, settings, headers = request(port, "/api/settings")
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        assert settings == {
+            "workspace_home": str(default_home),
+            "default_workspace_home": str(default_home),
+            "venice_api_key_configured": False,
+        }
+        assert not default_home.exists()
+        changes = {"workspace_home": str(new_home), "venice_api_key": fictional_key}
+        assert request(port, "/api/settings", changes, method="PUT", headers={"Origin": "http://example.test"})[0] == 403
+        assert request(port, "/api/settings", changes | {"workspace_home": "relative"}, method="PUT")[0] == 422
+        status, invalid, _ = request(port, "/api/settings", changes | {"unknown": fictional_key}, method="PUT")
+        assert status == 422 and fictional_key not in str(invalid)
+        assert dot_env.read_bytes() == untouched
+
+        status, listing, _ = request(port, "/api/settings", changes, method="PUT")
+        assert status == 200 and listing["can_create"]
+        assert fictional_key not in str(listing)
+        settings = request(port, "/api/settings")[1]
+        assert settings["venice_api_key_configured"] and fictional_key not in str(settings)
+        assert dot_env.read_bytes().startswith(untouched)
+        assert LocalSettings(tmp_path).environment["VENICE_API_KEY"] == fictional_key
+        assert LocalSettings(tmp_path).environment["NOVELA_WORKSPACE_HOME"] == str(new_home)
+
+        status, created, _ = request(port, "/api/workspaces/create", {"title": "A fictional novel"})
+        assert status == 201
+        assert (new_home / created["workspace_id"] / "project.md").is_file()
+        transport.assert_not_called()
+        assert request(port, "/api/models/refresh", {})[0] == 200
+        transport.return_value.request.assert_called_once_with(
+            "GET", "/api/v1/models?type=text", body=None,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {fictional_key}"},
+        )
+
+    with serve(create_app([], provider=MockVenice(), settings_dir=tmp_path)) as port:
+        assert request(port, "/api/workspaces")[1]["last_workspace_id"] == created["workspace_id"]
+        assert request(port, "/api/workspaces", created)[0] == 200
+        changes = {"workspace_home": str(default_home)}
+        status, listing, _ = request(port, "/api/settings", changes, method="PUT")
+        assert status == 200 and listing["active_workspace_id"] is None and listing["workspaces"] == []
+        assert LocalSettings(tmp_path).environment["VENICE_API_KEY"] == fictional_key
+        assert request(port, "/api/settings", changes | {"venice_api_key": ""}, method="PUT")[0] == 200
+        assert request(port, "/api/settings")[1]["venice_api_key_configured"] is False
+        assert dot_env.read_bytes().startswith(untouched)
+
+
+def test_remove_chapter_guards_and_recovery(api, workspace):
+    port, _ = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+
+    def remove(chapter_id, **overrides):
+        current = Workspace(workspace)
+        data = {"project_sha256": current.project.sha256,
+                "manuscript_sha256": current.chapters[chapter_id].sha256}
+        return request(port, f"/api/chapters/{chapter_id}/remove", data | overrides, headers=headers)[:2]
+
+    update_metadata(workspace, "project.md", context_review_chapters=["lantern"])
+    original = (workspace / "project.md").read_bytes()
+    assert remove("arrival")[0] == 422
+    assert remove("crossing")[0] == 422
+    assert remove("lantern", manuscript_sha256="0" * 64)[0] == 409
+    assert remove("lantern", project_sha256="0" * 64)[0] == 409
+    path = "chapters/crossing/manuscript.md"
+    update_metadata(workspace, path, context=["chapters/lantern/manuscript.md"])
+    assert "context" in remove("lantern")[1]["detail"]
+    update_metadata(workspace, path, context=[], timeline_after="lantern")
+    assert "timeline_after" in remove("lantern")[1]["detail"]
+    assert (workspace / "project.md").read_bytes() == original
+
+    update_metadata(workspace, path, timeline_after="arrival")
+    manuscript = workspace / "chapters/lantern/manuscript.md"
+    saved = manuscript.read_bytes()
+    assert remove("lantern") == (200, {"chapter_id": "crossing"})
+    assert manuscript.read_bytes() == saved
+    assert request(port, "/api/chapters/lantern")[0] == 404
+    assert Workspace(workspace).context_review == []
+    update_metadata(workspace, "bible/lore/later-discovery.md", available_after="arrival")
+    assert remove("crossing") == (200, {"chapter_id": "arrival"})
+    update_metadata(workspace, "chapters/arrival/manuscript.md", status="draft")
+    assert "at least one" in remove("arrival")[1]["detail"]
+
+
+def test_remove_inserted_chapter_marks_successor(workspace):
+    chapter_id = Workspace(workspace).insert_chapter("Interlude", 2)
+    update_metadata(workspace, "project.md", context_review_chapters=[chapter_id])
+    assert Workspace(workspace).remove_chapter(chapter_id) == "crossing"
+    assert Workspace(workspace).context_review == ["crossing"]
 
 
 def test_created_workspaces_are_discovered_on_restart(tmp_path):

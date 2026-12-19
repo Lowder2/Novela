@@ -1,6 +1,7 @@
 export type WorkspaceList = {
   can_create: boolean;
   active_workspace_id: string | null;
+  last_workspace_id: string | null;
   workspaces: { id: string; name: string }[];
 };
 
@@ -270,6 +271,6 @@ export function documentRoute(path: string, collection: 'documents' | 'bible' = 
   return '/' + collection + '/' + path.split('/').map(encodeURIComponent).join('/');
 }
 
-export async function put<T>(path: string, data: object, workspaceId: string): Promise<T> {
+export async function put<T>(path: string, data: object, workspaceId?: string): Promise<T> {
   return (await request(path, jsonRequest(data, 'PUT'), workspaceId)).json();
 }
