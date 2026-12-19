@@ -1890,6 +1890,12 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
     assert (workspace / "runs" / replacement["run_id"] / "previous.md").read_bytes() == original
     batches = request(port, "/api/reviews?chapter_id=" + CHAPTER, headers=headers)[1]["batches"]
     assert all(value["stale"] for value in batches)
+    status, addressed, _ = request(port, decision_path, {"decision": "addressed"}, method="PUT", headers=headers)
+    assert status == 200, addressed
+    assert addressed["stale"] and addressed["passes"][1]["findings"][0]["decision"] == "addressed"
+    listed = request(port, "/api/reviews?chapter_id=" + CHAPTER, headers=headers)[1]["batches"]
+    assert next(value for value in listed if value["run_id"] == batch["run_id"])["passes"][1]["findings"][0]["decision"] == "addressed"
+    assert target.read_bytes() == original.replace(quote.encode(), b"Mira handed Ivo the key.\r\nHe put it in his pocket.")
     saved = request(port, path, headers=headers)[1]
     locked = request(port, path, {"status": "locked", "sha256": saved["manuscript"]["sha256"]},
                      method="PUT", headers=headers)[1]
