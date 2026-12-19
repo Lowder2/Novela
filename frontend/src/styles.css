@@ -226,3 +226,11 @@ dd { margin: 0; font-weight: 600; }
 .context-choice { display: flex; align-items: baseline; gap: 0.5rem; }
 .context-choice input[type="checkbox"] { width: auto; flex: none; }
 .writing h1 { overflow-wrap: anywhere; }
+
+.reading-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.continuity-panel blockquote { overflow-wrap: anywhere; white-space: pre-wrap; }
+@media (max-width: 680px) { .reading-columns { grid-template-columns: minmax(0, 1fr); } }
+
+.editorial-panel pre { max-height: 25rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.editorial-panel blockquote { overflow-wrap: anywhere; white-space: pre-wrap; }
+.editorial-finding + .editorial-finding { border-top: 1px solid currentColor; margin-top: 1rem; }

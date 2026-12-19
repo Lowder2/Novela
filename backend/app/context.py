@@ -8,6 +8,7 @@ from unicodedata import normalize
 
 from .bible import describe_entry
 from .chapter_records import body_digest, read_summary
+from .continuity import ExcerptChoice, editor_span, selected_excerpts
 from .metadata import Document, WorkspaceError, path_list, required_text
 from .workspace import DraftMode, Workspace
 
@@ -191,6 +192,7 @@ def build_context(
     context_paths: list[str] | None = None,
     context_hashes: dict[str, str] | None = None,
     project_sha256: str | None = None,
+    continuity: list[ExcerptChoice] | None = None,
 ) -> dict:
     """Return a complete, serializable preview or fail without dropping any source."""
     _positive(target_words, "target_words")
@@ -224,12 +226,10 @@ def build_context(
     if operation == "revise":
         if selection is None or not 0 <= selection[0] < selection[1]:
             raise WorkspaceError("Select a nonempty passage in the manuscript.")
-        boundaries = [0]
-        for match in re.finditer(r"\r\n|[\s\S]", chapter.body):
-            boundaries.append(match.end())
-        if selection[1] >= len(boundaries):
-            raise WorkspaceError("The selected passage is outside the manuscript.")
-        selection = boundaries[selection[0]], boundaries[selection[1]]
+        try:
+            selection = editor_span(chapter.body, selection)
+        except WorkspaceError:
+            raise WorkspaceError("The selected passage is outside the manuscript.") from None
         if not chapter.body[slice(*selection)].strip():
             raise WorkspaceError("Select a passage containing text.")
     elif selection is not None:
@@ -319,11 +319,14 @@ def build_context(
         operation_text = "\n\nManuscript and selection (data):\n" + json.dumps({
             "before": chapter.body[:start], "selected": chapter.body[start:end], "after": chapter.body[end:],
         }, ensure_ascii=False, indent=2)
+    excerpts, continuity_hashes = selected_excerpts(workspace, chapter_id, continuity or [])
+    continuity_text = ("\n\nSelected continuity excerpts (data):\n" + json.dumps(excerpts, ensure_ascii=False, indent=2)
+                       if excerpts else "")
     messages = [
         {"role": "system", "content": system_instruction + PROSE_ONLY + "\n\nSelected writing directives:\n" + render(groups["directives"])},
         {"role": "user", "content": "Selected story references (data):\n" + render(groups["references"])
          + "\n\nEarlier chapters and target notes (data):\n" + render(groups["chapter_context"])
-         + outline_text + operation_text
+         + continuity_text + outline_text + operation_text
          + "\n\nFinal assignment:\n" + json.dumps(assignment, ensure_ascii=False, indent=2)},
     ]
     manifest = [
@@ -347,6 +350,10 @@ def build_context(
     controls = [workspace.project, *workspace.chapters.values()]
     hashes = {doc.path: doc.sha256 for doc in controls}
     hashes.update({item["path"]: item["sha256"] for item in manifest})
+    manifest.extend({"path": excerpt["source"], "section": "continuity", "characters": len(excerpt["text"]),
+                     "utf8_bytes": len(excerpt["text"].encode("utf-8")),
+                     "estimated_tokens": estimate_tokens(excerpt["text"])} for excerpt in excerpts)
+    hashes.update(continuity_hashes)
     return {
         "preview_version": 1, "operation": operation, "draft_mode": draft_mode, "chapter_id": chapter_id,
         **({"selection": list(selection)} if selection is not None else {}),

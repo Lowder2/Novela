@@ -233,3 +233,120 @@ def test_redirected_runs_directory_blocks_writes(workspace, tmp_path, generation
         service.recover_interrupted()
     assert not provider.requests
     assert list(destination.iterdir()) == []
+
+
+def test_editorial_stale_sources_stop_remaining_passes_and_release_generation(workspace, generation):
+    from app.editorial import ReviewOptions
+    from app.workspace import Workspace
+
+    service, provider = generation
+    target = workspace / "chapters" / CHAPTER / "manuscript.md"
+    target.write_bytes(target.read_bytes() + b"\nMira waited.\n")
+    ws = Workspace(workspace)
+    options = ReviewOptions(chapter_id=CHAPTER, manuscript_sha256=ws.chapters[CHAPTER].sha256,
+                            project_sha256=ws.project.sha256, passes=[
+                                {"kind": "dialogue", "model": MODEL}, {"kind": "sequencing", "model": MODEL},
+                            ])
+    provider.events = [TextDelta('{"findings":[]}'), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    approved = service.editorial.prepare(options)
+    stream = service.editorial.stream(approved["approval_id"])
+    assert next(stream)[0] == "start"
+    assert next(stream)[1]["status"] == "running"
+    assert next(stream)[1]["status"] == "completed"
+    target.write_bytes(target.read_bytes() + b"The tide changed.\n")
+    done = list(stream)[-1][1]
+    assert done["status"] == "partial" and done["stale"]
+    assert [row["status"] for row in done["passes"]] == ["completed", "incomplete"]
+    assert len(provider.requests) == 1
+    ordinary = service.prepare(CHAPTER, model=MODEL)
+    assert service.run(ordinary["approval_id"])["status"] == "completed"
+
+
+@pytest.mark.parametrize("mode", ["cancel", "disconnect", "capacity", "reasoning"])
+def test_editorial_interruption_and_budget(workspace, generation, mode):
+    from threading import Event
+
+    from app.editorial import ReviewOptions
+    from app.workspace import Workspace
+
+    service, provider = generation
+    target = workspace / "chapters" / CHAPTER / "manuscript.md"
+    target.write_bytes(target.read_bytes() + b"\nMira waited.\n")
+    ws = Workspace(workspace)
+    options = ReviewOptions(chapter_id=CHAPTER, manuscript_sha256=ws.chapters[CHAPTER].sha256,
+                            project_sha256=ws.project.sha256, passes=[
+                                {"kind": "dialogue", "model": MODEL, "max_completion_tokens": 128},
+                                {"kind": "sequencing", "model": MODEL},
+                            ])
+    provider.events = [CompletionResult("incomplete", MODEL, MODEL, "length",
+                                        TokenUsage(prompt_tokens=20, completion_tokens=128, reasoning_tokens=128),
+                                        None, None)] if mode == "reasoning" else [
+        TextDelta('{"findings":[]}'), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None),
+    ]
+    if mode == "capacity":
+        provider.catalog = [ModelInfo(MODEL, context_capacity=100)]
+        service.refresh_models()
+    approved = service.editorial.prepare(options)
+    event = Event()
+    stream = service.editorial.stream(approved["approval_id"], event)
+    if mode == "capacity":
+        assert approved["passes"][0]["budget_status"] == "exceeded"
+        with pytest.raises(GenerationError, match="capacity"):
+            next(stream)
+        assert provider.requests == []
+    else:
+        run_id = next(stream)[1]["run_id"]
+        assert next(stream)[1]["status"] == "running"
+        assert next(stream)[1]["status"] == ("incomplete" if mode == "reasoning" else "completed")
+        if mode == "cancel":
+            event.set()
+        if mode == "disconnect":
+            stream.close()
+        elif mode == "reasoning":
+            assert list(stream)[-1][1]["passes"][0]["error"]["message"] == "Reported reasoning used the completion budget."
+        else:
+            list(stream)
+        result = service.editorial.read(run_id)
+        assert result["status"] == "partial"
+        assert len(provider.requests) == (2 if mode == "reasoning" else 1)
+        if mode == "cancel":
+            assert result["passes"][1]["status"] == "cancelled"
+        if mode == "disconnect":
+            assert result["passes"][1]["status"] == "incomplete"
+    service.prepare(CHAPTER, model=MODEL)
+
+
+def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, generation):
+    from app.editorial import ReviewOptions
+    from app.metadata import WorkspaceError
+    from app.workspace import Workspace
+
+    service, provider = generation
+    target = workspace / "chapters" / CHAPTER / "manuscript.md"
+    target.write_bytes(target.read_bytes() + b"\nMira waited.\n")
+    ws = Workspace(workspace)
+    settings = dict(kind="continuity", model=MODEL, structured=True, low_reasoning=True)
+    options = ReviewOptions(chapter_id=CHAPTER, manuscript_sha256=ws.chapters[CHAPTER].sha256,
+                            project_sha256=ws.project.sha256, passes=[settings])
+    with pytest.raises(WorkspaceError, match="advertise"):
+        service.editorial.prepare(options)
+    provider.catalog = [ModelInfo(MODEL, context_capacity=32000, metadata={"model_spec": {
+        "capabilities": {"supportsResponseSchema": True}, "constraints": {"reasoningEffort": ["low"]},
+    }})]
+    service.refresh_models()
+    preview = service.editorial.prepare(options)
+    payload = preview["passes"][0]["request_preview"]
+    assert payload["reasoning_effort"] == "low"
+    assert payload["response_format"]["type"] == "json_schema"
+    assert provider.requests == []
+    stream = service.editorial.stream(preview["approval_id"])
+    run_id = next(stream)[1]["run_id"]
+    saved = service.editorial.read(run_id)
+    stream.close()
+    # Simulate the files observed after a process stopped before its generator could close.
+    result = workspace / "runs" / run_id / "result.json"
+    result.write_text(json.dumps(saved), encoding="utf-8")
+    assert service.recover_interrupted() == 1
+    recovered = service.editorial.read(run_id)
+    assert recovered["status"] == "incomplete" and recovered["passes"][0]["status"] == "incomplete"
+    assert provider.requests == []

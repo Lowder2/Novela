@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import novelaLogo from './assets/novela-logo.svg';
 import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
+import { EditorialReview } from './EditorialReview';
+import { Continuity, type ContinuityChoice, type ContinuityProposal } from './Continuity';
 import { ChapterRecordView } from './ChapterRecord';
 import { DraftContext, contextTitle } from './DraftContext';
 import { AuthorPreferences, ParagraphCheck } from './AuthorPreferences';
@@ -29,7 +31,7 @@ type Draft = {
   result: Result | null;
 };
 
-type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record';
+type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record' | 'Review';
 
 type ManuscriptEditor = { body: string; context: string; title: string; canon: string };
 
@@ -112,10 +114,10 @@ function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntr
       <details open>
         <summary>Ordered context sources</summary>
         <ol className="sources">
-          {preview.manifest.map(source => {
+          {preview.manifest.map((source, index) => {
             const title = source.title ?? bibleEntries.find(item => item.path === source.path)?.title;
             return (
-              <li key={source.path}>
+              <li key={source.path + ':' + index}>
                 {title ? <><span>{title}</span><small>{source.path}</small></> : <span>{source.path}</span>}
                 <small>≈ {source.estimated_tokens.toLocaleString()} tokens</small>
               </li>
@@ -175,6 +177,11 @@ export default function App() {
   const [bibleEntry, setBibleEntry] = useState<BibleEntry | null>(null);
   const [bibleSeed, setBibleSeed] = useState<BibleSeed>();
   const [record, setRecord] = useState<ChapterRecord | null>(null);
+  const [reviewSource, setReviewSource] = useState<string | null>(null);
+  const [continuityMode, setContinuityMode] = useState<'browse' | 'mark' | null>(null);
+  const [continuityChoices, setContinuityChoices] = useState<ContinuityChoice[]>([]);
+  const [continuityProposal, setContinuityProposal] = useState<ContinuityProposal | null>(null);
+  const [proposeContinuity, setProposeContinuity] = useState(false);
   const [recordEdit, setRecordEdit] = useState<string | null>(null);
   const [recordPreview, setRecordPreview] = useState<Preview | null>(null);
   const [editingBible, setEditingBible] = useState(false);
@@ -274,6 +281,9 @@ export default function App() {
   async function loadChapter(id: string, workspaceId: string) {
     resetChapter();
     setChapterId(id);
+    setContinuityMode(null);
+    setContinuityChoices([]);
+    setContinuityProposal(null);
     const [loaded] = await Promise.all([
       api<Chapter>('/chapters/' + encodeURIComponent(id), undefined, workspaceId),
       loadFiles(id, workspaceId),
@@ -575,7 +585,7 @@ export default function App() {
     });
   }
 
-  function submitEdit() {
+  function submitEdit(afterSave?: 'mark' | 'review') {
     if (!chapter || !project || !editor || !editorBase || !hasEdits) return;
     const edit: ChapterEdit = { sha256: chapter.manuscript.sha256 };
     if (editor.title !== editorBase.title) edit.title = editor.title;
@@ -597,6 +607,8 @@ export default function App() {
       setPreview(null);
       setDraft(null);
       setAccepted(false);
+      if (afterSave === 'mark') setContinuityMode('mark');
+      if (afterSave === 'review') openReview(null);
       setNotice('Chapter saved. Preview a new request to review the saved context.');
     });
   }
@@ -669,6 +681,7 @@ export default function App() {
         chapter_id: chapterId,
         manuscript_sha256: chapter?.manuscript.sha256,
         context_paths: selectedContext,
+        continuity: continuityChoices,
         project_sha256: project?.sha256,
         context_hashes: Object.fromEntries(files.filter(file => file.sha256 && selectedContext.includes(file.path))
           .map(file => [file.path, file.sha256])),
@@ -681,6 +694,26 @@ export default function App() {
   }
 
   const recordRoute = '/chapters/' + encodeURIComponent(chapterId) + '/record';
+
+  function openReview(candidateId: string | null) {
+    setReviewSource(candidateId);
+    setPreview(null);
+    setRecordPreview(null);
+    setView('Review');
+  }
+
+  function editFinding(span: [number, number] | null) {
+    if (!chapter || locked) return;
+    setView('Manuscript');
+    setEditor(editorValues(chapter));
+    if (span) requestAnimationFrame(() => {
+      const input = document.getElementById('manuscript-edit') as HTMLTextAreaElement | null;
+      const characters = Array.from(chapter.manuscript.body);
+      const offset = (end: number) => characters.slice(0, end).join('').replace(/\r\n/g, '\n').length;
+      input?.focus();
+      input?.setSelectionRange(offset(span[0]), offset(span[1]));
+    });
+  }
 
   function openChapterRecord() {
     if (!project) return;
@@ -701,6 +734,7 @@ export default function App() {
       setRecordPreview(await api<Preview>(recordRoute + '/preview', {
         model: options.model.trim(), source_body_sha256: chapter.source_body_sha256,
         regenerate: !!record?.summary && !record.stale,
+        propose_continuity: proposeContinuity,
       }, project.workspace_id));
     });
   }
@@ -711,9 +745,18 @@ export default function App() {
     void perform('Saving summary…', async () => {
       setRecord(await put<ChapterRecord>(recordRoute, {
         sha256: summary.sha256, body: recordEdit,
+        confirm_body_sha256: record?.stale ? chapter?.source_body_sha256 : undefined,
       }, project.workspace_id));
       setRecordEdit(null);
       setNotice('Summary saved.');
+    });
+  }
+
+  function dismissContinuityProposal(proposal: ContinuityProposal) {
+    if (!project || !record?.summary) return;
+    const sha256 = record.summary.sha256;
+    void perform('Saving continuity decision…', async () => {
+      setRecord(await api<ChapterRecord>(recordRoute + '/proposals/' + proposal.index + '/dismiss', { sha256 }, project.workspace_id));
     });
   }
 
@@ -1111,7 +1154,11 @@ export default function App() {
             </nav>
 
             {view === 'Record' && chapter && (
-              <ChapterRecordView record={record} edit={recordEdit} preview={recordPreview} model={options.model}
+              <ChapterRecordView savedBody={chapter.manuscript.body} proposeContinuity={proposeContinuity}
+                onProposeContinuity={value => { setProposeContinuity(value); setRecordPreview(null); }}
+                onReviewProposal={proposal => { setContinuityProposal(proposal); setContinuityMode('mark'); setView('Manuscript'); }}
+                onDismissProposal={dismissContinuityProposal}
+                record={record} edit={recordEdit} preview={recordPreview} model={options.model}
                 busy={!!busy} canPrepare={!catalogLoading && chapter.word_count > 0} modelOffline={!!model?.offline}
                 proseWords={chapter.word_count} onModelChange={value => changeOption('model', value)}
                 onPrepare={previewChapterRecord} onApprove={() => recordPreview && generateChapterRecord(recordPreview)}
@@ -1172,9 +1219,18 @@ export default function App() {
                   </details>
                   <div className="actions">
                     <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
+                    <button type="button" onClick={() => {
+                      if (hasEdits) {
+                        if (window.confirm('Save the chapter edits before marking an important detail?')) submitEdit('mark');
+                      } else { setEditor(null); setContinuityMode('mark'); }
+                    }}>Mark as important</button>
                     <button type="button" disabled={!editor.body} aria-label="Copy all manuscript text" onClick={() => void copyAll(editor.body, 'Manuscript')}>
                       Copy all
                     </button>
+                    <button type="button" onClick={() => {
+                      if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
+                    }}>Review saved chapter</button>
+                    {hasEdits && <button type="button" onClick={() => submitEdit('review')}>Save edits and review chapter</button>}
                     <button type="button" onClick={() => { setEditor(null); setError(''); }}>
                       {hasEdits ? 'Discard edits' : 'Cancel editing'}
                     </button>
@@ -1192,7 +1248,14 @@ export default function App() {
                     setError('');
                   }}>Edit chapter</button>}
                   <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>
+                  <button type="button" disabled={!!busy || !chapter.word_count} onClick={() => openReview(null)}>Review chapter</button>
                   <button type="button" disabled={!!busy} onClick={openChapterRecord}>Finish chapter</button>
+                  <button type="button" disabled={!!busy} onClick={() => {
+                    setContinuityProposal(null); setContinuityMode(mode => mode === 'mark' ? null : 'mark');
+                  }}>Mark as important</button>
+                  <button type="button" disabled={!!busy} onClick={() => {
+                    setContinuityProposal(null); setContinuityMode(mode => mode === 'browse' ? null : 'browse');
+                  }}>Continuity{continuityChoices.length ? ' (' + continuityChoices.length + ')' : ''}</button>
                   <button disabled={!chapter.manuscript.body}
                     aria-label="Copy all manuscript text"
                     onClick={() => void copyAll(chapter.manuscript.body, 'Manuscript')}>Copy all</button>
@@ -1215,6 +1278,18 @@ export default function App() {
                 ) : <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." />}
               </>
             ))}
+            {view === 'Manuscript' && chapter && !editor && continuityMode && <Continuity
+              key={chapterId + continuityMode + (continuityProposal?.index ?? '')} chapter={chapter} chapterId={chapterId}
+              workspace={project.workspace_id} instruction={options.instruction}
+              titles={project.chapters.map(item => [item.id, item.title])}
+              summaries={selectedContext.filter(path => path.endsWith('/summary.md'))}
+              choices={continuityChoices} onChoices={choices => { setContinuityChoices(choices); setPreview(null); }}
+              onOpen={id => { if (id !== chapterId) void perform('Opening source chapter…', () => loadChapter(id, project.workspace_id)); }}
+              disabled={!!busy} marking={continuityMode === 'mark'} proposal={continuityProposal}
+              onSavedProposal={() => {
+                if (continuityProposal) dismissContinuityProposal(continuityProposal);
+                setContinuityProposal(null);
+              }} />}
             {view === 'Manuscript' && chapter && project.paragraph_rhythm.enabled && (
               <ParagraphCheck key={chapterId + JSON.stringify(project.paragraph_rhythm)}
                 body={editor?.body ?? chapter.manuscript.body} preference={project.paragraph_rhythm}
@@ -1265,6 +1340,8 @@ export default function App() {
                     onClick={() => void copyAll(draft.text, 'Candidate')}>Copy all</button>
                   <button disabled={!!busy} onClick={() => void perform('Reading saved candidate…',
                     () => readCandidate(draft.runId, draft.targetWords))}>Reload candidate</button>
+                  {draft.result?.status === 'completed' && !draft.result.rejected_at &&
+                    <button disabled={!!busy} onClick={() => openReview(draft.runId)}>Review chapter</button>}
                   <button className="primary" disabled={!!busy || !canAccept}
                     onClick={() => accept(draft)}>{accepted ? 'Accepted' : 'Accept into manuscript'}</button>
                   {draft.result && !accepted && !draft.result.rejected_at && draft.result.status !== 'running' &&
@@ -1272,6 +1349,19 @@ export default function App() {
                 </div>
               </div>
             )}
+            {view === 'Review' && chapter && <EditorialReview chapter={chapter} chapterId={chapterId}
+              projectId={project.id} projectHash={project.sha256} workspaceId={project.workspace_id} candidateId={reviewSource}
+              models={models ?? []} files={files.filter(file => !file.issue).map(file => ({
+                path: file.path, label: contextTitle(file, file.path),
+              }))} continuity={continuityChoices} busy={!!busy} unsaved={hasEdits} retainPrompt={false}
+              onRefreshModels={() => void refreshModels(project.workspace_id)} onAction={(label, action) => void perform(label, action)}
+              onClose={() => setView(reviewSource && draft ? 'Candidate' : 'Manuscript')}
+              onSaved={async () => {
+                await loadChapter(chapterId, project.workspace_id);
+                setNotice('Final reading · Replacement accepted.');
+              }}
+              onManualEdit={span => { if (!editor) editFinding(span); else setView('Manuscript'); }}
+              renderProse={body => <MarkdownProse text={body} empty="The manuscript is empty." />} />}
             </>}
           </main>
 

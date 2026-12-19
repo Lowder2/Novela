@@ -1298,3 +1298,325 @@ def test_cancel_route_saves_text_flushed_before_stop(api, monkeypatch):
     finally:
         ready.set()
         connection.close()
+
+
+def test_continuity_callback_and_historical_boundary(api, workspace):
+    from app.chapter_records import body_digest
+
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    order = ["chapter-3", "chapter-40", "chapter-60", "chapter-79", "chapter-80", "flashback", "imported"]
+    update_metadata(workspace, "project.md", chapter_order=order, shared_directives=[])
+    quote = "I’ll return the key before the tide turns."
+    source = "🌊 日本語\r\n" + quote + "\r\n\r\nMira said, " + quote + "\r\n"
+    correction = "Ivo received the key at dawn."
+    bodies = {"chapter-3": source, "chapter-60": correction, "chapter-79": "Ivo waited by the harbor."}
+    for chapter in order:
+        path = f"chapters/{chapter}/manuscript.md"
+        metadata = {"id": chapter, "title": chapter, "status": "locked",
+                    "canon_status": "noncanonical" if chapter == "imported" else "canonical", "context": []}
+        if chapter == "flashback":
+            metadata["timeline_after"] = "chapter-40"
+        write_document(workspace, path, metadata, bodies.get(chapter, "Mira walked.\n"))
+        if chapter == "chapter-3":
+            target = workspace / path
+            front = target.read_bytes().split(b"---", 2)
+            target.write_bytes(b"---".join(front[:2]) + b"---\r\n" + source.encode("utf-8"))
+    assert not list(workspace.glob("chapters/*/continuity.md"))
+
+    def save(chapter, evidence, start, occurrence_source, **detail):
+        route = f"/api/chapters/{chapter}/continuity"
+        body = Workspace(workspace).chapters[chapter].body
+        index = len(occurrence_source[:start].replace("\r\n", "\n"))
+        response = request(port, route, {
+            "sha256": None, "source_body_sha256": body_digest(body),
+            "selection": [index, index + len(evidence)], "detail": {"evidence": evidence, **detail},
+        }, method="PUT", headers=headers)
+        assert response[0] == 200, response[1]
+        return response[1]["id"]
+
+    options = {"chapter_id": "chapter-80", "model": MODEL, "instruction": "Ivo meets Mira at the harbor.",
+               "draft_mode": "quick", "context_paths": []}
+    def draft(**fields):
+        response = request(port, "/api/context/preview", options | fields)
+        assert response[0] == 200, response[1]
+        return response[1]
+
+    first = draft()
+    original = Workspace(workspace).chapters["chapter-3"].body
+    identifier = save("chapter-3", quote, original.rindex(quote), original, kind="promise",
+                      subjects=["Mira", "Ivo"], private_note="private secret marker")
+    assert Workspace(workspace).chapters["chapter-3"].body == original
+    save("chapter-60", correction, 0, correction, kind="promise", subjects=["Ivo"],
+         development="fulfillment", origin_chapter="chapter-3", origin_id=identifier)
+    summary_source = Workspace(workspace).chapters["chapter-79"].body
+    recap = "chapters/chapter-79/summary.md"
+    write_document(workspace, recap, {"source_body_sha256": body_digest(summary_source)}, "Ivo waited by the harbor.")
+
+    def discover(chapter):
+        status, body, _ = request(port, f"/api/chapters/{chapter}/continuity",
+                                  {"instruction": options["instruction"], "summaries": [recap]}, headers=headers)
+        assert status == 200, body
+        return body
+
+    old = discover("chapter-40")["suggestions"]
+    assert [row["status"] for row in old] == ["open"]
+    later = discover("chapter-80")["suggestions"]
+    assert later[0]["status"] == "fulfillment"
+    assert later[0]["occurrence"] == 2 and later[0]["paragraph"].startswith("Mira said")
+    reordered = order[:]
+    reordered.remove("flashback")
+    reordered.insert(4, "flashback")
+    project = Workspace(workspace).project.sha256
+    assert request(port, "/api/project/order", {"project_sha256": project, "order": reordered},
+                   method="PUT", headers=headers)[0] == 200
+    assert [row["status"] for row in discover("flashback")["suggestions"]] == ["open"]
+    imported_body = Workspace(workspace).chapters["imported"].body
+    imported_id = save("imported", "Mira walked.", 0, imported_body, subjects=["Mira"])
+    reordered.remove("imported")
+    reordered.insert(1, "imported")
+    project = Workspace(workspace).project.sha256
+    assert request(port, "/api/project/order", {"project_sha256": project, "order": reordered},
+                   method="PUT", headers=headers)[0] == 200
+    imported_results = discover("chapter-80")
+    assert any(row["id"] == imported_id and not row["eligible"] for row in imported_results["records"])
+    assert all(row["id"] != imported_id for row in imported_results["suggestions"])
+    damaged = workspace / "chapters/chapter-40/continuity.md"
+    damaged.write_text("---\nitems: broken\n---\n", encoding="utf-8")
+    assert discover("chapter-80")["issues"]
+    choice = {key: later[0][key] for key in ("chapter_id", "id", "sha256", "source_body_sha256")}
+    chosen = draft(continuity=[choice], context_paths=[recap])
+    payload = chosen["request_preview"]
+    assert quote in payload["messages"][1]["content"]
+    assert "Ivo waited by the harbor." in payload["messages"][1]["content"]
+    assert correction not in str(payload) and "private secret marker" not in str(payload)
+    paragraph = draft(continuity=[choice | {"excerpt": "paragraph"}])
+    assert "Mira said, " + quote in str(paragraph["request_preview"])
+    assert draft(continuity=[])["request_preview"] == first["request_preview"]
+    assert provider.requests == []
+    approved = draft(continuity=[choice])
+    status, body, _ = request(port, "/api/generations", {"approval_id": approved["approval_id"]}, headers=headers)
+    assert status == 200 and stream_events(body)[-1][1]["status"] == "completed"
+    assert [outbound.payload() for outbound in provider.requests] == [approved["request_preview"]]
+    manuscript = workspace / "chapters/chapter-3/manuscript.md"
+    pending = draft(continuity=[choice])
+    manuscript.write_bytes(manuscript.read_bytes() + b"\r\nChanged.")
+    assert discover("chapter-80")["records"][0]["stale"]
+    status, body, _ = request(port, "/api/generations", {"approval_id": pending["approval_id"]}, headers=headers)
+    assert status == 200 and stream_events(body)[-1][0] == "error"
+    assert len(provider.requests) == 1
+    run_id = next(iter((workspace / "runs").iterdir())).name
+    assert request(port, "/api/generations/" + run_id + "/accept", {}, headers=headers)[0] == 409
+
+
+def test_continuity_proposals_and_manual_recap_binding(api, workspace):
+    from app.chapter_records import body_digest
+
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    target = workspace / "chapters" / CHAPTER / "manuscript.md"
+    target.write_bytes(target.read_bytes() + b"\nMira watched the tide.\n")
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    path = f"/api/chapters/{CHAPTER}/record"
+    prose = "Mira watched the tide."
+    reply = {"events": ["Mira waits"], "ending_state": "Near the harbor", "unresolved": [], "lore_suggestions": [],
+             "continuity_proposals": [{"evidence": prose, "description": "A marked detail"}]}
+    provider.events = [TextDelta(json.dumps(reply)), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    opts = {"model": MODEL, "source_body_sha256": body_digest(chapter.body), "propose_continuity": True}
+    status, approval, _ = request(port, path + "/preview", opts, headers=headers)
+    assert status == 200, approval
+    assert "continuity_proposals" in approval["request_preview"]["messages"][0]["content"]
+    assert provider.requests == []
+    result = request(port, "/api/generations", {"approval_id": approval["approval_id"]}, headers=headers)[1]
+    assert stream_events(result)[-1][1]["status"] == "completed"
+    record = request(port, path, headers=headers)[1]
+    assert record["continuity_proposals"][0]["evidence"] == prose
+    assert len(provider.requests) == 1
+    corrupt_reply = reply | {"continuity_proposals": [{"evidence": "Invented passage."}]}
+    provider.events = [TextDelta(json.dumps(corrupt_reply)), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    bad = request(port, path + "/preview", opts | {"regenerate": True}, headers=headers)[1]
+    failed = request(port, "/api/generations", {"approval_id": bad["approval_id"]}, headers=headers)[1]
+    assert stream_events(failed)[-1][1]["status"] == "failed"
+    assert request(port, path, headers=headers)[1] == record
+    manuscript = workspace / chapter.path
+    manuscript.write_bytes(manuscript.read_bytes() + b"!\n")
+    updated = Workspace(workspace).chapters[CHAPTER]
+    edit = {"sha256": record["summary"]["sha256"], "body": record["summary"]["body"],
+            "confirm_body_sha256": body_digest(updated.body)}
+    assert request(port, path, edit | {"confirm_body_sha256": opts["source_body_sha256"]},
+                   method="PUT", headers=headers)[0] == 409
+    repaired = request(port, path, edit, method="PUT", headers=headers)[1]
+    assert repaired["stale"] is False
+    assert not repaired.get("continuity_proposals") and len(provider.requests) == 2
+
+
+def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
+    from app.providers import TokenUsage
+
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    path = f"/api/chapters/{CHAPTER}"
+    target = workspace / "chapters" / CHAPTER / "manuscript.md"
+    original_chapter = Workspace(workspace).chapters[CHAPTER]
+    front = target.read_bytes()[:-len(original_chapter.body.encode("utf-8"))]
+    quote = "Ivo slipped the key into his pocket."
+    evidence = "Mira kept the brass key in her closed fist."
+    body = "Do not regenerate this line. " + "🌊 日本語 " * 90 + "\r\n\r\n" + evidence + "\r\n" + quote + "\r\nOther prose.\r\n"
+    original = front + body.encode("utf-8")
+    target.write_bytes(original)
+    ws = Workspace(workspace)
+    opts = {"chapter_id": CHAPTER, "manuscript_sha256": ws.chapters[CHAPTER].sha256,
+            "project_sha256": ws.project.sha256,
+            "passes": [{"kind": kind, "model": MODEL} for kind in ("dialogue", "continuity", "sequencing")]}
+    harbor = "bible/locations/harbor.md"
+    opts["passes"][1]["context_paths"] = [harbor]
+    reply = {"findings": [
+        {"quote": quote, "priority": "HIGH", "reason": "Show the transfer.",
+         "evidence": evidence, "suggestion": "Have Mira hand Ivo the key."},
+        {"quote": "日本語", "priority": "LOW", "reason": "Repeated phrase.",
+         "evidence": "Invented supporting quote.", "suggestion": ""},
+    ]}
+    usage = TokenUsage(100, 24, reasoning_tokens=12)
+
+    def complete(selected):
+        return [TextDelta(selected), CompletionResult("completed", MODEL, MODEL, "stop", usage, None, None)]
+
+    def send(prepared):
+        provider.requests.append(prepared)
+        system = prepared.payload()["messages"][0]["content"]
+        if system.startswith("Check dialogue"):
+            yield from complete("malformed")
+        elif system.startswith("Check lore"):
+            yield from complete(json.dumps(reply))
+        elif system.startswith("Trace entrances"):
+            yield from complete('{"findings":[]}')
+        else:
+            yield from complete("Mira handed Ivo the key.\nHe put it in his pocket.")
+
+    provider.stream_completion = send
+    status, preview, _ = request(port, "/api/reviews/preview", opts, headers=headers)
+    assert status == 200, preview
+    assert preview["estimated_cost_usd"] is None and len(preview["unpriced_passes"]) == 3
+    assert provider.requests == []
+    payloads = [item["request_preview"] for item in preview["passes"]]
+    assert [json.loads(item["messages"][1]["content"]) for item in payloads] == [
+        {"chapter": body, "evidence": []},
+        {"chapter": body, "evidence": [{"source": harbor, "text": ws.read(harbor).body}]},
+        {"chapter": body, "evidence": []},
+    ]
+    assert len({item["messages"][0]["content"] for item in payloads}) == 3
+
+    def run(prepared, route="/api/reviews"):
+        status, response, _ = request(port, route, {"approval_id": prepared["approval_id"]}, headers=headers)
+        assert status == 200, response
+        return stream_events(response)[-1]
+
+    event, batch = run(preview)
+    assert event == "done" and batch["status"] == "partial"
+    assert [item.payload() for item in provider.requests] == payloads
+    assert "Show the transfer." not in str(payloads)
+    assert [row["status"] for row in batch["passes"]] == ["incomplete", "completed", "completed"]
+    assert batch["passes"][0]["usage"]["reasoning_tokens"] == 12
+    assert not batch["passes"][2]["findings"]
+    assert run(preview)[0] == "error"
+    assert len(provider.requests) == 3
+    assert request(port, "/api/generations?chapter_id=" + CHAPTER, headers=headers)[1]["runs"] == []
+    assert request(port, "/api/generations/" + batch["run_id"] + "/accept", {}, headers=headers)[0] == 404
+    assert "payload" not in (workspace / "runs" / batch["run_id"] / "request.json").read_text(encoding="utf-8").replace("payload_sha256", "")
+    assert target.read_bytes() == original
+
+    def send_retry(prepared):
+        provider.requests.append(prepared)
+        yield from complete('{"findings":[]}')
+
+    retry_opts = opts | {"passes": opts["passes"][:1], "retry_batch_id": batch["run_id"]}
+    status, retry, _ = request(port, "/api/reviews/preview", retry_opts, headers=headers)
+    assert status == 200, retry
+    provider.stream_completion = send_retry
+    assert run(retry)[1]["status"] == "completed"
+    assert request(port, "/api/reviews/preview", retry_opts, headers=headers)[0] == 409
+    assert len(provider.requests) == 4
+
+    finding = batch["passes"][1]["findings"][0]
+    assert finding["evidence_verified"] and finding["location"] == "exact"
+    ambiguous = batch["passes"][1]["findings"][1]
+    assert not ambiguous["evidence_verified"] and ambiguous["location"] == "ambiguous" and ambiguous["span"] is None
+    assert request(port, "/api/reviews/" + batch["run_id"] + "/findings/" + ambiguous["id"],
+                   {"decision": "selected"}, method="PUT", headers=headers)[0] == 422
+    decision_path = "/api/reviews/" + batch["run_id"] + "/findings/" + finding["id"]
+    for decision in ("dismissed", "manual", "selected"):
+        status, saved, _ = request(port, decision_path, {"decision": decision}, method="PUT", headers=headers)
+        assert status == 200, saved
+        assert saved["passes"][1]["findings"][0]["decision"] == decision
+        assert target.read_bytes() == original
+
+    revision_opts = {"batch_id": batch["run_id"], "finding_ids": [finding["id"]], "model": MODEL,
+                     "manuscript_sha256": opts["manuscript_sha256"], "project_sha256": ws.project.sha256,
+                     "instruction": "Show the handoff."}
+    provider.stream_completion = send
+    for accept in (False, True):
+        status, revision, _ = request(port, "/api/reviews/revision/preview", revision_opts, headers=headers)
+        assert status == 200, revision
+        outgoing = revision["request_preview"]["messages"][1]["content"]
+        assert "Do not regenerate" not in outgoing and quote in outgoing
+        assert str(reply["findings"][0]["reason"]) in outgoing
+        event, replacement = run(revision, "/api/generations")
+        assert event == "done" and replacement["status"] == "completed"
+        assert target.read_bytes() == original
+        command = "accept" if accept else "reject"
+        status, changed, _ = request(port, "/api/generations/" + replacement["run_id"] + "/" + command, {}, headers=headers)
+        assert status == 200, changed
+        if not accept:
+            assert target.read_bytes() == original
+    assert target.read_bytes() == original.replace(quote.encode(), b"Mira handed Ivo the key.\r\nHe put it in his pocket.")
+    assert (workspace / "runs" / replacement["run_id"] / "previous.md").read_bytes() == original
+    batches = request(port, "/api/reviews?chapter_id=" + CHAPTER, headers=headers)[1]["batches"]
+    assert all(value["stale"] for value in batches)
+    saved = request(port, path, headers=headers)[1]
+    locked = request(port, path, {"status": "locked", "sha256": saved["manuscript"]["sha256"]},
+                     method="PUT", headers=headers)[1]
+    assert locked["manuscript"]["metadata"]["status"] == "locked"
+    assert len(provider.requests) == 6
+
+
+@pytest.mark.parametrize(("operation", "expected"), [
+    ("draft", "New line."), ("continue", "First line.\n\nNew line."), ("revise", "New line. line."),
+])
+def test_review_reconstructs_full_candidates_without_accepting(api, workspace, operation, expected):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    target = workspace / "chapters" / CHAPTER / "manuscript.md"
+    initial = Workspace(workspace).chapters[CHAPTER]
+    original = target.read_bytes()[:-len(initial.body.encode())] + b"First line."
+    target.write_bytes(original)
+    provider.events = [TextDelta("New line."), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    opts = {"chapter_id": CHAPTER, "model": MODEL, "instruction": "Write new prose.",
+            "operation": operation, "draft_mode": "quick", "context_paths": []}
+    if operation == "revise":
+        opts["selection"] = [0, 5]
+    approval = request(port, "/api/context/preview", opts, headers=headers)[1]
+    _, data, _ = request(port, "/api/generations", {"approval_id": approval["approval_id"]}, headers=headers)
+    result = stream_events(data)[-1][1]
+    candidate_id = result["run_id"]
+    source = request(port, f"/api/reviews/source?chapter_id={CHAPTER}&candidate_id={candidate_id}", headers=headers)[1]
+    assert source["body"] == expected
+    assert source["creative_model"] == MODEL
+    assert target.read_bytes() == original
+    form = {"chapter_id": CHAPTER, "manuscript_sha256": source["manuscript_sha256"], "project_sha256": source["project_sha256"],
+            "candidate_id": candidate_id, "passes": [{"kind": "continuity", "model": MODEL}]}
+    preview = request(port, "/api/reviews/preview", form, headers=headers)[1]
+    assert json.loads(preview["passes"][0]["request_preview"]["messages"][1]["content"])["chapter"] == expected
+    provider.events = [TextDelta('{"findings":[]}'), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    _, data, _ = request(port, "/api/reviews", {"approval_id": preview["approval_id"]}, headers=headers)
+    reviewed = stream_events(data)[-1][1]
+    assert not reviewed["revision_ready"] and not reviewed["stale"]
+    assert target.read_bytes() == original
+    status, _, _ = request(port, "/api/generations/" + candidate_id + "/accept", {}, headers=headers)
+    assert status == 200
+    batches = request(port, "/api/reviews?chapter_id=" + CHAPTER, headers=headers)[1]["batches"]
+    assert batches[0]["revision_ready"] and not batches[0]["stale"]
+    assert len(provider.requests) == 2

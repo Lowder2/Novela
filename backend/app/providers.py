@@ -176,6 +176,7 @@ class OpenAIProvider:
 
     def prepare_completion(
         self, model: str | None, messages: Sequence[Mapping[str, str]], max_completion_tokens: int,
+        *, response_schema: dict | None = None, reasoning_effort: str | None = None,
     ) -> PreparedCompletion:
         if not isinstance(model, str) or not model or any(char.isspace() for char in model):
             raise ProviderError("Select a model ID without whitespace before preparing a provider request.")
@@ -197,6 +198,12 @@ class OpenAIProvider:
             "stream": True,
             **self._completion_extensions(model),
         }
+        if response_schema is not None:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "editorial_findings", "strict": True, "schema": response_schema,
+            }}
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
         if self._request_usage:
             payload["stream_options"] = {"include_usage": True}
         try:

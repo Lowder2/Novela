@@ -12,7 +12,8 @@ import re
 from threading import Event, Lock
 from uuid import uuid4
 
-from .chapter_records import INSTRUCTION, OUTPUT_TOKENS, body_digest, prose_word_count, read_summary, save_analysis
+from .chapter_records import INSTRUCTION, PROPOSAL_INSTRUCTION, OUTPUT_TOKENS, body_digest, prose_word_count, read_summary, save_analysis
+from .continuity import ExcerptChoice, selected_excerpts
 from .context import build_context, estimate_tokens
 from .metadata import WorkspaceError, manuscript_bytes
 from .providers import ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage
@@ -37,6 +38,9 @@ class _PendingDraft:
     selection: list[int] | None
     target_words: int
     summary_sha256: str | None = None
+    continuity: tuple[ExcerptChoice, ...] = ()
+    propose_continuity: bool = False
+    editorial: bool = False
 
 
 _generation_lock = Lock()
@@ -99,6 +103,27 @@ def _estimated_cost(rates: dict[str, float] | None, usage: TokenUsage | None) ->
     ) / 1_000_000
 
 
+def merge_candidate(body: str, candidate: str, request: dict) -> str:
+    operation = request["operation"]
+    newline = "\r\n" if "\r\n" in body and "\n" not in body.replace("\r\n", "") else "\n"
+    if operation == "draft":
+        return candidate
+    if operation == "continue":
+        separator = "" if body.endswith(newline * 2) else newline if body.endswith(newline) else newline * 2
+        return body + separator + candidate
+    selection = request.get("selection")
+    if (operation != "revise" or not isinstance(selection, list) or len(selection) != 2
+            or any(type(index) is not int for index in selection)
+            or not 0 <= selection[0] < selection[1] <= len(body)):
+        raise GenerationError("The saved revision selection is invalid.")
+    start, end = selection
+    if request.get("editorial_revision"):
+        if "\n" in body[start:end]:
+            newline = "\r\n" if "\r\n" in body[start:end] else "\n"
+        candidate = candidate.replace("\r\n", "\n").replace("\n", newline)
+    return body[:start] + candidate + body[end:]
+
+
 class DraftGeneration:
     """A backend service bound to one explicitly opened workspace and provider."""
 
@@ -112,6 +137,8 @@ class DraftGeneration:
         self._provider = provider
         self._pending: _PendingDraft | None = None
         self._catalog: list[ModelInfo] = []
+        from .editorial import EditorialReview
+        self.editorial = EditorialReview(self)
 
     def refresh_models(self) -> list[ModelInfo]:
         self._catalog = self._provider.list_models()
@@ -129,6 +156,7 @@ class DraftGeneration:
         context_paths: list[str] | None = None,
         context_hashes: dict[str, str] | None = None,
         project_sha256: str | None = None,
+        continuity: list[ExcerptChoice] | None = None,
     ) -> dict:
         """Preview offline. A new preview replaces the previous pending approval."""
         with _exclusive_generation():
@@ -142,6 +170,7 @@ class DraftGeneration:
                 context_capacity=context_capacity, operation=operation, selection=selection,
                 manuscript_sha256=manuscript_sha256, draft_mode=draft_mode,
                 context_paths=context_paths, context_hashes=context_hashes, project_sha256=project_sha256,
+                continuity=continuity,
             )
             request = self._provider.prepare_completion(**preview["request_preview"])
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
@@ -160,7 +189,7 @@ class DraftGeneration:
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, tuple(preview["source_hashes"].items()),
                 total_tokens, context_capacity, retain_prompt, operation, preview["draft_mode"],
-                preview.get("selection"), target_words,
+                preview.get("selection"), target_words, continuity=tuple(continuity or ()),
             )
             return preview | {
                 "approval_id": self._pending.approval_id,
@@ -171,6 +200,7 @@ class DraftGeneration:
 
     def prepare_chapter_record(
         self, chapter_id: str, model: str, source_body_sha256: str, regenerate: bool = False,
+        propose_continuity: bool = False,
     ) -> dict:
         with _exclusive_generation():
             _require_direct_path(self._root)
@@ -187,7 +217,7 @@ class DraftGeneration:
             if summary and summary.metadata["source_body_sha256"] == digest and not regenerate:
                 raise GenerationError("This chapter already has a current summary. Choose Regenerate to replace it.")
             request = self._provider.prepare_completion(model, [
-                {"role": "system", "content": INSTRUCTION},
+                {"role": "system", "content": INSTRUCTION + (PROPOSAL_INSTRUCTION if propose_continuity else "")},
                 {"role": "user", "content": chapter.body},
             ], OUTPUT_TOKENS)
             model_info = next((item for item in self._catalog if item.id == model), None)
@@ -198,6 +228,7 @@ class DraftGeneration:
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, ((chapter.path, digest),), total, capacity,
                 False, "chapter_record", "quick", None, 0, summary.sha256 if summary else None,
+                propose_continuity=propose_continuity,
             )
             return {
                 "approval_id": self._pending.approval_id, "provider_url": request.url,
@@ -249,6 +280,7 @@ class DraftGeneration:
                 if (summary.sha256 if summary else None) != draft.summary_sha256:
                     raise WorkspaceError("The summary changed.")
             else:
+                selected_excerpts(workspace, draft.chapter_id, list(draft.continuity))
                 for path, expected in draft.source_hashes:
                     if workspace.read(path).sha256 != expected:
                         raise WorkspaceError("A preview source changed.")
@@ -297,6 +329,10 @@ class DraftGeneration:
         if record_run:
             request["source_body_sha256"] = draft.source_hashes[0][1]
             del request["source_hashes"], request["draft_mode"], request["selection"]
+        if draft.editorial:
+            request["editorial_revision"] = True
+        if draft.continuity:
+            request["continuity"] = [choice.model_dump() for choice in draft.continuity]
         if draft.retain_prompt:
             request["payload"] = draft.request.payload()
         result = {
@@ -373,7 +409,7 @@ class DraftGeneration:
                 if record_run and result["status"] == "completed":
                     saved = save_analysis(
                         self._root, draft.chapter_id, draft.source_hashes[0][1], draft.summary_sha256,
-                        directory, candidate.getvalue(), cancelled,
+                        directory, candidate.getvalue(), cancelled, draft.propose_continuity,
                     )
                     if not saved:
                         result.update(status="cancelled")
@@ -410,6 +446,11 @@ class DraftGeneration:
         _require_direct_path(directory)
         return directory
 
+    def _read_request(self, run_id: str) -> dict:
+        path = self._run_directory(run_id) / "request.json"
+        _require_direct_path(path)
+        return json.loads(path.read_bytes())
+
     def read_candidate(self, run_id: str) -> dict:
         """Read the status and visible candidate without exposing the retained prompt."""
         directory = self._run_directory(run_id)
@@ -417,7 +458,7 @@ class DraftGeneration:
         _require_direct_path(result_path)
         with result_path.open(encoding="utf-8") as stream:
             result = json.load(stream)
-        if result.get("operation") == "chapter_record":
+        if result.get("operation") in {"chapter_record", "editorial_review"}:
             raise FileNotFoundError("Draft run not found.")
         candidate = directory / "candidate.md"
         if candidate.exists() or candidate.is_symlink():
@@ -442,7 +483,7 @@ class DraftGeneration:
                 continue
             _require_direct_path(path)
             result = json.loads(path.read_text(encoding="utf-8"))
-            if result["chapter_id"] == chapter_id and result.get("operation") != "chapter_record":
+            if result["chapter_id"] == chapter_id and result.get("operation") not in {"chapter_record", "editorial_review"}:
                 results.append(result)
         return sorted(results, key=lambda result: result["started_at"], reverse=True)
 
@@ -465,10 +506,7 @@ class DraftGeneration:
             result, candidate = review["result"], review["candidate"]
             if result["status"] != "completed" or result.get("rejected_at") or not candidate.strip():
                 raise GenerationError("Only a completed run with draft text can be accepted.")
-            request_path = directory / "request.json"
-            _require_direct_path(request_path)
-            with request_path.open(encoding="utf-8") as stream:
-                request = json.load(stream)
+            request = self._read_request(run_id)
             chapter_id = request["chapter_id"]
             operation = request["operation"]
             if (request["run_id"] != run_id or result["run_id"] != run_id
@@ -476,6 +514,10 @@ class DraftGeneration:
                     or result.get("operation", "draft") != operation):
                 raise GenerationError("The draft run records do not agree.")
             workspace = Workspace(self._root)
+            if request.get("editorial_revision"):
+                for path, expected in request["source_hashes"].items():
+                    if workspace.read(path).sha256 != expected:
+                        raise GenerationError("An editorial revision source changed. Preview a fresh replacement.")
             if workspace.project.sha256 != request["source_hashes"].get(workspace.project.path):
                 raise GenerationError("Project metadata changed since the preview. Generate a fresh candidate.")
             chapter = workspace.chapters.get(chapter_id)
@@ -485,23 +527,17 @@ class DraftGeneration:
                 raise GenerationError("The target chapter is locked.")
             if chapter.sha256 != request["source_hashes"].get(chapter.path):
                 raise GenerationError("The manuscript changed since the preview. Generate a fresh candidate.")
+            try:
+                selected_excerpts(workspace, chapter_id, [
+                    ExcerptChoice.model_validate(choice) for choice in request.get("continuity", [])
+                ])
+            except ValueError:
+                raise GenerationError("Selected continuity changed. Prepare a fresh candidate.") from None
             target = workspace.resolve(chapter.path)
             original = target.read_bytes()
             if sha256(original).hexdigest() != chapter.sha256:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
-            body = candidate
-            if operation == "continue":
-                newline = "\r\n" if "\r\n" in chapter.body and "\n" not in chapter.body.replace("\r\n", "") else "\n"
-                separator = "" if chapter.body.endswith(newline * 2) else newline if chapter.body.endswith(newline) else newline * 2
-                body = chapter.body + separator + candidate
-            elif operation == "revise":
-                selection = request.get("selection")
-                if (not isinstance(selection, list) or len(selection) != 2
-                        or any(type(index) is not int for index in selection)
-                        or not 0 <= selection[0] < selection[1] <= len(chapter.body)):
-                    raise GenerationError("The saved revision selection is invalid.")
-                start, end = selection
-                body = chapter.body[:start] + candidate + chapter.body[end:]
+            body = merge_candidate(chapter.body, candidate, request)
             updated = manuscript_bytes(original, chapter, body)
             backup = directory / "previous.md"
             if backup.exists() or backup.is_symlink():
@@ -540,6 +576,9 @@ class DraftGeneration:
                         status="incomplete", finished_at=_now(),
                         error={"message": "Novela stopped before the generation finished."},
                     )
+                    for review_pass in result.get("passes", []):
+                        if review_pass["status"] in {"queued", "running"}:
+                            review_pass["status"] = "incomplete"
                     _write_result(directory, result)
                     recovered += 1
             return recovered
