@@ -1,5 +1,6 @@
 """Workspace validation, portable path boundaries, and atomic file replacement."""
 
+from contextlib import ExitStack
 from os import walk
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -7,6 +8,9 @@ from tempfile import NamedTemporaryFile
 from typing import Literal
 from uuid import uuid4
 
+from pydantic import ValidationError
+
+from .author_tools import ImportPart, ParagraphRhythm
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list, required_text
 
 DraftMode = Literal["quick", "structured"]
@@ -57,6 +61,10 @@ class Workspace:
         self.use_previous_summary = self.project.metadata.get("use_previous_chapter_summary", False)
         if type(self.use_previous_summary) is not bool:
             raise WorkspaceError("project.md: use_previous_chapter_summary must be true or false")
+        try:
+            self.paragraph_rhythm = ParagraphRhythm.model_validate(self.project.metadata.get("paragraph_rhythm", {}))
+        except ValidationError:
+            raise WorkspaceError("project.md: paragraph_rhythm must contain a valid preference and word range") from None
         self.context_review = path_list(self.project, "context_review_chapters")
         if any(chapter_id not in self.order for chapter_id in self.context_review):
             raise WorkspaceError("project.md: context_review_chapters must name existing chapters")
@@ -165,29 +173,43 @@ class Workspace:
         self.update_project({"chapter_order": order})
 
     def insert_chapter(self, title: str, position: int, opening_notes: str = "") -> str:
-        if not title.strip() or not 0 <= position <= len(self.order):
-            raise WorkspaceError("Provide a chapter title and a valid insertion position.")
-        chapter_id = "ch-" + uuid4().hex
-        manuscript = self.resolve(f"chapters/{chapter_id}/manuscript.md", missing_ok=True)
-        manuscript.parent.mkdir()
-        notes_path = f"chapters/{chapter_id}/notes.md"
-        notes = manuscript.with_name("notes.md")
-        context = [notes_path] if opening_notes.strip() else []
-        try:
-            manuscript.write_bytes(new_markdown({"id": chapter_id, "title": title.strip(), "status": "draft",
-                                                 "canon_status": "canonical", "context": context}))
-            if context:
-                notes.write_bytes(new_markdown({"status": "planned"}, opening_notes))
-            order = self.order[:position] + [chapter_id] + self.order[position:]
+        return self._insert_chapters([(title, "")], position, "canonical", opening_notes)[0]
+
+    def import_chapters(self, parts: list[ImportPart], position: int) -> list[str]:
+        return self._insert_chapters([(part.title, part.body) for part in parts], position, "noncanonical")
+
+    def _insert_chapters(
+        self, chapters: list[tuple[str, str]], position: int, canon_status: str, opening_notes: str = "",
+    ) -> list[str]:
+        if not chapters or any(not title.strip() for title, _ in chapters) or not 0 <= position <= len(self.order):
+            raise WorkspaceError("Provide chapter titles and a valid insertion position.")
+        chapter_ids = []
+        with ExitStack() as rollback:
+            for title, body in chapters:
+                chapter_id = "ch-" + uuid4().hex
+                path = f"chapters/{chapter_id}/manuscript.md"
+                manuscript = self.resolve(path, missing_ok=True)
+                manuscript.parent.mkdir()
+                rollback.callback(manuscript.parent.rmdir)
+                notes_path = f"chapters/{chapter_id}/notes.md"
+                context = [notes_path] if opening_notes.strip() else []
+                fields = {"id": chapter_id, "title": title.strip(), "status": "draft",
+                          "canon_status": canon_status, "context": context}
+                with self.resolve(path, missing_ok=True).open("xb") as stream:
+                    rollback.callback(manuscript.unlink, missing_ok=True)
+                    stream.write(new_markdown(fields, body))
+                if context:
+                    notes = self.resolve(notes_path, missing_ok=True)
+                    with notes.open("xb") as stream:
+                        rollback.callback(notes.unlink, missing_ok=True)
+                        stream.write(new_markdown({"status": "planned"}, opening_notes))
+                chapter_ids.append(chapter_id)
+            order = self.order[:position] + chapter_ids + self.order[position:]
             neighbors = self.order[max(0, position - 1):position + 1]
             review = list(dict.fromkeys([*self.context_review, *neighbors]))
             self.update_project({"chapter_order": order, "context_review_chapters": review})
-        except BaseException:
-            notes.unlink(missing_ok=True)
-            manuscript.unlink(missing_ok=True)
-            manuscript.parent.rmdir()
-            raise
-        return chapter_id
+            rollback.pop_all()
+        return chapter_ids
 
     def update_project(self, fields: dict) -> None:
         target = self.resolve("project.md")

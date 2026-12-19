@@ -147,7 +147,7 @@ cd backend
 
 On Linux/macOS use `../.venv/bin/python -m pytest` from the same directory. The tests use temporary copies of the fictional sample. Symlink tests skip explicitly if the host does not allow symlink creation; Windows junction tests also cover redirected directory boundaries.
 
-See [TechDoc.md](docs/TechDoc.md) for the architecture and file contracts, and [Novela-Next-Milestones.md](docs/Novela-Next-Milestones.md) for the roadmap and verification results.
+See [TechDoc.md](docs/TechDoc.md) for the architecture and file contracts, and [Performance-Benchmark.md](docs/Performance-Benchmark.md) for the offline performance baseline.
 
 The repository currently contains:
 
@@ -158,7 +158,7 @@ backend/
   pyproject.toml
 docs/
   TechDoc.md    # v0.2 baseline and Phase A schema decisions
-  Novela-Next-Milestones.md # Roadmap and verification results
+  Performance-Benchmark.md # Offline performance baseline
 examples/
   sample-novel/ # Fictional Markdown/YAML workspace
 frontend/       # React writing view and Vite development configuration

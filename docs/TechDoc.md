@@ -302,6 +302,8 @@ Run one Uvicorn process on IPv4 loopback using `app.main:create_app`. `NOVELA_WO
 | `GET/POST /api/documents`, `GET/PUT /api/documents/{path}` | List available Markdown, chapter eligibility, recap availability and Story Bible names. Create, read and save raw author documents. |
 | `PUT /api/project/previous-summary`, `PUT /api/project/context-review` | Save the workspace's previous-summary preference and acknowledge a chapter's context review after an insertion. |
 | `POST /api/chapters/{id}/context-suggestions` | Match eligible Story Bible titles and aliases against the current instruction and explicitly selected eligible recaps. |
+| `PUT /api/project/paragraph-rhythm`, `POST /api/chapters/style-check` | Save an optional workspace paragraph word range and check supplied manuscript or candidate text locally. |
+| `POST /api/chapters/import/preview`, `POST /api/chapters/import` | Preview chapter boundaries in supplied text and insert selected sections in source order as noncanonical drafts. |
 | `POST /api/bible`, `GET/PUT /api/bible/{path}` | Create a named entry or read and save structured fields on its existing Markdown file. Creation returns 201 with an entry or 200 with possible duplicates for author review. |
 | `GET /api/providers`, `POST /api/models/refresh` | Inspect the active provider and explicitly fetch its model catalog. Use backend environment variables to configure one compatible custom model instead of Venice. |
 | `POST /api/context/preview`, `POST /api/generations` | Prepare an offline preview and approve a one-use request. Stream persisted candidate text. |
@@ -343,6 +345,14 @@ The workspace stores the **Use previous chapter summary** preference in `project
 The draft panel shows each selected reference and the approximate token count for recaps. Authors can remove references for the current request, select eligible older recaps, or choose suggested Story Bible entries. Suggestions use case-insensitive title and alias matches against the instruction and selected eligible recaps. They make no model calls. Insertion can create a target-local `notes.md` with opening conditions and adds affected reading-order neighbors to the project's review list. Acknowledging review clears the flag without editing chapter files.
 
 The writing panel submits the effective reference list and hashes from the visible choices. The backend rechecks context eligibility and source hashes at preview and again on approval. An explicit empty list omits chapter references while keeping the writer's selected shared directives. API and CLI callers using saved chapter context retain that behavior. No recap is a substitute for another chapter's missing summary.
+
+### Author preferences and manuscript import
+
+Optional paragraph-rhythm checks use the workspace's `paragraph_rhythm` preference. Authors choose a minimum and maximum words per paragraph. Python counts prose in the current manuscript editor or candidate and reports outliers with original line numbers and excerpts. Headings, code fences, quotes, lists, tables and scene dividers are outside the prose check. Findings are advisory and do not change manuscripts, generation settings, or acceptance rules.
+
+**Import manuscript** accepts UTF-8 Markdown or plain text from a local file or pasting. Preview can split at level-one headings, level-two headings, or lines starting with Chapter, or treat the source as one chapter. The preview displays source line numbers and excerpts. The author selects a subset and the backend preserves its source order and exact section text. The original file stays untouched. Preview and import run locally and require no model calls.
+
+Import requires matching project and preview digests. Selected sections enter as unlocked, noncanonical drafts with stable chapter IDs and empty context. Novela publishes the new order after all new chapters are written and rolls back staged chapters if the batch fails. Existing neighbor review flags use the normal chapter insertion rules.
 
 ## 7. Frontend design
 
@@ -437,7 +447,7 @@ The private writing pilot is underway. Completing it and finishing release revie
 - [x] Model-specific configuration is editable without code changes, and unavailable models fail visibly.
 - [x] All manuscripts and Story Bible entries remain readable in a normal text editor if the application is removed.
 
-Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked streams with empty choices, usage and failures, and one authorized live inference smoke test. See [Novela-Next-Milestones.md](Novela-Next-Milestones.md) for current verification results. Earlier results are in the Git history of `docs/Progress.md`.
+Verification covers context ordering and eligibility, file traversal, atomic saves, locked chapter and stale-base rejection, mocked streams with empty choices, usage and failures, and one authorized live inference smoke test. The milestone pull requests record feature verification. The [offline performance benchmark](Performance-Benchmark.md) records backend timings and probe results.
 
 ### Open decisions
 

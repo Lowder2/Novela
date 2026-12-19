@@ -20,7 +20,19 @@ export type Project = {
   draft_mode: DraftMode;
   use_previous_chapter_summary: boolean;
   context_review_chapters: string[];
+  paragraph_rhythm: ParagraphRhythm;
   chapters: ChapterSummary[];
+};
+
+export type ParagraphRhythm = { enabled: boolean; min_words: number; max_words: number };
+export type ParagraphReport = {
+  paragraphs: number;
+  findings: { line: number; words: number; kind: 'short' | 'long'; excerpt: string }[];
+};
+export type ImportSplit = 'single' | 'heading-1' | 'heading-2' | 'chapter-line';
+export type ImportPreview = {
+  preview_sha256: string;
+  chapters: { index: number; title: string; line: number; word_count: number; excerpt: string }[];
 };
 
 export type Document = { body: string; metadata: Record<string, unknown>; sha256: string };

@@ -1,9 +1,9 @@
 # Novela — repository instructions
 
 ## Source of truth
-- Read `docs/TechDoc.md` and `docs/Novela-Next-Milestones.md` before making changes. `docs/TechDoc.md` defines the approved architecture. `docs/Novela-Next-Milestones.md` defines the milestone order, scope, and acceptance criteria and tracks implementation progress.
+- Read `docs/TechDoc.md` before making changes. It defines the approved architecture. Use the user's request and any agreed implementation plan for the current scope and acceptance criteria.
 - Follow the user's latest explicit instructions. If they change the design, record the change in the docs; do not silently expand scope.
-- Work in small milestones with tests. At the end of a task, record the actual changes, commands and tests run, results, unresolved issues, and the next step in `docs/Novela-Next-Milestones.md`. Never report unrun tests as passing.
+- Work in small milestones with tests. Record the actual changes, commands and tests run, results, unresolved issues, and the next step in the task handoff or pull request. Never report unrun tests as passing.
 
 ## Architecture guardrails
 - Local-first, single-author, novel-agnostic application. Python/FastAPI backend; React/TypeScript/Vite frontend using Node.js tooling.
