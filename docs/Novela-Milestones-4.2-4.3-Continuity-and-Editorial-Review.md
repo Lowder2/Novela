@@ -169,3 +169,22 @@ Use temporary workspaces, fictional text and recorded mock payloads. Add regress
 Run the backend suite with `python -m pytest -q -rs backend` in the repository environment, `npm run build` in `frontend` and `git diff --check`. Smoke-test the writing view on desktop and a narrow viewport with a mocked provider. Record actual commands, pass and skip counts, failures and any untested paths. Do not infer live editorial quality or real billing from mocked tests.
 
 Update `docs/TechDoc.md` for changed storage, approval and context behavior. Report files changed, one sample before/after payload comparison, provider call counts, remaining limitations and the next step for each milestone. Keep unrelated refactors and additional product features outside this handoff.
+
+## Review Chapter usability refinement
+
+The normal review view now uses a shared model selector and a five-pass checklist. Dialogue, lore and sequencing remain selected by default. Model, completion and structured-output overrides live in collapsed Advanced settings. Inheriting passes start with the 1,600-token completion ceiling and instruction-based JSON. The model reset action clears the pass model overrides. Evidence is selected independently through one section and the preview shows the sources the server actually included. The bounded reader keeps configurations in place and scrolls to the highlighted passage when opened from a finding.
+
+`EditorialReview.tsx` implements the configuration, evidence, reader and approval presentation. `App.tsx` supplies the catalog refresh state and scopes the view to the active workspace and review source. `styles.css` contains the responsive layout. `TechDoc.md` records the current UI and attachment contract.
+
+The default three-pass setup still previews three independent provider payloads. In a fictional mixed-evidence check, dialogue carried the chapter alone, lore carried one chosen Story Bible entry, and sequencing carried one chosen earlier manuscript. Preview made zero completion calls. Approval sent three requests, each matching its previewed payload.
+
+| Check | Result |
+| --- | --- |
+| `.venv/Scripts/python.exe -m pytest backend/tests -q` | 254 passed. Two real-symlink tests skipped because Windows denied symlink creation with `WinError 1314`. |
+| `npm --prefix frontend run build` | TypeScript checking and the Vite production build passed. |
+| Playwright and Chrome against the loopback app with a mock provider | Passed at 1366×768 and 390×844. The desktop viewport contained all five passes and the preview button with disclosures closed. The checks covered shared and per-pass settings, review without a Story Bible, exact evidence and payloads, approval invalidation, the long-source reader, passage navigation and ordinary draft generation. |
+| `git diff --check` | Passed. |
+
+The browser checks used fictional workspaces and a local mock. They establish request and interface behavior. Live editorial quality and billing were outside this check.
+
+The review API has no dedicated attachment for the current chapter's original plot beats. A direct attachment would require a separate API change. Reviews can use the chapter alone, and existing eligible evidence remains selectable.
