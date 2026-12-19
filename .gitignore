@@ -243,3 +243,4 @@ node_modules/
 **/.novela-revisions/
 **/.novela-sources/
 **/.novela-assets/
+.vscode/settings.json

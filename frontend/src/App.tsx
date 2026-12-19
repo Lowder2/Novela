@@ -1424,8 +1424,10 @@ export default function App() {
                 </div>
               </div>
             )}
-            {view === 'Review' && chapter && <EditorialReview chapter={chapter} chapterId={chapterId}
+            {view === 'Review' && chapter && <EditorialReview key={JSON.stringify([project.workspace_id, chapterId, reviewSource])}
+              chapter={chapter} chapterId={chapterId}
               projectId={project.id} projectHash={project.sha256} workspaceId={project.workspace_id} candidateId={reviewSource}
+              catalogVersion={catalogRequest.current} catalogLoading={catalogLoading} catalogError={catalogError}
               models={models ?? []} files={files.filter(file => !file.issue).map(file => ({
                 path: file.path, label: contextTitle(file, file.path), profile_context: file.profile_context,
               }))} continuity={continuityChoices} busy={!!busy} unsaved={hasEdits} retainPrompt={false}
