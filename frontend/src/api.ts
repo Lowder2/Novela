@@ -49,7 +49,7 @@ export type Model = {
   id: string;
   context_capacity: number | null;
   offline: boolean | null;
-  review_capabilities?: { structured: boolean; low_reasoning: boolean };
+  review_capabilities?: { structured: boolean };
 };
 
 export type Operation = 'draft' | 'continue' | 'revise';
@@ -68,7 +68,7 @@ export type Preview = {
   approval_id: string;
   provider_url: string;
   request_preview: Record<string, unknown>;
-  manifest: { path: string; estimated_tokens: number; title?: string }[];
+  manifest: { path: string; estimated_tokens: number; title?: string; eligible?: boolean }[];
   warnings: string[];
   budget: {
     estimated_input_tokens: number;
@@ -88,6 +88,7 @@ export type Result = {
   operation?: Operation | 'chapter_record';
   target_words?: number;
   word_count?: number;
+  candidate_warnings?: string[];
   estimated_cost_usd?: number | null;
   accepted_at?: string;
   rejected_at?: string;
