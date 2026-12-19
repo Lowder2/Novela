@@ -74,7 +74,7 @@ class ReviewOptions(StrictModel):
 
 
 class ReviewDecision(StrictModel):
-    decision: Literal["dismissed", "manual", "selected", "open"]
+    decision: Literal["dismissed", "manual", "selected", "open", "addressed"]
 
 
 class RevisionOptions(Evidence):

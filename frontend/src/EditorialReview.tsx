@@ -14,7 +14,7 @@ const passes = [
   ['appearance', 'Appearance and visual continuity', 'Check physical descriptions, clothing, and visual consistency.'],
 ] as const;
 type Pass = typeof passes[number][0];
-type Decision = 'open' | 'dismissed' | 'manual' | 'selected';
+type Decision = 'open' | 'dismissed' | 'manual' | 'selected' | 'addressed';
 type Preferences = {
   shared: string; enabled: Pass[]; overrides: Partial<Record<Pass, string>>;
   sharedStructured: boolean; structured: Partial<Record<Pass, boolean>>;
@@ -25,6 +25,7 @@ type Finding = {
   id: string; pass: Pass; quote: string; priority: string; reason: string; evidence: string; suggestion: string;
   location: string; span: [number, number] | null; decision: Decision; evidence_verified: boolean;
 };
+export type ManualFinding = { batchId: string; item: Finding; saved: boolean };
 type ReviewPass = {
   kind: Pass; status: 'queued' | 'running' | 'completed' | 'failed' | 'incomplete' | 'cancelled';
   findings: Finding[]; limited?: boolean;
@@ -98,6 +99,113 @@ function ReviewPassStatuses({ rows }: { rows: ReviewPass[] }) {
   </ul>;
 }
 
+function FindingPriority({ priority }: { priority: string }) {
+  return <span className="finding-badge" data-priority={priority}>
+    <span className="visually-hidden">Priority </span>{priority}
+  </span>;
+}
+
+function FindingGuidance({ item }: { item: Finding }) {
+  return <>
+    <section className="finding-comment">
+      <h5>Editorial comment</h5>
+      <p>{item.reason}</p>
+    </section>
+    <section className="finding-suggestion">
+      <div className="finding-heading">
+        <h5>Suggested fix</h5>
+        {item.suggestion && <small>Reviewer guidance</small>}
+      </div>
+      {item.suggestion ? <p>{item.suggestion}</p> : <p className="finding-help">No recommendation provided.</p>}
+    </section>
+  </>;
+}
+
+export function ManualFindingPanel({ item, busy, onBack }: { item: Finding; busy: boolean; onBack: () => void }) {
+  const content = <>
+    <div className="finding-heading"><h4>{labelFor(item.pass)}</h4><FindingPriority priority={item.priority} /></div>
+    <FindingGuidance item={item} />
+    <button type="button" disabled={busy} onClick={onBack}>Back to finding</button>
+  </>;
+  return <>
+    <aside className="manual-finding-panel manual-finding-sidebar" aria-label="Active finding">
+      <h3>Active finding</h3>
+      {content}
+    </aside>
+    <details className="manual-finding-panel manual-finding-disclosure" open>
+      <summary>Active finding</summary>
+      {content}
+    </details>
+  </>;
+}
+
+function EditorialFinding({ item, batch, matchingSource, pending, reviewRunning, locked, canAddress, onJump, onDecide }: {
+  item: Finding; batch?: Batch; matchingSource: boolean; pending: boolean; reviewRunning: boolean; locked: boolean;
+  canAddress: boolean; onJump: (span: [number, number]) => void; onDecide: (item: Finding, decision: Decision) => void;
+}) {
+  const span = item.location === 'exact' ? item.span : null;
+  const stale = !!batch?.stale;
+  const canEdit = !!batch?.revision_ready && !locked;
+  const selected = item.decision === 'selected';
+  const addressed = item.decision === 'addressed';
+  const closed = item.decision === 'dismissed' || addressed;
+
+  return <article className="editorial-finding" aria-labelledby={`finding-${item.id}`}>
+    <header className="finding-header">
+      <h4 id={`finding-${item.id}`} tabIndex={-1}>{labelFor(item.pass)}</h4>
+      <div className="finding-heading">
+        {addressed && <span className="finding-badge" data-decision="addressed">Addressed</span>}
+        <FindingPriority priority={item.priority} />
+      </div>
+    </header>
+
+    <section className="finding-passage">
+      <div className="finding-heading">
+        <h5>Manuscript passage</h5>
+        <span className="finding-badge" data-verification={span && !stale ? 'verified' : 'unverified'}>
+          {!span ? 'Unverified passage' : stale ? 'Earlier version' : 'Verified passage'}
+        </span>
+      </div>
+      <blockquote className="prose">{item.quote}</blockquote>
+      {span && matchingSource && !stale && <button type="button" className="finding-jump"
+        disabled={pending && !reviewRunning} onClick={() => onJump(span)}>Jump to passage</button>}
+      {!span ? <p className="finding-help">
+        {item.location === 'ambiguous' ? 'This quotation appears more than once in the reviewed prose.'
+          : 'This quotation was not found in the reviewed prose.'}{' '}
+        Jump to passage and revision selection require a unique match.
+        {canEdit && ' Edit myself opens the manuscript without selecting a passage.'}
+      </p> : stale ? <p className="finding-help">The reviewed prose has changed. Jump to passage and revision selection are unavailable.</p>
+        : !matchingSource && <p className="finding-help">Open the matching review source to jump to this passage.</p>}
+    </section>
+
+    <FindingGuidance item={item} />
+
+    <details className="finding-evidence">
+      <summary>Supporting evidence
+        {item.evidence && <span className="finding-badge" data-verification={item.evidence_verified ? 'verified' : 'unverified'}>
+          {item.evidence_verified ? 'Verified quotation' : 'Unverified quotation'}
+        </span>}
+      </summary>
+      {item.evidence ? <blockquote>{item.evidence}</blockquote> : <p className="finding-help">No supporting quotation provided.</p>}
+    </details>
+
+    <footer className="actions finding-actions" role="group" aria-label="Author actions">
+      <button type="button" disabled={pending || !batch} onClick={() => onDecide(item, closed ? 'open' : 'dismissed')}>
+        {closed ? 'Reopen finding' : 'Dismiss'}
+      </button>
+      {!addressed && <>
+        <button type="button" disabled={pending || !canEdit} onClick={() => onDecide(item, 'manual')}>Edit myself</button>
+        <button type="button" disabled={pending || !span || !batch || stale} aria-pressed={selected}
+          onClick={() => onDecide(item, selected ? 'open' : 'selected')}>
+          {selected ? 'Remove from revision' : 'Select for revision'}
+        </button>
+      </>}
+      {canAddress && item.decision === 'manual' && <button type="button" disabled={pending}
+        onClick={() => onDecide(item, 'addressed')}>Mark as addressed</button>}
+    </footer>
+  </article>;
+}
+
 function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecution; onCancel: () => void }) {
   const { passes: rows, runId, startedAt, finishedAt, cancelRequested, error } = execution;
   const [now, setNow] = useState(() => performance.now());
@@ -139,7 +247,10 @@ function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecu
       </> : finishedMessage}
     </p>
     {error && <p role="alert" className="review-status-error">{error}</p>}
-    <ReviewPassStatuses rows={rows} />
+    <details className="review-secondary">
+      <summary>Review diagnostics</summary>
+      <ReviewPassStatuses rows={rows} />
+    </details>
   </section>;
 }
 
@@ -179,14 +290,15 @@ function EvidenceChoices({ files, continuity, value, onChange }: {
 
 export function EditorialReview({ chapter, chapterId, workspaceId, projectId, projectHash, candidateId, models, catalogVersion,
   completionSettings,
-  catalogLoading, catalogError, files, continuity,
+  catalogLoading, catalogError, files, continuity, returnFinding,
   busy, unsaved, retainPrompt, onRefreshModels, onAction, onClose, onSaved, onManualEdit, renderProse, renderCandidateStatus, onCopyCandidate }: {
   chapter: Chapter; chapterId: string; workspaceId: string; projectId: string; projectHash: string; candidateId: string | null;
   models: Model[]; catalogVersion: number; catalogLoading: boolean; catalogError: string;
   completionSettings: CompletionSettings;
   files: EvidenceFile[]; continuity: ContinuityChoice[]; busy: boolean; unsaved: boolean; retainPrompt: boolean;
   onRefreshModels: () => void; onAction: (label: string, action: () => Promise<void>) => void;
-  onClose: () => void; onSaved: () => Promise<void>; onManualEdit: (span: [number, number] | null) => void;
+  returnFinding: ManualFinding | null;
+  onClose: () => void; onSaved: () => Promise<void>; onManualEdit: (finding: ManualFinding) => void;
   renderProse: (text: string) => ReactNode;
   renderCandidateStatus: (result: Result) => ReactNode;
   onCopyCandidate: (text: string) => void;
@@ -195,14 +307,14 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const [prefs, setPrefs] = useState(() => storedPreferences(storageKey));
   const [loadedSource, setSource] = useState<Source | null>(null);
   const [batches, setBatches] = useState<Batch[]>([]);
-  const [batchId, setBatchId] = useState('');
+  const [batchId, setBatchId] = useState(returnFinding?.batchId ?? '');
   const [prepared, setPrepared] = useState<{
     preview: BatchPreview; source: Source; catalogVersion: number; retainPrompt: boolean;
   } | null>(null);
   const [evidence, setEvidence] = useState<Partial<Record<Pass, Evidence>>>({});
   const [evidencePass, setEvidencePass] = useState<Pass | null>(null);
   const { completion_limits_enabled: limitsEnabled, default_completion_tokens: defaultCeiling } = completionSettings;
-  const [showKeep, setShowKeep] = useState(false);
+  const [showKeep, setShowKeep] = useState(returnFinding?.item.priority === 'KEEP');
   const [showDismissed, setShowDismissed] = useState(false);
   const [error, setError] = useState('');
   const [execution, setExecution] = useState<ReviewExecution | null>(null);
@@ -216,6 +328,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const [replacement, setReplacement] = useState<{ result: Result; text: string; selected: string } | null>(null);
   const controller = useRef<AbortController | null>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const returnFocus = useRef(returnFinding?.item.id);
   const readerDialog = useRef<HTMLDialogElement>(null);
   const markedPassage = useRef<HTMLElement>(null);
   const previewHeading = useRef<HTMLHeadingElement>(null);
@@ -262,10 +375,23 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     api<Source>(sourceRoute, undefined, workspaceId).then(value => { if (!ignore) setSource(value); })
       .catch(err => { if (!ignore) setError(errorMessage(err)); });
     api<{ batches: Batch[] }>(route, undefined, workspaceId).then(value => {
-      if (!ignore) { setBatches(value.batches); setBatchId(value.batches[0]?.run_id ?? ''); }
+      if (!ignore) {
+        setBatches(value.batches);
+        setBatchId(current => value.batches.some(batch => batch.run_id === current) ? current : (value.batches[0]?.run_id ?? ''));
+      }
     }).catch(err => { if (!ignore) setError(errorMessage(err)); });
     return () => { ignore = true; controller.current?.abort(); };
   }, [route, chapter.manuscript.sha256, projectHash, candidateId, chapterId, workspaceId]);
+
+  useEffect(() => {
+    const id = returnFocus.current;
+    if (!id || !batch || batch.run_id !== returnFinding?.batchId || busy || working) return;
+    const finding = document.getElementById(`finding-${id}`);
+    if (!finding) return;
+    returnFocus.current = undefined;
+    finding.focus({ preventScroll: true });
+    finding.scrollIntoView({ block: 'start' });
+  }, [batch, returnFinding, busy, working]);
 
   useEffect(() => {
     const modal = readerDialog.current;
@@ -415,7 +541,12 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     act('Saving review decision…', async () => {
       const updated = await put<Batch>('/reviews/' + batch.run_id + '/findings/' + item.id, { decision }, workspaceId);
       setBatches(previous => previous.map(value => value.run_id === updated.run_id ? updated : value));
-      if (decision === 'manual') onManualEdit(item.span);
+      if (decision === 'manual') {
+        if (!updated.revision_ready || updated.source.source_body_sha256 !== chapter.source_body_sha256) {
+          throw new Error('The reviewed prose changed. Reopen the chapter before editing this finding.');
+        }
+        onManualEdit({ batchId: batch.run_id, item, saved: false });
+      }
     });
   }
 
@@ -460,13 +591,15 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   }
 
   const groups = new Map<string, Finding[]>();
-  for (const pass of findingPasses) {
-    for (const item of pass.findings) {
-      if ((!showKeep && item.priority === 'KEEP') || (!showDismissed && item.decision === 'dismissed')) continue;
-      const key = item.span?.join(':') ?? item.quote;
+  const findingsByCategory = findingPasses.map(pass => {
+    const visible = pass.findings.filter(item => (showKeep || item.priority !== 'KEEP') &&
+      (showDismissed || item.decision !== 'dismissed'));
+    for (const item of visible) {
+      const key = item.span ? `span:${item.span.join(':')}` : `quote:${item.quote}`;
       groups.set(key, [...groups.get(key) ?? [], item]);
     }
-  }
+    return { kind: pass.kind, count: visible.length };
+  }).filter(category => category.count > 0);
   const hasFindings = findingPasses.some(pass => pass.findings.length > 0);
   const pending = working || busy;
   const validLimits = !limitsEnabled || prefs.enabled.every(kind => !limitOverrideFor(kind) || validOverride(Number(limitOverrideFor(kind))));
@@ -671,97 +804,90 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     </section>}
     {execution && <ReviewExecutionStatus execution={execution} onCancel={() => void cancelReviews()} />}
 
-    {(batch || hasFindings || (!reviewRunning && batches.length > 0)) && <section className="review-findings">
-      <h3>Findings</h3>
-      {!reviewRunning && batches.length > 0 && <label>Review batch <select value={batchId} disabled={pending} onChange={e => {
-        setBatchId(e.target.value); setReplacementPreview(null); setReplacement(null); setManualModel(null);
-      }}>
-        {streamedRun && <option value={streamedRun}>Current batch · streamed results</option>}
-        {batches.map(value => <option key={value.run_id} value={value.run_id}>
-          {new Date(value.started_at).toLocaleString()} · {value.status} · {value.source.candidate_id ? 'candidate' : 'saved manuscript'}
-        </option>)}
-      </select></label>}
-      {batch && <>
-        {batch.stale && <p className="notice">The reviewed prose has changed. These findings refer to the earlier version.</p>}
-        {!batch.stale && !batch.revision_ready && <p className="hint">Accept the reviewed candidate before applying a manuscript revision.</p>}
-        {batch.run_id !== execution?.runId && <>
-          {batch.error && <p className="notice">{batch.error.message}</p>}
-          <ReviewPassStatuses rows={batch.passes} />
+    {(batch || streamedPasses || (!reviewRunning && batches.length > 0)) && <section className="review-findings" aria-labelledby="review-findings-heading">
+      <h3 id="review-findings-heading">Findings</h3>
+      {findingsByCategory.length > 0 && <dl className="findings-summary" aria-label="Visible findings by review category">
+        {findingsByCategory.map(({ kind, count }) => <div key={kind}>
+          <dt>{labelFor(kind)}</dt><dd>{count}</dd>
+        </div>)}
+      </dl>}
+      {hasFindings && <div className="actions findings-filters">
+        <label><input type="checkbox" checked={showKeep} onChange={e => setShowKeep(e.target.checked)} /> Show KEEP</label>
+        <label><input type="checkbox" checked={showDismissed} onChange={e => setShowDismissed(e.target.checked)} /> Show dismissed</label>
+      </div>}
+      {batch?.stale && <p className="hint">These findings refer to an earlier version of the reviewed prose.</p>}
+      {batch && !batch.stale && !batch.revision_ready && <p className="hint">Accept the reviewed candidate before editing or applying a manuscript revision from these findings.</p>}
+      {locked && hasFindings && <p className="hint">Unlock the chapter to edit the manuscript or apply a revision.</p>}
+      {reviewRunning && hasFindings && <p className="hint">Author actions are available when the batch finishes.</p>}
+      {!groups.size && <p className="hint">{hasFindings ? 'No findings match these filters.'
+        : reviewRunning ? 'No findings reported yet.' : 'This batch reported no findings.'}</p>}
+      {[...groups.entries()].map(([key, group]) => <div className="finding-group" key={key}>
+        {group.map(item => <EditorialFinding key={item.id} item={item} batch={batch} matchingSource={matchingSource}
+          pending={pending} reviewRunning={reviewRunning} locked={locked}
+          canAddress={!!returnFinding?.saved && returnFinding.batchId === batch?.run_id && returnFinding.item.id === item.id}
+          onJump={span => setReader({ span })} onDecide={decide} />)}
+      </div>)}
+      {chosen.length > 0 && <fieldset className="review-revision" disabled={pending || locked || unsaved || !batch?.revision_ready}>
+        <legend>Revise selected passage</legend>
+        {!samePassage && <p className="hint">Choose findings on the same passage for one replacement.</p>}
+        <label>Revision model <select value={revisionModel} onChange={e => { setManualModel(e.target.value); setReplacementPreview(null); }}>
+          <option value="">Choose model</option>
+          {available.map(model => <option key={model.id}>{model.id}</option>)}
+        </select></label>
+        <label>Revision instruction <textarea maxLength={2000} value={revisionInstruction}
+          onChange={e => { setRevisionInstruction(e.target.value); setReplacementPreview(null); }} /></label>
+        <details className="optional">
+          <summary>Evidence ({evidenceCount(revisionEvidence)})</summary>
+          <EvidenceChoices files={files} continuity={continuity} value={revisionEvidence}
+            onChange={value => { setRevisionEvidence(value); setReplacementPreview(null); }} />
+        </details>
+        <button disabled={!samePassage || !revisionModel} onClick={prepareRevision}>Preview replacement request</button>
+        {replacementPreview && <details open className="optional">
+          <summary>Replacement request</summary>
+          <p>{replacementPreview.budget.estimated_input_tokens} estimated input tokens ·
+            {' '}{completionBudgetLabel(replacementPreview.budget.reserved_completion_tokens)}</p>
+          <p className="hint">{previewCostLabel(replacementPreview.budget.reserved_completion_tokens,
+            replacementPreview.budget.estimated_cost_usd, replacementPreview.budget.max_cost_usd)}</p>
+          {replacementPreview.sources.length > 0 && (
+            <ul className="sources">{replacementPreview.sources.map((path, index) => (
+              <li key={path + ':' + index}>{path}</li>
+            ))}</ul>
+          )}
+          <pre>{JSON.stringify(replacementPreview.request_preview, null, 2)}</pre>
+          <button disabled={replacementPreview.budget.status === 'exceeded'} onClick={generateReplacement}>Approve replacement request</button>
+        </details>}
+        {replacement && <>
+          <div className="reading-columns">
+            <section><h4>Before</h4>{renderProse(replacement.selected)}</section>
+            <section><h4>Proposed replacement</h4>{renderProse(replacement.text)}</section>
+          </div>
+          {renderCandidateStatus(replacement.result)}
+          <div className="actions">
+            <button disabled={!replacement.text} onClick={() => onCopyCandidate(replacement.text)}>Copy all</button>
+            <button disabled={replacement.result.status !== 'completed' || !replacement.text.trim()}
+              onClick={() => applyReplacement(true)}>Accept replacement</button>
+            <button onClick={() => applyReplacement(false)}>Reject replacement</button>
+          </div>
         </>}
-        {!!batch.retryable_passes.length && <button disabled={pending || !retrySourceMatches || batch.stale} onClick={() => prepare(batch)}>Preview retry for failed passes</button>}
-      </>}
-      {(batch || hasFindings) && <>
-        <div className="actions">
-          <label><input type="checkbox" checked={showKeep} onChange={e => setShowKeep(e.target.checked)} /> Show KEEP</label>
-          <label><input type="checkbox" checked={showDismissed} onChange={e => setShowDismissed(e.target.checked)} /> Show dismissed</label>
-        </div>
-        {[...groups.entries()].map(([key, group]) => <article className="notice" key={key}>
-          <blockquote>{group[0].quote}</blockquote>
-          {group.map(item => <section className="editorial-finding" key={item.id}>
-            <h4>{labelFor(item.pass)} · {item.priority}</h4>
-            <p>{item.reason}</p>
-            {item.evidence && <blockquote>{item.evidence}{!item.evidence_verified && <small> · Citation unverified</small>}</blockquote>}
-            {item.suggestion && <p>{item.suggestion}</p>}
-            {item.location !== 'exact' && <p className="hint">Passage {item.location}</p>}
-            <div className="actions">
-              <button disabled={!item.span || !matchingSource || batch?.stale || (pending && !reviewRunning)}
-                onClick={() => item.span && setReader({ span: item.span })}>Jump to passage</button>
-              <button disabled={pending || !batch} onClick={() => decide(item, item.decision === 'dismissed' ? 'open' : 'dismissed')}>
-                {item.decision === 'dismissed' ? 'Reopen finding' : 'Dismiss'}
-              </button>
-              <button disabled={pending || locked || !batch?.revision_ready}
-                onClick={() => decide(item, 'manual')}>Edit myself</button>
-              <button disabled={pending || !item.span || !batch || batch.stale} aria-pressed={item.decision === 'selected'}
-                onClick={() => decide(item, item.decision === 'selected' ? 'open' : 'selected')}>
-                {item.decision === 'selected' ? 'Remove from revision' : 'Select for revision'}
-              </button>
-            </div>
-          </section>)}
-        </article>)}
-        {chosen.length > 0 && <fieldset disabled={pending || locked || unsaved || !batch?.revision_ready}>
-          <legend>Revise selected passage</legend>
-          {!samePassage && <p className="hint">Choose findings on the same passage for one replacement.</p>}
-          <label>Revision model <select value={revisionModel} onChange={e => { setManualModel(e.target.value); setReplacementPreview(null); }}>
-            <option value="">Choose model</option>
-            {available.map(model => <option key={model.id}>{model.id}</option>)}
-          </select></label>
-          <label>Revision instruction <textarea maxLength={2000} value={revisionInstruction}
-            onChange={e => { setRevisionInstruction(e.target.value); setReplacementPreview(null); }} /></label>
-          <details className="optional">
-            <summary>Evidence ({evidenceCount(revisionEvidence)})</summary>
-            <EvidenceChoices files={files} continuity={continuity} value={revisionEvidence}
-              onChange={value => { setRevisionEvidence(value); setReplacementPreview(null); }} />
-          </details>
-          <button disabled={!samePassage || !revisionModel} onClick={prepareRevision}>Preview replacement request</button>
-          {replacementPreview && <details open className="optional">
-            <summary>Replacement request</summary>
-            <p>{replacementPreview.budget.estimated_input_tokens} estimated input tokens ·
-              {' '}{completionBudgetLabel(replacementPreview.budget.reserved_completion_tokens)}</p>
-            <p className="hint">{previewCostLabel(replacementPreview.budget.reserved_completion_tokens,
-              replacementPreview.budget.estimated_cost_usd, replacementPreview.budget.max_cost_usd)}</p>
-            {replacementPreview.sources.length > 0 && (
-              <ul className="sources">{replacementPreview.sources.map((path, index) => (
-                <li key={path + ':' + index}>{path}</li>
-              ))}</ul>
-            )}
-            <pre>{JSON.stringify(replacementPreview.request_preview, null, 2)}</pre>
-            <button disabled={replacementPreview.budget.status === 'exceeded'} onClick={generateReplacement}>Approve replacement request</button>
-          </details>}
-          {replacement && <>
-            <div className="reading-columns">
-              <section><h4>Before</h4>{renderProse(replacement.selected)}</section>
-              <section><h4>Proposed replacement</h4>{renderProse(replacement.text)}</section>
-            </div>
-            {renderCandidateStatus(replacement.result)}
-            <div className="actions">
-              <button disabled={!replacement.text} onClick={() => onCopyCandidate(replacement.text)}>Copy all</button>
-              <button disabled={replacement.result.status !== 'completed' || !replacement.text.trim()}
-                onClick={() => applyReplacement(true)}>Accept replacement</button>
-              <button onClick={() => applyReplacement(false)}>Reject replacement</button>
-            </div>
-          </>}
-        </fieldset>}
-      </>}
+      </fieldset>}
+      {batch && batch.run_id !== execution?.runId && <details key={batch.run_id} className="review-secondary">
+        <summary>Review diagnostics</summary>
+        {batch.error && <p className="review-status-error">{batch.error.message}</p>}
+        <ReviewPassStatuses rows={batch.passes} />
+      </details>}
+      {!!batch?.retryable_passes.length && <button type="button" className="review-retry"
+        disabled={pending || !retrySourceMatches || batch.stale} onClick={() => prepare(batch)}>Preview retry for failed passes</button>}
+      {!reviewRunning && batches.length > 0 && <details className="review-secondary">
+        <summary>Review history</summary>
+        <label>Review batch <select value={batchId} disabled={pending} onChange={e => {
+          setBatchId(e.target.value); setReplacementPreview(null); setReplacement(null); setManualModel(null);
+        }}>
+          {streamedRun && <option value={streamedRun}>Current batch · streamed results</option>}
+          {batches.map(value => <option key={value.run_id} value={value.run_id}>
+            {new Date(value.started_at).toLocaleString()} · {value.status} · {value.source.candidate_id ? 'candidate' : 'saved manuscript'}
+          </option>)}
+        </select></label>
+      </details>}
     </section>}
   </section>;
 }
