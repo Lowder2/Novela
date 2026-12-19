@@ -61,6 +61,13 @@ textarea { display: block; resize: vertical; }
 .workspace-dialog h2 { margin-bottom: 1.25rem; }
 .workspace-dialog [role='alert'] { margin-top: 0.55rem; }
 .workspace-dialog .actions { justify-content: flex-end; margin-top: 1.25rem; }
+.import-dialog { width: min(42rem, calc(100% - 2rem)); max-height: calc(100vh - 2rem); }
+.import-dialog fieldset > button, .import-selection > button { margin-top: 0.7rem; }
+.import-selection { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
+.import-selection ul { padding-left: 0; list-style: none; }
+.import-selection li { border-bottom: 1px solid var(--line); margin-top: 0.5rem; padding-bottom: 0.5rem; }
+.import-selection details, .paragraph-check li { overflow-wrap: anywhere; }
+.import-selection pre { white-space: pre-wrap; }
 
 .feedback {
   display: grid;
@@ -156,6 +163,9 @@ details summary { cursor: pointer; font-weight: 600; }
 .draft-context .notice, .context-review { overflow-wrap: anywhere; }
 .context-review { margin-top: 0.75rem; }
 .context-review button { margin-top: 0.45rem; }
+.paragraph-check { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 0.75rem; }
+.paragraph-check button { margin-block: 0.55rem; }
+.paragraph-check ul { padding-left: 1.25rem; }
 .draft-context .sources { padding-left: 0.35rem; list-style: none; }
 .draft-context .sources small { padding-left: 1.5rem; }
 .budget { margin: 0 0 0.8rem; font-size: 0.85rem; }

@@ -641,6 +641,80 @@ def test_insertion_flags_neighbors_and_uses_only_selected_recap_and_opening_note
     assert Workspace(workspace).context_review == ["crossing"]
 
 
+def test_preview_and_import_only_selected_chapters_in_source_order(api, workspace):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    project = request(port, "/api/project", headers=headers)[1]
+    unchanged = {path: path.read_bytes() for path in (workspace / "chapters").rglob("*.md")}
+    chunks = [
+        "A note before the manuscript.\r\n\r\n",
+        "# The Bell\r\n\r\nMira rang the bell.\r\n```md\r\n<!-- not a real comment\r\n# A sample heading\r\n```\r\n",
+        "# The Boat\r\n\r\nIvo saw a boat.\r\n",
+        "# The Gate\r\n\r\nMira closed the gate.\r\n",
+    ]
+    draft = {"source": "".join(chunks), "split": "heading-1"}
+    status, preview, _ = request(port, "/api/chapters/import/preview", draft, headers=headers)
+    assert status == 200
+    assert [item["title"] for item in preview["chapters"]] == ["Opening material", "The Bell", "The Boat", "The Gate"]
+    assert preview["chapters"][1]["line"] == 3
+    assert Workspace(workspace).order == ["arrival", CHAPTER, "crossing"]
+
+    commit = draft | {"preview_sha256": preview["preview_sha256"], "selected": [3, 1],
+                      "position": 1, "project_sha256": project["sha256"]}
+    assert request(port, "/api/chapters/import", commit | {"source": draft["source"] + "Changed."}, headers=headers)[0] == 409
+    assert request(port, "/api/chapters/import", commit | {"selected": [-1]}, headers=headers)[0] == 422
+    assert request(port, "/api/chapters/import", commit | {"selected": [1, 1]}, headers=headers)[0] == 422
+    status, result, _ = request(port, "/api/chapters/import", commit, headers=headers)
+    assert status == 201
+    ids = result["chapter_ids"]
+    loaded = Workspace(workspace)
+    assert loaded.order == ["arrival", *ids, CHAPTER, "crossing"]
+    assert loaded.context_review == ["arrival", CHAPTER]
+    assert [loaded.chapters[item].body for item in ids] == [chunks[1], chunks[3]]
+    assert all(loaded.chapters[item].metadata["canon_status"] == "noncanonical"
+               and loaded.chapters[item].metadata["status"] == "draft" for item in ids)
+    assert all(path.read_bytes() == data for path, data in unchanged.items())
+    assert request(port, "/api/chapters/import", commit, headers=headers)[0] == 409
+    assert provider.requests == [] and provider.catalog_reads == 0
+
+
+def test_paragraph_rhythm_preferences_and_reports_are_optional_and_local(api, workspace):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    project = request(port, "/api/project", headers=headers)[1]
+    assert project["paragraph_rhythm"]["enabled"] is False
+    source = {
+        "body": "# The Bell\n\nWait.\n\nThe blue lamp burned steadily.\n\n"
+                "We left the empty lane\nbefore the bells rang.\n\n```\nUncounted text\n```\n\n- Uncounted list"
+    }
+    check = "/api/chapters/style-check"
+    save = "/api/project/paragraph-rhythm"
+    assert request(port, check, source, headers=headers)[0] == 409
+    settings = {"enabled": True, "min_words": 4, "max_words": 6}
+    assert request(port, save, {
+        "project_sha256": project["sha256"], "preference": settings | {"max_words": 1},
+    }, method="PUT", headers=headers)[0] == 422
+    status, _saved, _ = request(port, save, {
+        "project_sha256": project["sha256"], "preference": settings,
+    }, method="PUT", headers=headers)
+    assert status == 200
+    current = request(port, "/api/project", headers=headers)[1]
+    assert current["paragraph_rhythm"] == settings
+    before = {path: path.read_bytes() for path in workspace.rglob("*.md")}
+    status, report, _ = request(port, check, source, headers=headers)
+    assert status == 200 and report["paragraphs"] == 3
+    assert [(item["line"], item["words"], item["kind"]) for item in report["findings"]] == [(3, 1, "short"), (7, 9, "long")]
+    assert before == {path: path.read_bytes() for path in workspace.rglob("*.md")}
+    assert request(port, save, {
+        "project_sha256": current["sha256"], "preference": settings | {"enabled": False},
+    }, method="PUT", headers=headers)[0] == 200
+    assert Workspace(workspace).paragraph_rhythm.enabled is False
+    assert request(port, check, source, headers=headers)[0] == 409
+    assert provider.requests == [] and provider.catalog_reads == 0
+
+
 def test_story_bible_creation_duplicate_review_and_named_context(api, workspace):
     port, provider = api
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200

@@ -17,6 +17,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 
+from .author_tools import MAX_SOURCE_LENGTH, ImportSplit, ParagraphRhythm, import_digest, paragraph_report, split_manuscript
 from .bible import (
     Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
 )
@@ -78,6 +79,30 @@ class InsertChapter(WorkspaceTitle):
     project_sha256: str
     position: int = Field(ge=0)
     opening_notes: str = ""
+
+
+class ImportSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: str = Field(min_length=1, max_length=MAX_SOURCE_LENGTH)
+    split: ImportSplit
+
+
+class CommitImport(ImportSource):
+    project_sha256: str
+    preview_sha256: str
+    position: int = Field(ge=0)
+    selected: list[int] = Field(min_length=1)
+
+
+class SaveParagraphRhythm(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_sha256: str
+    preference: ParagraphRhythm
+
+
+class CheckParagraphRhythm(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    body: str = Field(max_length=MAX_SOURCE_LENGTH)
 
 
 class ProjectOrder(BaseModel):
@@ -383,6 +408,7 @@ def create_app(
                 "draft_mode": workspace.draft_mode,
                 "use_previous_chapter_summary": workspace.use_previous_summary,
                 "context_review_chapters": workspace.context_review,
+                "paragraph_rhythm": workspace.paragraph_rhythm,
                 "chapters": [
                     {key: chapter.metadata[key] for key in ("id", "title", "status", "canon_status")}
                     for chapter in workspace.chapters.values()
@@ -394,6 +420,49 @@ def create_app(
         with guard:
             workspace = writable_workspace(request, options.project_sha256)
             return {"chapter_id": workspace.insert_chapter(options.title, options.position, options.opening_notes)}
+
+    @app.post("/api/chapters/import/preview")
+    def preview_import(options: ImportSource, request: Request):
+        with guard:
+            require_active(request)
+        parts = split_manuscript(options.source, options.split)
+        return {
+            "preview_sha256": import_digest(options.source, options.split),
+            "chapters": [
+                {"index": index, "title": part.title, "line": part.line,
+                 "word_count": prose_word_count(part.body), "excerpt": part.body.strip()[:300]}
+                for index, part in enumerate(parts)
+            ],
+        }
+
+    @app.post("/api/chapters/import", status_code=201)
+    def commit_import(options: CommitImport, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            if options.preview_sha256 != import_digest(options.source, options.split):
+                raise HTTPException(409, "The source or split rules changed. Preview the import again.")
+            parts = split_manuscript(options.source, options.split)
+            selected = sorted(set(options.selected))
+            if len(selected) != len(options.selected) or selected[0] < 0 or selected[-1] >= len(parts):
+                raise WorkspaceError("Choose distinct chapters from the import preview.")
+            return {"chapter_ids": workspace.import_chapters([parts[index] for index in selected], options.position)}
+
+    @app.put("/api/project/paragraph-rhythm")
+    def save_paragraph_rhythm(options: SaveParagraphRhythm, request: Request):
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            if workspace.paragraph_rhythm != options.preference:
+                workspace.update_project({"paragraph_rhythm": options.preference.model_dump()})
+            return options.preference
+
+    @app.post("/api/chapters/style-check")
+    def check_paragraph_rhythm(options: CheckParagraphRhythm, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            preference = load_workspace(root).paragraph_rhythm
+        if not preference.enabled:
+            raise HTTPException(409, "Enable paragraph rhythm checks in Author preferences first.")
+        return paragraph_report(options.body, preference)
 
     @app.put("/api/project/order")
     def save_order(options: ProjectOrder, request: Request):

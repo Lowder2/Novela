@@ -4,12 +4,14 @@ import novelaLogo from './assets/novela-logo.svg';
 import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
 import { ChapterRecordView } from './ChapterRecord';
 import { DraftContext, contextTitle } from './DraftContext';
+import { AuthorPreferences, ParagraphCheck } from './AuthorPreferences';
+import { ManuscriptImport } from './ManuscriptImport';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type LibraryDocument, type LibraryEntry,
   type BibleEntry, type BibleSummary, type BibleChanges, type BibleSeed, type NewBibleEntry, type CreateBibleResult,
-  type ChapterRecord, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary,
+  type ChapterRecord, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary, type ParagraphRhythm,
 } from './api';
 
 const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
@@ -157,6 +159,7 @@ export default function App() {
   const workspaceDialog = useRef<HTMLDialogElement>(null);
   const [chapterTitle, setChapterTitle] = useState('');
   const [openingNotes, setOpeningNotes] = useState('');
+  const [showImport, setShowImport] = useState(false);
   const [documentPath, setDocumentPath] = useState('');
   const [project, setProject] = useState<Project | null>(null);
   const [chapterId, setChapterId] = useState('');
@@ -363,6 +366,26 @@ export default function App() {
       setChapterTitle('');
       setOpeningNotes('');
       await loadProject(project.workspace_id, created.chapter_id);
+    });
+  }
+
+  function loadImportedChapters(ids: string[]) {
+    if (!project) return;
+    setShowImport(false);
+    void perform('Opening imported chapters…', async () => {
+      await loadProject(project.workspace_id, ids[0]);
+      setNotice(ids.length === 1 ? 'Imported one chapter.' : 'Imported ' + ids.length + ' chapters.');
+    });
+  }
+
+  function saveAuthorPreferences(preference: ParagraphRhythm) {
+    if (!project) return;
+    void perform('Saving author preferences…', async () => {
+      await put('/project/paragraph-rhythm', { preference, project_sha256: project.sha256 }, project.workspace_id);
+      setProject(await api<Project>('/project', undefined, project.workspace_id));
+      setPreview(null);
+      setRecordPreview(null);
+      setNotice('Author preferences saved.');
     });
   }
 
@@ -921,6 +944,8 @@ export default function App() {
         </main>
       ) : (
         <div className="workspace-layout">
+          {showImport && <ManuscriptImport project={project} position={chapterPosition + 1}
+            onClose={() => setShowImport(false)} onImported={loadImportedChapters} />}
           <aside className="chapters" aria-label="Chapter navigation">
             <h2>{project.title}</h2>
             <nav aria-label="Chapters">
@@ -950,7 +975,10 @@ export default function App() {
                   </div>
                 </fieldset>
               </form>
+              <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
             </details>
+            <AuthorPreferences preference={project.paragraph_rhythm} disabled={!!busy || entryBeingEdited}
+              onSave={saveAuthorPreferences} />
             <section className="story-bible" aria-labelledby="story-bible-title">
               <h3 id="story-bible-title">Story Bible</h3>
               <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => startBibleEntry()}>New entry</button>
@@ -1181,6 +1209,11 @@ export default function App() {
                 ) : <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." />}
               </>
             ))}
+            {view === 'Manuscript' && chapter && project.paragraph_rhythm.enabled && (
+              <ParagraphCheck key={chapterId + JSON.stringify(project.paragraph_rhythm)}
+                body={editor?.body ?? chapter.manuscript.body} preference={project.paragraph_rhythm}
+                workspaceId={project.workspace_id} disabled={!!busy} candidate={false} />
+            )}
             {view === 'Candidate' && (
               <label htmlFor="saved-candidates">Saved candidates
                 <select id="saved-candidates" value={draft?.runId ?? ''} disabled={!!busy}
@@ -1214,6 +1247,9 @@ export default function App() {
             {(view === 'Candidate' || view === 'Compare') && draft && (
               <div className="review">
                 {draft.result && <DraftStatus result={draft.result} />}
+                {project.paragraph_rhythm.enabled && <ParagraphCheck key={draft.runId + JSON.stringify(project.paragraph_rhythm)}
+                  body={draft.text} preference={project.paragraph_rhythm}
+                  workspaceId={project.workspace_id} disabled={!!busy} candidate />}
                 <p className="hint">{wordCount.toLocaleString()} words{draft.targetWords ? ' · target ' + draft.targetWords.toLocaleString() : ''} · counted as whitespace-separated groups</p>
                 {draft.result?.status === 'completed' && draft.targetWords && wordCount !== draft.targetWords && (
                   <p className="hint">The candidate differs from the requested length.</p>

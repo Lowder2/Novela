@@ -146,11 +146,38 @@ Implemented locally. The **Use previous chapter summary** preference is saved pe
 
 Review the chapter-context changes before starting author preferences and import. Live model quality and cost savings remain unmeasured.
 
+### Offline performance benchmark
+
+Ran `.\.venv\Scripts\python.exe benchmark_novela.py` against `a388a20` on Windows with Python 3.11.3 and `httpx2` installed in a temporary folder. The script used synthetic novels with 100 Story Bible entries each. Values are medians of nine warm runs, in milliseconds, except for manuscript reads.
+
+| Chapters | Chapter | Documents | Runs | Chapter load group | Manuscript reads per group | Suggestions | Group with experimental parse cache |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 13.9 | 79.8 | 12.7 | 105.8 | 60 | 90.0 | 77.1 |
+| 80 | 48.0 | 135.0 | 44.1 | 213.4 | 240 | 117.3 | 116.1 |
+| 100 | 50.4 | 135.7 | 52.9 | 233.8 | 300 | 128.9 | 130.0 |
+
+The documents request took the most time in the load group. At 100 chapters, the three requests together read 300 manuscript files. The experimental cache reuses parsed Markdown after reading the files and reduced the group median by 44% at that size. The benchmark exercised the local backend and made zero provider calls.
+
+The extra probes confirmed that `status: locked` blocks saves, and found that `status: lock` permits saves. A reorder that moved a reference into the future caused preview to reject it with HTTP 422. The reorder left the review list empty. Follow-up work can validate chapter status values and reduce duplicate workspace reads, then repeat the benchmark.
+
+## PR 5 · Author preferences and import
+
+Implemented locally. **Author preferences** stores an optional minimum and maximum paragraph word count per workspace. **Check paragraph rhythm** reports short and long prose paragraphs by line number in the current manuscript or candidate. The author can edit normally with or without findings.
+
+**Manage chapters → Import manuscript** previews UTF-8 Markdown or plain text from a file or pasted source. Writers choose a heading level, lines beginning with Chapter, or a single chapter, then select which sections to insert. Import preserves source order and exact section text. New chapters are editable, noncanonical drafts with empty context. Existing manuscripts and the source file are preserved.
+
+- Ran `.\.venv\Scripts\python.exe -m pytest -q -rs backend`. **187 passed, 2 skipped**. Both real symlink tests skipped because Windows denied symlink creation (WinError 1314). New tests cover disabled checks, saved preferences, paragraph boundaries, selective import, line endings, stale preview rejection and rollback.
+- Ran TypeScript `tsc --noEmit` and Vite `build` using the VS Code Node runtime. Both passed.
+- Ran a headless Chrome smoke test with a mocked provider. It verified style checks on unsaved prose, preference persistence on reload, UTF-8 file preview, selected imports in source order, noncanonical status and layout at 390 CSS pixels.
+- The offline CLI preview, `pip check` and `git diff --check` passed. All verification used fictional data. No live provider requests were made.
+
+Review the implementation to close the planned delivery sequence. Real-manuscript evaluation and live-provider quality and cost measurements remain open.
+
 ## Keep the operating cost visible
 
 | Action | Additional model calls |
 | --- | ---: |
-| Save, copy, edit Bible, search references or preview | 0 |
+| Save, copy, edit Bible, search references, import, check style or preview | 0 |
 | Generate prose | 1 per approved generation |
 | Generate recap and lore suggestions | 1 per approved analysis |
 | Reuse a current recap or accept a suggestion | 0 |
