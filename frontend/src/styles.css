@@ -94,6 +94,26 @@ textarea { display: block; resize: vertical; }
 .chapters button span, .chapters button small { display: block; }
 .chapters button small { color: var(--ink-muted); }
 .chapters button[aria-current='true'] { background: #dfe6dc; border-color: #bcc9b9; color: #1d382a; }
+.chapter-list { margin-bottom: 0.6rem; }
+.chapter-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.45rem; }
+.chapter-list-heading h3 { margin: 0; }
+.chapter-list-heading button { border-color: var(--line); background: var(--paper); padding: 0.35rem 0.55rem; }
+.chapters .chapter-scroll { display: block; max-height: min(48vh, 28rem); overflow-y: auto; padding: 4px; border-block: 1px solid var(--line); }
+.chapter-row { position: relative; display: flex; align-items: center; gap: 0.2rem; }
+.chapter-row + .chapter-row { margin-top: 0.2rem; }
+.chapter-link { flex: 1; min-width: 0; padding: 0.4rem; }
+.chapter-link[draggable='true']:enabled { cursor: grab; }
+.chapter-arrows { display: flex; }
+.chapter-arrows button { width: 1.8rem; min-height: 2rem; padding: 0; text-align: center; }
+.chapter-arrows button:disabled { opacity: 0.3; }
+.chapter-row[data-drop-before]::before, .chapter-row[data-drop-after]::after {
+  content: ''; position: absolute; inset-inline: 0; height: 2px; background: var(--green); pointer-events: none;
+}
+.chapter-row[data-drop-before]::before { top: -1px; }
+.chapter-row[data-drop-after]::after { bottom: -1px; }
+.chapter-add-last { width: 100%; color: var(--green); margin-top: 0.25rem; }
+.add-chapter-dialog label[for='opening-notes'] { margin-top: 0.75rem; }
+.add-chapter-dialog .hint { overflow-wrap: anywhere; }
 .writing { padding: clamp(1rem, 3vw, 3.5rem); min-width: 0; }
 .chapter-heading { display: flex; align-items: flex-start; gap: 0.65rem; flex-wrap: wrap; }
 .chapter-heading h1 { overflow-wrap: anywhere; }
@@ -146,7 +166,10 @@ fieldset > button { margin-top: 0.85rem; }
 .catalog label { margin: 0; }
 .catalog small { text-align: right; }
 .catalog button { font-size: 0.85rem; }
-.target-words { max-width: 10rem; margin-top: 0.7rem; }
+.draft-length { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 0.75rem; margin-top: 0.7rem; }
+.target-words { max-width: 10rem; margin: 0; }
+.author-preferences label:not(:first-child) { margin-top: 0.75rem; }
+.draft-panel .file-group button, .draft-panel .context-choice { max-width: 100%; overflow-wrap: anywhere; }
 .target-words input { margin-top: 0.25rem; appearance: textfield; }
 .target-words input::-webkit-inner-spin-button,
 .target-words input::-webkit-outer-spin-button { appearance: none; margin: 0; }
@@ -225,6 +248,9 @@ dd { margin: 0; font-weight: 600; }
 .file-group li { margin-block: 0.4rem; overflow-wrap: anywhere; }
 .context-choice { display: flex; align-items: baseline; gap: 0.5rem; }
 .context-choice input[type="checkbox"] { width: auto; flex: none; }
+.record-continuity-choice { align-items: flex-start; margin: 0.6rem 0 0; padding: 0.35rem 0; }
+.record-continuity-choice input[type="checkbox"] { width: 1.125rem; height: 1.125rem; margin: 0.15rem 0 0; padding: 0; }
+.record-continuity-choice .hint { display: block; font-weight: 400; }
 .writing h1 { overflow-wrap: anywhere; }
 
 .reading-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }

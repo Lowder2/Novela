@@ -107,8 +107,17 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
             <label htmlFor="record-model">Summary model</label>
             <input id="record-model" list="models" value={model} autoComplete="off" disabled={busy}
               onChange={event => onModelChange(event.target.value)} />
-            <label><input type="checkbox" checked={proposeContinuity} disabled={busy}
-              onChange={event => onProposeContinuity(event.target.checked)} /> Suggest continuity details</label>
+            <label className="context-choice record-continuity-choice">
+              <input type="checkbox" checked={proposeContinuity} disabled={busy}
+                aria-labelledby="record-continuity-label" aria-describedby="record-continuity-help"
+                onChange={event => onProposeContinuity(event.target.checked)} />
+              <span>
+                <span id="record-continuity-label">Suggest continuity details</span>
+                <small id="record-continuity-help" className="hint">
+                  Ask the summary model to flag details worth tracking in later chapters, such as promises or what a character knows. You can review each suggestion before saving it.
+                </small>
+              </span>
+            </label>
             <button type="button" disabled={busy || !canPrepare || !model.trim() || modelOffline} onClick={onPrepare}>
               {summary ? 'Preview regeneration' : 'Generate summary and suggest lore'}
             </button>

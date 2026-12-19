@@ -1,11 +1,19 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { api, errorMessage, type ParagraphReport, type ParagraphRhythm } from './api';
 
-export function AuthorPreferences({ preference, disabled, onSave }: {
+export function AuthorPreferences({ preference, disabled, error, onClose, onSave }: {
   preference: ParagraphRhythm;
   disabled: boolean;
+  error: string;
+  onClose: () => void;
   onSave: (value: ParagraphRhythm) => void;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
   const [enabled, setEnabled] = useState(preference.enabled);
   const [minimum, setMinimum] = useState(String(preference.min_words));
   const [maximum, setMaximum] = useState(String(preference.max_words));
@@ -14,8 +22,10 @@ export function AuthorPreferences({ preference, disabled, onSave }: {
   const valid = Number.isSafeInteger(min) && Number.isSafeInteger(max) && min >= 1 && max >= min;
   const changed = enabled !== preference.enabled || min !== preference.min_words || max !== preference.max_words;
   return (
-    <details className="optional author-preferences">
-      <summary>Author preferences</summary>
+    <dialog ref={dialog} className="workspace-dialog author-preferences" aria-labelledby="preferences-title"
+      onCancel={event => { event.preventDefault(); if (!disabled) onClose(); }}>
+      <h2 id="preferences-title">Author preferences</h2>
+      <p className="hint">Set the paragraph length range for local checks in this novel.</p>
       <form onSubmit={event => {
         event.preventDefault();
         if (valid) onSave({ enabled, min_words: min, max_words: max });
@@ -31,10 +41,14 @@ export function AuthorPreferences({ preference, disabled, onSave }: {
           <label htmlFor="paragraph-max">Maximum words per paragraph</label>
           <input id="paragraph-max" type="number" min={min || 1} step={1} required value={maximum}
             onChange={event => setMaximum(event.target.value)} />
-          <button type="submit" disabled={!valid || !changed}>Save preferences</button>
+          {error && <p role="alert">{error}</p>}
+          <div className="actions">
+            <button type="button" onClick={onClose}>Cancel</button>
+            <button type="submit" className="primary" disabled={!valid || !changed}>Save preferences</button>
+          </div>
         </fieldset>
       </form>
-    </details>
+    </dialog>
   );
 }
 
