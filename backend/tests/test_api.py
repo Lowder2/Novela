@@ -1671,6 +1671,98 @@ def test_continuity_proposals_and_manual_recap_binding(api, workspace):
     assert not repaired.get("continuity_proposals") and len(provider.requests) == 2
 
 
+@pytest.mark.parametrize("outcome", ["completed", "provider_error", "cancelled"])
+def test_editorial_stream_reports_saved_passes_during_batch(api, workspace, outcome):
+    from app.providers import ModelInfo, ProviderError, TokenUsage
+
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    quote = "Mira lowered the lantern."
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    write_document(workspace, chapter.path, chapter.metadata, quote + "\n")
+    ws = Workspace(workspace)
+    options = {"chapter_id": CHAPTER, "manuscript_sha256": ws.chapters[CHAPTER].sha256,
+               "project_sha256": ws.project.sha256,
+               "passes": [{"kind": kind, "model": MODEL} for kind in ("dialogue", "continuity", "sequencing")]}
+    provider.catalog = [ModelInfo(MODEL, context_capacity=32000, pricing_usd_per_million={"input": 2, "output": 3})]
+    finding = {"quote": quote, "priority": "HIGH", "reason": "Clarify her response.",
+               "evidence": "", "suggestion": ""}
+    usage = TokenUsage(100, 24, total_tokens=124, reasoning_tokens=12)
+    second_started, release = Event(), Event()
+
+    def send(prepared):
+        provider.requests.append(prepared)
+        position = len(provider.requests)
+        if position == 2:
+            second_started.set()
+            assert release.wait(5)
+            if outcome == "provider_error":
+                raise ProviderError("The provider rate-limited the request.", http_status=429)
+        yield TextDelta(json.dumps({"findings": [finding] if position == 1 else []}))
+        yield CompletionResult("completed", MODEL, MODEL, "stop", usage, None, None)
+
+    provider.stream_completion = send
+    status, preview, _ = request(port, "/api/reviews/preview", options, headers=headers)
+    assert status == 200, preview
+    assert not provider.requests
+
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("POST", "/api/reviews", json.dumps({"approval_id": preview["approval_id"]}),
+                           headers | {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        assert response.status == 200
+
+        def next_event():
+            raw = response.readline() + response.readline() + response.readline()
+            return stream_events(raw.decode("utf-8"))[0]
+
+        event, started = next_event()
+        assert event == "start"
+        run_id = started["run_id"]
+        assert next_event() == ("review_progress", {"kind": "dialogue", "status": "running"})
+        event, first = next_event()
+        assert event == "review_progress" and first["status"] == "completed"
+        assert first["findings"][0]["quote"] == quote
+        assert first["usage"]["total_tokens"] == 124 and first["usage"]["reasoning_tokens"] == 12
+        assert first["resolved_model"] == MODEL
+        assert first["estimated_cost_usd"] == pytest.approx(0.000272)
+        assert next_event() == ("review_progress", {"kind": "continuity", "status": "running"})
+        assert second_started.wait(2)
+        saved = request(port, "/api/reviews?chapter_id=" + CHAPTER, headers=headers)[1]["batches"][0]
+        assert saved["status"] == "running"
+        assert saved["passes"][0] == first
+        assert [row["status"] for row in saved["passes"]] == ["completed", "running", "queued"]
+        assert len(provider.requests) == 2
+        if outcome == "cancelled":
+            assert request(port, f"/api/generations/{run_id}/cancel", {}, headers=headers)[0] == 202
+        release.set()
+        remaining = stream_events(response.read().decode("utf-8"))
+    finally:
+        release.set()
+        connection.close()
+
+    event, batch = remaining[-1]
+    assert event == "done"
+    assert batch["passes"][0] == first
+    assert remaining[0] == ("review_progress", batch["passes"][1])
+    assert batch["status"] == ("completed" if outcome == "completed" else "partial")
+    if outcome == "cancelled":
+        assert len(remaining) == 2 and len(provider.requests) == 2
+        assert [row["status"] for row in batch["passes"][1:]] == ["cancelled", "cancelled"]
+    else:
+        assert remaining[1] == ("review_progress", {"kind": "sequencing", "status": "running"})
+        assert remaining[2] == ("review_progress", batch["passes"][2])
+        assert batch["passes"][2]["status"] == "completed" and batch["passes"][2]["findings"] == []
+        assert len(provider.requests) == 3
+        if outcome == "provider_error":
+            assert batch["passes"][1]["status"] == "failed"
+            assert batch["passes"][1]["error"]["message"] == "The provider rate-limited the request."
+        else:
+            assert batch["passes"][1]["status"] == "completed" and batch["passes"][1]["findings"] == []
+
+
 def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
     from app.providers import TokenUsage
 

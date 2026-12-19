@@ -403,7 +403,7 @@ class EditorialReview:
                     break
                 self._run_member(member, model, batch.snapshot.body, row, cancelled)
                 _write_result(directory, result)
-                yield "review_progress", {"kind": member.kind, "status": row["status"]}
+                yield "review_progress", row
         finally:
             for row in records:
                 if row["status"] in {"queued", "running"}:

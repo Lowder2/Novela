@@ -160,13 +160,13 @@ export async function streamDraft(
   });
 }
 
-type ApprovalEvent<T> =
+type ApprovalEvent<T, P> =
   | Exclude<DraftEvent, { kind: 'done' }>
-  | { kind: 'review_progress'; data: { kind: string; status: string } }
+  | { kind: 'review_progress'; data: P }
   | { kind: 'done'; data: T };
 
-export async function streamApproval<T>(
-  path: string, approvalId: string, workspaceId: string, signal: AbortSignal, onEvent: (event: ApprovalEvent<T>) => void,
+export async function streamApproval<T, P = never>(
+  path: string, approvalId: string, workspaceId: string, signal: AbortSignal, onEvent: (event: ApprovalEvent<T, P>) => void,
 ): Promise<void> {
   const response = await request(path, { ...jsonRequest({ approval_id: approvalId }), signal }, workspaceId);
   if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
