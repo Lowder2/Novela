@@ -7,7 +7,7 @@ name = "novela-backend"
 version = "0.1.0"
 description = "Local Markdown workspace and deterministic context preview for Novela"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6.0,<7"]
+dependencies = ["PyYAML>=6.0,<7", "pydantic>=2,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]

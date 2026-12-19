@@ -54,6 +54,12 @@ class Workspace:
         if not self.order or len(set(self.order)) != len(self.order):
             raise WorkspaceError("project.md: chapter_order must be nonempty with unique IDs")
         path_list(self.project, "shared_directives")
+        self.use_previous_summary = self.project.metadata.get("use_previous_chapter_summary", False)
+        if type(self.use_previous_summary) is not bool:
+            raise WorkspaceError("project.md: use_previous_chapter_summary must be true or false")
+        self.context_review = path_list(self.project, "context_review_chapters")
+        if any(chapter_id not in self.order for chapter_id in self.context_review):
+            raise WorkspaceError("project.md: context_review_chapters must name existing chapters")
         self.chapters: dict[str, Document] = {}
         for chapter_id in self.order:
             validate_id(chapter_id)
@@ -128,7 +134,7 @@ class Workspace:
         paths.extend(
             f"chapters/{chapter_id}/{name}.md"
             for chapter_id in self.order
-            for name in ("manuscript", "outline", "notes", "original")
+            for name in ("manuscript", "outline", "notes", "original", "summary")
             if (self.root / "chapters" / chapter_id / f"{name}.md").exists()
         )
         safe_paths = []
@@ -158,18 +164,26 @@ class Workspace:
                 raise WorkspaceError(f"{chapter.path}: timeline_after must still name an earlier chapter.")
         self.update_project({"chapter_order": order})
 
-    def insert_chapter(self, title: str, position: int) -> str:
+    def insert_chapter(self, title: str, position: int, opening_notes: str = "") -> str:
         if not title.strip() or not 0 <= position <= len(self.order):
             raise WorkspaceError("Provide a chapter title and a valid insertion position.")
         chapter_id = "ch-" + uuid4().hex
         manuscript = self.resolve(f"chapters/{chapter_id}/manuscript.md", missing_ok=True)
         manuscript.parent.mkdir()
+        notes_path = f"chapters/{chapter_id}/notes.md"
+        notes = manuscript.with_name("notes.md")
+        context = [notes_path] if opening_notes.strip() else []
         try:
             manuscript.write_bytes(new_markdown({"id": chapter_id, "title": title.strip(), "status": "draft",
-                                                 "canon_status": "canonical", "context": []}))
+                                                 "canon_status": "canonical", "context": context}))
+            if context:
+                notes.write_bytes(new_markdown({"status": "planned"}, opening_notes))
             order = self.order[:position] + [chapter_id] + self.order[position:]
-            self.update_project({"chapter_order": order})
+            neighbors = self.order[max(0, position - 1):position + 1]
+            review = list(dict.fromkeys([*self.context_review, *neighbors]))
+            self.update_project({"chapter_order": order, "context_review_chapters": review})
         except BaseException:
+            notes.unlink(missing_ok=True)
             manuscript.unlink(missing_ok=True)
             manuscript.parent.rmdir()
             raise
