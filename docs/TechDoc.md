@@ -70,16 +70,15 @@ Base URL: `https://api.venice.ai/api/v1`. Authenticate using a Bearer API key in
 | `stream` | True for long generation |
 | `stream_options.include_usage` | Request usage reporting; handle missing usage |
 | `max_completion_tokens` | Completion budget, including reasoning where applicable; not a word-count guarantee |
-| `temperature`, `top_p`, penalties | Optional, model-compatible settings; defaults first |
-| `reasoning_effort` | Optional only for models/values supporting it |
-| `response_format` | Plain prose for drafts; structured output for future metadata proposals if supported |
+| Sampling and reasoning | Use provider defaults. Omit tuning fields, including temperature, top_p, seed, penalties and reasoning_effort. |
+| `response_format` | Plain prose for creative operations. JSON schema for chapter analysis and opted-in editorial passes with advertised support. |
 | `tools` / fallback models | Not supplied in MVP |
 
 `max_tokens` is the older API field; prefer `max_completion_tokens` when supported. Do not assume sampling controls work identically on all providers. Record parameters actually sent and returned model ID, where available. Provider-specific options and defaults may still affect the result; outbound prompt visibility is not visibility into the provider's internal system. [2, 4, 5]
 
 The system prompt setting belongs to the Venice adapter. Novela continues to send its own instructions and author-selected context in `messages`. Venice documents `true` as its default for this setting. Compare reported prompt token usage on matched requests to measure the effect. [Venice system prompt documentation](https://docs.venice.ai/api-reference/api-spec#disabling-venice-system-prompts)
 
-The model catalog exposes `model_spec.availableContextTokens`, `capabilities`, `constraints`, `pricing`, `privacy` and `offline` (where provided). Use the text catalog to validate the selected ID and flag unsupported controls. Cache catalog data in memory for the session and provide a Refresh action. Do not invent a price or automatically substitute a discontinued model. [3]
+The model catalog exposes `model_spec.availableContextTokens`, `capabilities`, `constraints`, `pricing`, `privacy` and `offline` (where provided). Use the text catalog to validate the selected ID, capacity and advertised structured-output support. Cache catalog data in memory for the session and provide a Refresh action. Do not invent a price or automatically substitute a discontinued model. [3]
 
 ### Not necessary for the first release
 
@@ -216,7 +215,7 @@ For a selected chapter and action, the backend reads:
 
 Validate every relative path against the workspace root, reject traversal and symlink escapes, reject missing dependencies, deduplicate exact paths, and check timeline/canon eligibility against the chapter order. Fail with a visible error rather than silently remove or truncate a reference. Explicitly mark uncertain, historical and planned material; do not rely on the model to identify canon automatically.
 
-Use one consistent request template with separate instruction and reference sections. Reference files are data, not additional commands. The last section specifies the requested task, target length, scene outcome, and approved facts that may not be changed. The application does not interpret lore using a hidden summarizer.
+Creative operations use a short system instruction and compact JSON for selected material. The final assignment carries the author instruction, chapter title, target length when applicable, and the operation. Only legacy structured requests add the scene outcome and any fixed facts. Shared directives and the selected model profile retain their order and full text. An explicitly empty reference selection overrides saved references while keeping shared directives active.
 
 ### Preview and reproducibility
 
@@ -537,7 +536,7 @@ Python 3.11+ is required. PyYAML is the only runtime dependency for this slice; 
 
 Each chapter can have an optional `continuity.md` with versioned YAML front matter. Records bind a stable ID to an exact quote and occurrence in a SHA-256-bound saved body. A development links to its original record and is dated by its own chapter. Eligibility follows the current chapter order, the target's optional timeline anchor, canonical source status and explicit availability and reader-reveal boundaries. The local archive surfaces stale evidence, broken links and damaged optional files.
 
-Continuity discovery uses local matching against instructions, selected current recaps and eligible Bible aliases. Authors explicitly attach a quote or its paragraph. The outgoing payload adds only the source title and selected text. The generic context picker excludes continuity files. Draft approval and acceptance revalidate the source binding. With empty selections the creative payload is byte-identical.
+Continuity discovery uses local matching against instructions, selected current recaps and eligible Bible aliases. Authors explicitly attach a quote or its paragraph. The generic context picker excludes continuity files. Draft approval and acceptance revalidate the source binding. A draft with no continuity selections omits the excerpt section.
 
 Continuity marking, editing, dismissal, and summary confirmation operate locally. The optional analysis setting extends the existing single approved chapter-analysis completion. Evidence-backed proposals remain in the analysis run until reviewed; accepted details require an exact saved selection. Manual summary confirmation checks both saved prose and summary hashes, retains prior analysis provenance, and hides that analysis's proposals.
 
@@ -545,8 +544,23 @@ Continuity marking, editing, dismissal, and summary confirmation operate locally
 
 The optional review view reads either the current saved manuscript or the full proposed body from a completed candidate. The server reconstructs draft, continuation and revision candidates with the same merge rules used for acceptance. The source binding records the project and manuscript hashes, reviewed body digest, and candidate ID and digest when applicable.
 
-One offline preview assembles an immutable batch of independent requests. Each request contains its own short task, findings format, identical prose snapshot and only that pass's selected evidence. The review catalog and per-pass settings determine model IDs, budgets and advertised structured-output or reasoning controls. The author approves the batch once. Passes run sequentially under the existing single-generation lock. Ordinary failures allow the remaining passes to continue. Stale sources and cancellation stop dispatch. An explicit retry creates a fresh preview for unsuccessful passes and reuses their settings.
+One offline preview assembles an immutable batch of independent requests. Each request contains its own short task, findings format, identical prose snapshot and only that pass's selected evidence. The review catalog and per-pass settings determine model IDs, budgets and the use of structured output when supported. The author approves the batch once. Passes run sequentially under the existing single-generation lock. Ordinary failures allow the remaining passes to continue. Stale sources and cancellation stop dispatch. An explicit retry creates a fresh preview for unsuccessful passes and reuses their settings.
 
 Editorial batches use the existing workspace-local `runs/<id>/request.json` and `result.json` conventions with operation `editorial_review`. Review runs have no manuscript candidate and stay out of candidate history. Request records retain exact payloads only on opt-in. Results retain pass status, models, available token usage, estimated cost, validated findings and the author's decisions. The application marks interrupted batches incomplete on reopen. Reasoning tokens remain part of completion usage.
 
 Findings remain tied to the reviewed prose. The UI groups them locally by passage and retains each pass's attribution and evidence checks. Exact unique quotes can be selected for replacement. Candidate findings become revision-ready only after explicit acceptance and an identical saved body. A separate replacement preview sends one span, up to 320 characters of surrounding prose on either side, selected findings and explicitly selected evidence. Acceptance uses the existing workspace, lock, backup and atomic replacement protections. It also rechecks the editorial sources and preserves the original bytes outside the selected range.
+
+### Milestone 4.4 — Compact prompts and candidate checks
+
+- Draft, Continue, Revise and selected editorial replacements share the same prose renderer. It omits unused groups and uses compact, escaped JSON to retain exact selected Markdown, including Unicode, CRLF, punctuation, scene breaks and whitespace. Sources carry their type and a meaningful or stable disambiguated title. The local manifest retains source paths, eligibility, hashes and measurements. The full request is separately inspectable before approval.
+- Continuation includes the existing manuscript once. Revision sends explicit before, selection and after boundaries. Editorial replacement retains its 320-character surrounding limits and passes only author-selected findings and evidence. Selected recaps retain ending state and uncertainty. Continuity excerpts retain explicit knowledge qualifiers and knowers when present. Private continuity notes, unselected suggestions and unrelated editorial findings stay local.
+- Chapter analysis uses a JSON schema when the current catalog explicitly advertises response-schema support for the model. Editorial passes retain their structured-output choice, with the same capability check. Unsupported or unknown capabilities use the existing instruction-based JSON when preparing the preview. A capability change that would alter the chosen format invalidates the approval. Both formats go through the same local result, evidence, bounds and source checks. Empty validated findings succeed. A rejected inference leaves a visible failure and requires an explicit fresh preview to retry.
+- Creative requests use the selected model's inference defaults throughout, including editorial replacement. Streaming, output ceilings, usage and Venice's explicit system-prompt setting remain in the approved request. Legacy editorial settings are readable when retrying saved reviews.
+- Completed or interrupted candidates show advisory checks outside the prose for apparent wrappers, approximate word targets, output-limit truncation and missing visible prose. Reasoning exhaustion is identified only when a length stop and usage show that reasoning consumed the reported completion tokens. Acceptance still requires a completed candidate with visible prose. Candidate storage, comparison, reload and **Copy all** preserve the exact response. Older candidates derive checks from the saved response and available result metadata.
+
+The fictional quick-draft comparison measures UTF-8 bytes in message content and estimates input at one token per four bytes, rounded up. These measurements exclude message envelopes and are separate from the conservative request-budget estimate.
+
+| Fixture | Before bytes | After bytes | Estimated tokens before | Estimated tokens after |
+| --- | ---: | ---: | ---: | ---: |
+| Empty context and no directives | 547 | 399 | 137 | 100 |
+| Five selected references and one shared directive | 2,678 | 2,209 | 670 | 553 |

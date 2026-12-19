@@ -1346,7 +1346,7 @@ def test_continuity_callback_and_historical_boundary(api, workspace):
     first = draft()
     original = Workspace(workspace).chapters["chapter-3"].body
     identifier = save("chapter-3", quote, original.rindex(quote), original, kind="promise",
-                      subjects=["Mira", "Ivo"], private_note="private secret marker")
+                      subjects=["Mira", "Ivo"], private_note="private secret marker", knowledge="belief", knowers=["Mira"])
     assert Workspace(workspace).chapters["chapter-3"].body == original
     save("chapter-60", correction, 0, correction, kind="promise", subjects=["Ivo"],
          development="fulfillment", origin_chapter="chapter-3", origin_id=identifier)
@@ -1388,8 +1388,13 @@ def test_continuity_callback_and_historical_boundary(api, workspace):
     choice = {key: later[0][key] for key in ("chapter_id", "id", "sha256", "source_body_sha256")}
     chosen = draft(continuity=[choice], context_paths=[recap])
     payload = chosen["request_preview"]
-    assert quote in payload["messages"][1]["content"]
-    assert "Ivo waited by the harbor." in payload["messages"][1]["content"]
+    user_message = payload["messages"][1]["content"]
+    excerpt, = json.loads(user_message.split("Continuity excerpts:\n")[1].split("\n\n", 1)[0])
+    assert excerpt == {"type": "excerpt", "title": "chapter-3", "text": quote,
+                       "knowledge": "belief", "knowers": ["Mira"]}
+    assert "chapters/chapter-3/continuity.md" not in user_message
+    assert chosen["manifest"][-1]["path"] == "chapters/chapter-3/continuity.md"
+    assert "Ivo waited by the harbor." in user_message
     assert correction not in str(payload) and "private secret marker" not in str(payload)
     paragraph = draft(continuity=[choice | {"excerpt": "paragraph"}])
     assert "Mira said, " + quote in str(paragraph["request_preview"])
@@ -1561,10 +1566,14 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
         status, revision, _ = request(port, "/api/reviews/revision/preview", revision_opts, headers=headers)
         assert status == 200, revision
         outgoing = revision["request_preview"]["messages"][1]["content"]
+        payload = revision["request_preview"]
+        assert {"temperature", "top_p", "seed", "reasoning_effort", "response_format"}.isdisjoint(payload)
+        assert payload["venice_parameters"]["include_venice_system_prompt"] is False
         assert "Do not regenerate" not in outgoing and quote in outgoing
         assert str(reply["findings"][0]["reason"]) in outgoing
         event, replacement = run(revision, "/api/generations")
         assert event == "done" and replacement["status"] == "completed"
+        assert provider.requests[-1].payload() == payload
         assert target.read_bytes() == original
         command = "accept" if accept else "reject"
         status, changed, _ = request(port, "/api/generations/" + replacement["run_id"] + "/" + command, {}, headers=headers)

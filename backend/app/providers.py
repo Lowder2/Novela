@@ -34,6 +34,25 @@ class ModelInfo:
     pricing_usd_per_million: dict[str, float] | None = None
 
 
+def supports_response_schema(model: ModelInfo | None) -> bool:
+    spec = model.metadata.get("model_spec") if model else None
+    capabilities = spec.get("capabilities") if isinstance(spec, dict) else None
+    return isinstance(capabilities, dict) and capabilities.get("supportsResponseSchema") is True
+
+
+def _strict_schema(schema: dict) -> dict:
+    """Send a portable strict shape; the result models enforce all local bounds."""
+    result = {key: schema[key] for key in ("type", "enum", "$ref", "additionalProperties") if key in schema}
+    for key in ("properties", "$defs"):
+        if key in schema:
+            result[key] = {name: _strict_schema(child) for name, child in schema[key].items()}
+    if "properties" in result:
+        result["required"] = list(result["properties"])
+    if "items" in schema:
+        result["items"] = _strict_schema(schema["items"])
+    return result
+
+
 @dataclass(frozen=True)
 class PreparedCompletion:
     url: str
@@ -176,7 +195,7 @@ class OpenAIProvider:
 
     def prepare_completion(
         self, model: str | None, messages: Sequence[Mapping[str, str]], max_completion_tokens: int,
-        *, response_schema: dict | None = None, reasoning_effort: str | None = None,
+        *, response_schema: dict | None = None,
     ) -> PreparedCompletion:
         if not isinstance(model, str) or not model or any(char.isspace() for char in model):
             raise ProviderError("Select a model ID without whitespace before preparing a provider request.")
@@ -200,10 +219,8 @@ class OpenAIProvider:
         }
         if response_schema is not None:
             payload["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "editorial_findings", "strict": True, "schema": response_schema,
+                "name": response_schema["title"], "strict": True, "schema": _strict_schema(response_schema),
             }}
-        if reasoning_effort is not None:
-            payload["reasoning_effort"] = reasoning_effort
         if self._request_usage:
             payload["stream_options"] = {"include_usage": True}
         try:

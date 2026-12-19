@@ -82,6 +82,9 @@ function DraftStatus({ result }: { result: Result }) {
         {result.finish_reason ? ' · ' + result.finish_reason : ''}
       </p>
       {result.error && <p className="notice">{result.error.message}</p>}
+      {!!result.candidate_warnings?.length && (
+        <ul className="warnings">{result.candidate_warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
+      )}
       <details className="run-details">
         <summary>Run details</summary>
         <dl>
@@ -119,7 +122,7 @@ function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntr
             return (
               <li key={source.path + ':' + index}>
                 {title ? <><span>{title}</span><small>{source.path}</small></> : <span>{source.path}</span>}
-                <small>≈ {source.estimated_tokens.toLocaleString()} tokens</small>
+                <small>{source.eligible && "Eligible · "}≈ {source.estimated_tokens.toLocaleString()} tokens</small>
               </li>
             );
           })}
@@ -477,7 +480,7 @@ export default function App() {
   const automaticOutputLimit = Math.max(2048, options.target_words * 2);
   const model = models?.find(item => item.id === options.model.trim());
   const locked = String(chapter?.manuscript.metadata.status ?? '').trim().toLowerCase() === 'locked';
-  const wordCount = draft?.text.match(/\S+/gu)?.length ?? 0;
+  const wordCount = draft?.result?.word_count ?? draft?.text.match(/\S+/gu)?.length ?? 0;
   const editorBase = editor && chapter ? editorValues(chapter) : null;
   const hasEdits = !!editor && !!editorBase && (editor.body !== editorBase.body || editor.context !== editorBase.context
     || editor.title !== editorBase.title || editor.canon !== editorBase.canon);
@@ -1332,9 +1335,6 @@ export default function App() {
                   body={draft.text} preference={project.paragraph_rhythm}
                   workspaceId={project.workspace_id} disabled={!!busy} candidate />}
                 <p className="hint">{wordCount.toLocaleString()} words{draft.targetWords ? ' · target ' + draft.targetWords.toLocaleString() : ''} · counted as whitespace-separated groups</p>
-                {draft.result?.status === 'completed' && draft.targetWords && wordCount !== draft.targetWords && (
-                  <p className="hint">The candidate differs from the requested length.</p>
-                )}
                 <div className="actions">
                   <button disabled={!draft.text} aria-label="Copy all candidate text"
                     onClick={() => void copyAll(draft.text, 'Candidate')}>Copy all</button>
@@ -1361,7 +1361,9 @@ export default function App() {
                 setNotice('Final reading · Replacement accepted.');
               }}
               onManualEdit={span => { if (!editor) editFinding(span); else setView('Manuscript'); }}
-              renderProse={body => <MarkdownProse text={body} empty="The manuscript is empty." />} />}
+              renderProse={body => <MarkdownProse text={body} empty="The manuscript is empty." />}
+              renderCandidateStatus={result => <DraftStatus result={result} />}
+              onCopyCandidate={text => void copyAll(text, 'Candidate')} />}
             </>}
           </main>
 

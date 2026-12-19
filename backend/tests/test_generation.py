@@ -318,7 +318,6 @@ def test_editorial_interruption_and_budget(workspace, generation, mode):
 
 def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, generation):
     from app.editorial import ReviewOptions
-    from app.metadata import WorkspaceError
     from app.workspace import Workspace
 
     service, provider = generation
@@ -328,15 +327,16 @@ def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, gen
     settings = dict(kind="continuity", model=MODEL, structured=True, low_reasoning=True)
     options = ReviewOptions(chapter_id=CHAPTER, manuscript_sha256=ws.chapters[CHAPTER].sha256,
                             project_sha256=ws.project.sha256, passes=[settings])
-    with pytest.raises(WorkspaceError, match="advertise"):
-        service.editorial.prepare(options)
+    unknown = service.editorial.prepare(options)
+    assert "response_format" not in unknown["passes"][0]["request_preview"]
     provider.catalog = [ModelInfo(MODEL, context_capacity=32000, metadata={"model_spec": {
         "capabilities": {"supportsResponseSchema": True}, "constraints": {"reasoningEffort": ["low"]},
     }})]
-    service.refresh_models()
+    with pytest.raises(GenerationError, match="capabilities changed"):
+        next(service.editorial.stream(unknown["approval_id"]))
     preview = service.editorial.prepare(options)
     payload = preview["passes"][0]["request_preview"]
-    assert payload["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in payload
     assert payload["response_format"]["type"] == "json_schema"
     assert provider.requests == []
     stream = service.editorial.stream(preview["approval_id"])
@@ -350,3 +350,137 @@ def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, gen
     recovered = service.editorial.read(run_id)
     assert recovered["status"] == "incomplete" and recovered["passes"][0]["status"] == "incomplete"
     assert provider.requests == []
+
+    rejected = service.editorial.prepare(options)
+    provider.events = [ProviderError("The provider rejected the request.", http_status=400)]
+    failed = list(service.editorial.stream(rejected["approval_id"]))[-1][1]
+    assert failed["passes"][0]["error"]["http_status"] == 400
+    assert [item.payload() for item in provider.requests] == [rejected["passes"][0]["request_preview"]]
+
+    completed = service.editorial.prepare(options)
+    provider.events = [TextDelta('{"findings":[]}'),
+                       CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    success = list(service.editorial.stream(completed["approval_id"]))[-1][1]
+    assert success["passes"][0]["status"] == "completed"
+    assert success["passes"][0]["findings"] == []
+    assert len(provider.requests) == 2 and provider.requests[-1].payload() == completed["passes"][0]["request_preview"]
+
+
+TUNING_FIELDS = {"temperature", "top_p", "seed", "reasoning_effort", "frequency_penalty", "presence_penalty"}
+
+
+@pytest.mark.parametrize("operation,mode", [("draft", "quick"), ("continue", "quick"), ("revise", "quick"),
+                                           ("draft", "structured")])
+def test_creative_requests_keep_defaults_and_selection(workspace, generation, operation, mode):
+    service, provider = generation
+    body = "The tide rose.\r\n\r\nMira held the lantern.\r\n"
+    path = workspace / "chapters" / CHAPTER / "manuscript.md"
+    raw = path.read_bytes()
+    front = raw.split(b"\r\n---\r\n")[0] + b"\r\n---\r\n" if b"\r\n---\r\n" in raw else raw.split(b"\n---\n")[0] + b"\n---\n"
+    path.write_bytes(front + body.encode())
+    selection = (16, 38) if operation == "revise" else None
+    preview = service.prepare(CHAPTER, model=MODEL, instruction="Mira waits.", context_paths=[],
+                              draft_mode=mode, operation=operation, selection=selection)
+    result = service.run(preview["approval_id"])
+    captured, = provider.requests
+    payload = captured.payload()
+    assert result["status"] == "completed" and payload == preview["request_preview"]
+    assert provider.catalog_reads == 1
+    assert TUNING_FIELDS.isdisjoint(payload) and "response_format" not in payload
+    assert payload["venice_parameters"]["include_venice_system_prompt"] is False
+    message = payload["messages"][1]["content"]
+    assert message.count("Mira held the lantern.") == (1 if operation != "draft" else 0)
+    if operation == "continue":
+        manuscript = json.loads(message.split("Existing manuscript:\n")[1].split("\n\n", 1)[0])
+        assert manuscript[0]["text"] == body
+    if selection:
+        passage = json.loads(message.split("Manuscript and selection:\n")[1].split("\n\n", 1)[0])
+        assert passage == {"before": "The tide rose.\r\n\r\n", "selected": "Mira held the lantern.", "after": "\r\n"}
+
+
+@pytest.mark.parametrize("text,stop,usage,warning,eligible", [
+    ('\u201cHere is your answer,\u201d Mira said.\r\n\r\n~~~\r\nChart\r\n~~~\r\n', "stop", None, None, True),
+    ('~~~\nMap\n~~~\n\nMira nodded.\n\n~~~\nChart\n~~~', "stop", None, None, True),
+    ("Here is your draft:\r\n\r\nMira waited.\r\n", "stop", None, "Possible assistant", True),
+    ("~~~markdown\nMira waited.\n~~~", "stop", None, "Possible assistant", True),
+    ("She was about to", "length", None, "may be truncated", False),
+    (" \r\n", "length", TokenUsage(completion_tokens=8, reasoning_tokens=8), "reasoning used", False),
+    ("<!-- a hidden note -->", "length", None, "No visible prose", False),
+    ("", "stop", TokenUsage(completion_tokens=8, reasoning_tokens=8), "No visible prose", False),
+])
+def test_candidate_warnings_preserve_raw_text_and_acceptance(workspace, generation, text, stop, usage, warning, eligible):
+    service, provider = generation
+    provider.events = [TextDelta(text[:3]), TextDelta(text[3:]), CompletionResult(
+        "completed" if stop == "stop" else "incomplete", MODEL, MODEL, stop, usage, None, None,
+    )]
+    preview = service.prepare(CHAPTER, model=MODEL, target_words=50, draft_mode="quick", instruction="Write the scene.")
+    result = service.run(preview["approval_id"])
+    assert len(provider.requests) == 1
+    run_id = result["run_id"]
+    warnings = result["candidate_warnings"]
+    if warning:
+        assert any(warning in message for message in warnings)
+    else:
+        assert len(warnings) == 1
+    if eligible:
+        assert any("target of 50. Length is approximate." in message for message in warnings)
+    if stop != "length" or usage is None:
+        assert not any("reasoning" in message for message in warnings)
+    directory = workspace / "runs" / run_id
+    assert (directory / "candidate.md").read_bytes() == text.encode()
+    old_result = json.loads((directory / "result.json").read_bytes())
+    del old_result["candidate_warnings"]  # Older runs derive the same warnings from the saved response.
+    (directory / "result.json").write_text(json.dumps(old_result), encoding="utf-8")
+    reloaded = DraftGeneration(workspace, provider)
+    assert reloaded.read_candidate(run_id) == {"result": result, "candidate": text}
+    if eligible:
+        reloaded.accept(run_id)
+        assert (workspace / "chapters" / CHAPTER / "manuscript.md").read_bytes().endswith(text.encode())
+    else:
+        assert result["status"] == "incomplete"
+        with pytest.raises(GenerationError, match="Only a completed run"):
+            reloaded.accept(run_id)
+
+
+@pytest.mark.parametrize("capability", [True, False, None])
+def test_chapter_analysis_format_is_previewed_and_validated(workspace, generation, capability):
+    from app.chapter_records import body_digest
+    from app.workspace import Workspace
+
+    service, provider = generation
+    chapter_path = workspace / "chapters" / CHAPTER / "manuscript.md"
+    chapter_path.write_bytes(chapter_path.read_bytes() + b"Mira waited at dawn.")
+    body_hash = body_digest(Workspace(workspace).chapters[CHAPTER].body)
+    provider.catalog = [ModelInfo(MODEL, context_capacity=32000, metadata={"model_spec": {"capabilities": {
+        "supportsResponseSchema": capability}}})]
+    service.refresh_models()
+    good = json.dumps({"events": ["Mira waited."], "ending_state": "Mira is waiting.",
+                       "unresolved": ["Where is the boat?"], "lore_suggestions": [], "continuity_proposals": []})
+    stop = CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)
+    for raw, result_event, wanted_status in [
+        (good, stop, "completed"),
+        ("{invalid", stop, "failed"),
+        ("", stop, "failed"),
+        (good, CompletionResult("incomplete", MODEL, MODEL, "length", None, None, None), "incomplete"),
+        ("", ProviderError("The provider rejected the request.", http_status=400), "failed"),
+    ]:
+        summary = workspace / "chapters" / CHAPTER / "summary.md"
+        before = summary.read_bytes() if summary.exists() else None
+        calls = len(provider.requests)
+        provider.events = [TextDelta(raw), result_event] if raw else [result_event]
+        preview = service.prepare_chapter_record(CHAPTER, MODEL, body_hash, regenerate=True, propose_continuity=True)
+        payload = preview["request_preview"]
+        assert len(provider.requests) == calls
+        assert TUNING_FIELDS.isdisjoint(payload)
+        assert payload["venice_parameters"]["include_venice_system_prompt"] is False
+        if capability is True:
+            schema = payload["response_format"]["json_schema"]["schema"]
+            assert "continuity_proposals" in schema["required"]
+            assert schema["$defs"]["Proposal"]["required"] == ["kind", "subjects", "description", "evidence"]
+        else:
+            assert "response_format" not in payload
+        result = service.run(preview["approval_id"])
+        assert result["status"] == wanted_status
+        assert len(provider.requests) == calls + 1 and provider.requests[-1].payload() == payload
+        if before is not None:
+            assert summary.read_bytes() == before

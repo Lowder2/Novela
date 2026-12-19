@@ -12,7 +12,7 @@ type Pass = typeof passes[number][0];
 type Decision = 'open' | 'dismissed' | 'manual' | 'selected';
 type Preferences = {
   shared: string; enabled: Pass[]; overrides: Partial<Record<Pass, string>>;
-  structured: Partial<Record<Pass, boolean>>; reasoning: Partial<Record<Pass, boolean>>;
+  structured: Partial<Record<Pass, boolean>>;
 };
 type Evidence = { context_paths: string[]; continuity: ContinuityChoice[] };
 type Finding = {
@@ -23,7 +23,7 @@ type ReviewPass = {
   kind: Pass; status: string; findings: Finding[]; limited?: boolean;
   requested_model: string; resolved_model?: string; estimated_cost_usd?: number | null;
   usage?: Record<string, number | null>; error?: { message: string };
-  settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number; structured: boolean; low_reasoning: boolean };
+  settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number; structured: boolean };
 };
 type Source = { chapter_id: string; body: string; candidate_id: string | null; creative_model: string | null;
   manuscript_sha256: string; project_sha256: string; source_body_sha256: string };
@@ -38,6 +38,7 @@ type BatchPreview = {
     budget_status: string; estimated_cost_usd: number | null }[];
 };
 type ReplacementPreview = {
+  sources: string[];
   approval_id: string; request_preview: object; selected: string; budget: {
     estimated_input_tokens: number; reserved_completion_tokens: number; estimated_cost_usd: number | null; status: string;
   };
@@ -45,7 +46,7 @@ type ReplacementPreview = {
 type EvidenceFile = { path: string; label: string };
 
 const defaults: Preferences = {
-  shared: '', enabled: ['dialogue', 'continuity', 'sequencing'], overrides: {}, structured: {}, reasoning: {},
+  shared: '', enabled: ['dialogue', 'continuity', 'sequencing'], overrides: {}, structured: {},
 };
 const noEvidence: Evidence = { context_paths: [], continuity: [] };
 const money = (value?: number | null) => value == null ? 'Unpriced' : '$' + value.toFixed(6);
@@ -79,12 +80,14 @@ function EvidencePicker({ files, continuity, value, onChange }: {
 }
 
 export function EditorialReview({ chapter, chapterId, workspaceId, projectId, projectHash, candidateId, models, files, continuity,
-  busy, unsaved, retainPrompt, onRefreshModels, onAction, onClose, onSaved, onManualEdit, renderProse }: {
+  busy, unsaved, retainPrompt, onRefreshModels, onAction, onClose, onSaved, onManualEdit, renderProse, renderCandidateStatus, onCopyCandidate }: {
   chapter: Chapter; chapterId: string; workspaceId: string; projectId: string; projectHash: string; candidateId: string | null;
   models: Model[]; files: EvidenceFile[]; continuity: ContinuityChoice[]; busy: boolean; unsaved: boolean; retainPrompt: boolean;
   onRefreshModels: () => void; onAction: (label: string, action: () => Promise<void>) => void;
   onClose: () => void; onSaved: () => Promise<void>; onManualEdit: (span: [number, number] | null) => void;
   renderProse: (text: string) => ReactNode;
+  renderCandidateStatus: (result: Result) => ReactNode;
+  onCopyCandidate: (text: string) => void;
 }) {
   const storageKey = 'novela.review.' + projectId;
   const [prefs, setPrefs] = useState(() => storedPreferences(storageKey));
@@ -170,12 +173,14 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       const kinds = retry?.retryable_passes ?? prefs.enabled;
       const settings = passes.filter(([kind]) => kinds.includes(kind)).map(([kind]) => {
         const previous = retry?.passes.find(row => row.kind === kind);
-        if (previous?.settings) return previous.settings;
+        if (previous?.settings) {
+          const { context_paths, continuity, model, max_completion_tokens, structured } = previous.settings;
+          return { kind, context_paths, continuity, model, max_completion_tokens, structured };
+        }
         const model = previous?.requested_model || prefs.overrides[kind] || prefs.shared;
         const caps = available.find(item => item.id === model)?.review_capabilities;
         return { kind, model, ...(evidence[kind] ?? noEvidence), max_completion_tokens: limits[kind] ?? 1600,
-          structured: !!caps?.structured && !!prefs.structured[kind],
-          low_reasoning: !!caps?.low_reasoning && !!prefs.reasoning[kind] };
+          structured: !!caps?.structured && !!prefs.structured[kind] };
       });
       setPreview(await api<BatchPreview>('/reviews/preview', {
         chapter_id: chapterId, manuscript_sha256: source.manuscript_sha256, project_sha256: source.project_sha256,
@@ -315,8 +320,6 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           }} /></label>
           {model?.review_capabilities?.structured && <label><input type="checkbox" checked={!!prefs.structured[kind]}
             onChange={e => updatePrefs({ ...prefs, structured: { ...prefs.structured, [kind]: e.target.checked } })} /> Use structured output</label>}
-          {model?.review_capabilities?.low_reasoning && <label><input type="checkbox" checked={!!prefs.reasoning[kind]}
-            onChange={e => updatePrefs({ ...prefs, reasoning: { ...prefs.reasoning, [kind]: e.target.checked } })} /> Use low reasoning effort</label>}
           <EvidencePicker files={files} continuity={continuity} value={evidence[kind] ?? noEvidence}
             onChange={value => { setEvidence({ ...evidence, [kind]: value }); setPreview(null); }} />
         </div>;
@@ -411,6 +414,11 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
             <summary>Replacement request · {money(replacementPreview.budget.estimated_cost_usd)}</summary>
             <p>{replacementPreview.budget.estimated_input_tokens} estimated input tokens ·
               {' '}{replacementPreview.budget.reserved_completion_tokens} completion ceiling</p>
+            {replacementPreview.sources.length > 0 && (
+              <ul className="sources">{replacementPreview.sources.map((path, index) => (
+                <li key={path + ':' + index}>{path}</li>
+              ))}</ul>
+            )}
             <pre>{JSON.stringify(replacementPreview.request_preview, null, 2)}</pre>
             <button disabled={replacementPreview.budget.status === 'exceeded'} onClick={generateReplacement}>Approve replacement request</button>
           </details>}
@@ -419,8 +427,9 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
               <section><h4>Before</h4>{renderProse(replacement.selected)}</section>
               <section><h4>Proposed replacement</h4>{renderProse(replacement.text)}</section>
             </div>
-            {replacement.result.status !== 'completed' && <p role="alert">{replacement.result.error?.message ?? 'Replacement incomplete.'}</p>}
+            {renderCandidateStatus(replacement.result)}
             <div className="actions">
+              <button disabled={!replacement.text} onClick={() => onCopyCandidate(replacement.text)}>Copy all</button>
               <button disabled={replacement.result.status !== 'completed' || !replacement.text.trim()}
                 onClick={() => applyReplacement(true)}>Accept replacement</button>
               <button onClick={() => applyReplacement(false)}>Reject replacement</button>

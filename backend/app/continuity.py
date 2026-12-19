@@ -305,5 +305,6 @@ def selected_excerpts(workspace: Workspace, chapter_id: str, choices: list[Excer
         seen.add((choice.chapter_id, excerpt))
         path = continuity_path(choice.chapter_id)
         hashes[path] = choice.sha256
-        excerpts.append({"source": row["title"], "text": excerpt})
+        excerpts.append({"source": row["title"], "path": path, "text": excerpt,
+                         "knowledge": row["knowledge"], "knowers": row["knowers"]})
     return excerpts, hashes

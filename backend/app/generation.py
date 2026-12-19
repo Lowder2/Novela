@@ -12,11 +12,17 @@ import re
 from threading import Event, Lock
 from uuid import uuid4
 
-from .chapter_records import INSTRUCTION, PROPOSAL_INSTRUCTION, OUTPUT_TOKENS, body_digest, prose_word_count, read_summary, save_analysis
+from .chapter_records import (
+    INSTRUCTION, OUTPUT_TOKENS, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
+    body_digest, prose_word_count, read_summary, save_analysis,
+)
 from .continuity import ExcerptChoice, selected_excerpts
 from .context import build_context, estimate_tokens
 from .metadata import WorkspaceError, manuscript_bytes
-from .providers import ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage
+from .providers import (
+    ModelInfo, OpenAIProvider, PreparedCompletion, ProviderError, TextDelta, TokenUsage,
+    supports_response_schema,
+)
 from .workspace import DraftMode, Workspace, replace_file
 
 
@@ -41,6 +47,7 @@ class _PendingDraft:
     continuity: tuple[ExcerptChoice, ...] = ()
     propose_continuity: bool = False
     editorial: bool = False
+    structured_analysis: bool = False
 
 
 _generation_lock = Lock()
@@ -101,6 +108,40 @@ def _estimated_cost(rates: dict[str, float] | None, usage: TokenUsage | None) ->
         + (writes - long_writes) * write_rate
         + long_writes * rates.get("cache_write_1h", 0)
     ) / 1_000_000
+
+
+def _candidate_checks(text: str, result: dict) -> dict:
+    visible_words = prose_word_count(text)
+    warnings = []
+    if not visible_words:
+        warnings.append("No visible prose was returned.")
+        usage = result.get("usage") or {}
+        reasoning = usage.get("reasoning_tokens")
+        if (result.get("finish_reason") == "length" and reasoning
+                and reasoning == usage.get("completion_tokens")):
+            warnings.append("Reported reasoning used the completion budget.")
+        if result["status"] == "completed":
+            result = result | {"status": "incomplete"}
+    else:
+        intro = re.match(
+            r"(?:(?:sure|certainly|of course)[!,.]?\s+)?"
+            r"here(?:['\u2019]s| is) (?:your|the|a) (?:draft|chapter|scene|continuation|revision|replacement|answer)"
+            r"(?: prose)?(?:[ \t]+you requested)?[!:][ \t]*(?:\r?\n|$)",
+            text.lstrip(), re.IGNORECASE,
+        )
+        stripped = text.strip()
+        fence = re.match(
+            r"(\x60{3,}|~{3,})[^\r\n]*\r?\n(?:.*?\r?\n)?[ \t]*\1[ \t]*(?=\r?\n|$)",
+            stripped, re.DOTALL,
+        )
+        if intro or (fence and fence.end() == len(stripped)):
+            warnings.append("Possible assistant introduction or formatting wrapper.")
+        if result.get("finish_reason") == "length":
+            warnings.append("The provider reached its output limit. The prose may be truncated.")
+        target = result.get("target_words")
+        if result["status"] == "completed" and target and target != visible_words:
+            warnings.append(f"Returned {visible_words:,} words against a target of {target:,}. Length is approximate.")
+    return result | {"candidate_warnings": warnings, "word_count": visible_words}
 
 
 def merge_candidate(body: str, candidate: str, request: dict) -> str:
@@ -216,11 +257,13 @@ class DraftGeneration:
             summary = read_summary(workspace, chapter_id)
             if summary and summary.metadata["source_body_sha256"] == digest and not regenerate:
                 raise GenerationError("This chapter already has a current summary. Choose Regenerate to replace it.")
+            model_info = next((item for item in self._catalog if item.id == model), None)
+            structured = supports_response_schema(model_info)
+            analysis_model = ExtendedAnalysis if propose_continuity else ChapterAnalysis
             request = self._provider.prepare_completion(model, [
                 {"role": "system", "content": INSTRUCTION + (PROPOSAL_INSTRUCTION if propose_continuity else "")},
                 {"role": "user", "content": chapter.body},
-            ], OUTPUT_TOKENS)
-            model_info = next((item for item in self._catalog if item.id == model), None)
+            ], OUTPUT_TOKENS, response_schema=analysis_model.model_json_schema() if structured else None)
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
             margin = 256
             total = input_tokens + OUTPUT_TOKENS + margin
@@ -228,7 +271,7 @@ class DraftGeneration:
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, ((chapter.path, digest),), total, capacity,
                 False, "chapter_record", "quick", None, 0, summary.sha256 if summary else None,
-                propose_continuity=propose_continuity,
+                propose_continuity=propose_continuity, structured_analysis=structured,
             )
             return {
                 "approval_id": self._pending.approval_id, "provider_url": request.url,
@@ -294,6 +337,8 @@ class DraftGeneration:
                    if model.id == draft.request.requested_model]
         if len(matches) != 1 or matches[0].offline is True:
             raise GenerationError("The selected model is unavailable in the provider catalog.")
+        if draft.operation == "chapter_record" and supports_response_schema(matches[0]) != draft.structured_analysis:
+            raise GenerationError("Analysis model capabilities changed. Prepare a new preview.")
         capacity = matches[0].context_capacity
         if capacity is None:
             raise GenerationError("The provider catalog does not specify this model's context capacity.")
@@ -434,6 +479,13 @@ class DraftGeneration:
             if result["status"] != "running":
                 result["finished_at"] = _now()
                 result["word_count"] = words
+                if not record_run:
+                    path = directory / "candidate.md"
+                    text = ""
+                    if path.exists() or path.is_symlink():
+                        _require_direct_path(path)
+                        text = path.read_bytes().decode("utf-8")
+                    result = _candidate_checks(text, result)
                 _write_result(directory, result)
         yield "done", result
 
@@ -466,7 +518,7 @@ class DraftGeneration:
             text = candidate.read_bytes().decode("utf-8")
         else:
             text = ""
-        return {"result": result, "candidate": text}
+        return {"result": _candidate_checks(text, result) if result.get("finished_at") else result, "candidate": text}
 
     def list_candidates(self, chapter_id: str) -> list[dict]:
         runs = self._root / "runs"
