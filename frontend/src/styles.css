@@ -389,6 +389,21 @@ dd { margin: 0; font-weight: 600; }
 .review-pass-settings-grid > * { min-width: 0; max-width: 100%; font-size: 0.9rem; }
 .review-pass-settings-grid select { display: block; }
 .review-batch-preview, .review-findings { border-top: 1px solid var(--line); margin-top: 1.15rem; padding-top: 0.85rem; }
+.review-execution {
+  margin-top: 1rem;
+  padding: 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.review-execution h3 { margin: 0; }
+.review-execution > .review-header { margin-bottom: 0.5rem; }
+.review-execution progress { display: block; width: 100%; margin: 0.3rem 0 0.6rem; accent-color: var(--green); }
+.review-status-list { list-style: none; margin: 0; padding: 0; }
+.review-status-list li { border-top: 1px solid var(--line); padding: 0.4rem 0; overflow-wrap: anywhere; }
+.review-status-list li:last-child { padding-bottom: 0; }
+.review-status-row { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.2rem 0.65rem; }
+.review-status-error { color: #883522; margin: 0.2rem 0; overflow-wrap: anywhere; }
 .review-request { margin-bottom: 0.7rem; border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; overflow-wrap: anywhere; }
 .review-request h4, .review-request p { margin-block: 0 0.25rem; }
 .review-request .sources { margin-block: 0.25rem; }

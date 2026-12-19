@@ -26,9 +26,10 @@ type Finding = {
   location: string; span: [number, number] | null; decision: Decision; evidence_verified: boolean;
 };
 type ReviewPass = {
-  kind: Pass; status: string; findings: Finding[]; limited?: boolean;
-  requested_model: string; resolved_model?: string; estimated_cost_usd?: number | null;
-  usage?: Record<string, number | null>; error?: { message: string };
+  kind: Pass; status: 'queued' | 'running' | 'completed' | 'failed' | 'incomplete' | 'cancelled';
+  findings: Finding[]; limited?: boolean;
+  requested_model: string; resolved_model?: string | null; estimated_cost_usd?: number | null;
+  usage?: Record<string, number | null> | null; error?: { message: string };
   settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number | null; structured: boolean };
 };
 type Source = { chapter_id: string; body: string; candidate_id: string | null; creative_model: string | null;
@@ -42,6 +43,11 @@ type BatchPreview = {
   passes: { kind: Pass; model: string; provider_url: string; sources: string[]; request_preview: object; estimated_input_tokens: number;
     estimated_total_tokens: number; max_completion_tokens: number | null; context_capacity: number | null;
     budget_status: string; estimated_cost_usd: number | null; max_cost_usd: number | null }[];
+};
+type ReviewProgress = { kind: Pass; status: 'running' } | ReviewPass;
+type ReviewExecution = {
+  preview: BatchPreview; sourceBodyHash: string; passes: ReviewPass[]; runId: string;
+  startedAt: number; finishedAt: number | null; cancelRequested: boolean; error?: string;
 };
 type ReplacementPreview = {
   sources: string[];
@@ -61,6 +67,81 @@ const validOverride = (value: number) => Number.isInteger(value) && value >= 128
 const money = (value?: number | null) => value == null ? 'Unpriced' : '$' + value.toFixed(6);
 const labelFor = (kind: string) => passes.find(([value]) => value === kind)?.[1] ?? kind;
 const evidenceCount = (value: Evidence = noEvidence) => value.context_paths.length + value.continuity.length;
+const passStatus: Record<ReviewPass['status'], string> = {
+  queued: 'Waiting', running: 'Reviewing', completed: 'Completed',
+  failed: 'Failed', incomplete: 'Incomplete', cancelled: 'Cancelled',
+};
+
+function ReviewPassStatuses({ rows }: { rows: ReviewPass[] }) {
+  return <ul className="review-status-list">
+    {rows.map(pass => {
+      const status = pass.status === 'incomplete' && pass.error ? 'Failed' : passStatus[pass.status];
+      return <li key={pass.kind}>
+        <div className="review-status-row">
+          <strong>{labelFor(pass.kind)}</strong>
+          <span role="status" aria-label={labelFor(pass.kind)}>
+            {status}{pass.status === 'completed' && !pass.findings.length && ' · No findings'}
+          </span>
+        </div>
+        <div className="hint">Model {pass.resolved_model || pass.requested_model}{pass.limited && ' · Limited to five findings'}</div>
+        {pass.error && <p className="review-status-error">{pass.error.message}</p>}
+        {(pass.usage || pass.estimated_cost_usd != null || pass.status === 'completed' || pass.error) && <div className="hint">
+          {pass.usage ? <>{pass.usage.prompt_tokens?.toLocaleString() ?? 'Unknown'} input /{' '}
+            {pass.usage.completion_tokens?.toLocaleString() ?? 'unknown'} output tokens
+            {pass.usage.reasoning_tokens != null && <> ({pass.usage.reasoning_tokens.toLocaleString()} reasoning)</>}
+            {pass.usage.total_tokens != null && <> · {pass.usage.total_tokens.toLocaleString()} total tokens</>}
+          </> : 'Usage unavailable'} ·{' '}
+          {pass.estimated_cost_usd == null ? 'Cost unavailable' : 'Estimated cost ' + money(pass.estimated_cost_usd)}
+        </div>}
+      </li>;
+    })}
+  </ul>;
+}
+
+function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecution; onCancel: () => void }) {
+  const { passes: rows, runId, startedAt, finishedAt, cancelRequested, error } = execution;
+  const [now, setNow] = useState(() => performance.now());
+  const statusHeading = useRef<HTMLHeadingElement>(null);
+  const running = finishedAt === null;
+  const completed = rows.filter(pass => pass.status === 'completed').length;
+  const elapsed = Math.floor(Math.max(0, (finishedAt ?? now) - startedAt) / 1000);
+  const clock = Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0');
+  const unresolved = rows.some(pass => pass.status === 'queued' || pass.status === 'running');
+  const finishedMessage = !runId ? 'The batch start could not be confirmed.'
+    : unresolved ? 'Showing the last reported statuses for unfinished reviews.' : 'Batch finished.';
+
+  useEffect(() => {
+    statusHeading.current?.focus();
+  }, [startedAt]);
+
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running, startedAt]);
+
+  return <section className="review-execution" aria-labelledby="review-execution-heading">
+    <div className="review-header">
+      <h3 id="review-execution-heading" ref={statusHeading} tabIndex={-1}>Batch execution</h3>
+      {running && runId && <button type="button" disabled={cancelRequested} onClick={onCancel}>
+        {cancelRequested ? 'Cancellation requested' : 'Cancel reviews'}
+      </button>}
+    </div>
+    <div className="review-status-row">
+      <strong role="status">{completed} of {rows.length} reviews completed</strong>
+      <span>Elapsed {clock}</span>
+    </div>
+    <progress aria-label="Completed reviews" value={completed} max={rows.length} />
+    <p className="hint" id="review-execution-note" role="status">
+      {running ? <>
+        {runId ? (cancelRequested ? 'Novela will stop at the next cancellation check.' : 'Reviews are running in sequence.')
+          : 'Validating the approved preview…'} Configuration is temporarily locked to preserve the approved requests.
+      </> : finishedMessage}
+    </p>
+    {error && <p role="alert" className="review-status-error">{error}</p>}
+    <ReviewPassStatuses rows={rows} />
+  </section>;
+}
 
 function storedPreferences(key: string): Preferences {
   try {
@@ -124,7 +205,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const [showKeep, setShowKeep] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
   const [error, setError] = useState('');
-  const [progress, setProgress] = useState('');
+  const [execution, setExecution] = useState<ReviewExecution | null>(null);
   const [activeRun, setActiveRun] = useState('');
   const [reader, setReader] = useState<{ span?: [number, number] } | null>(null);
   const [working, setWorking] = useState(false);
@@ -149,12 +230,19 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     loadedSource.manuscript_sha256 === chapter.manuscript.sha256 && loadedSource.project_sha256 === projectHash ? loadedSource : null;
   const preview = source && prepared?.source === source && prepared.catalogVersion === catalogVersion &&
     prepared.retainPrompt === retainPrompt ? prepared.preview : null;
+  const reviewRunning = execution?.finishedAt === null;
+  const displayedPreview = reviewRunning ? execution.preview : preview;
   const chapterTitle = String(chapter.manuscript.metadata.title ?? 'Chapter');
   const wordCount = source?.candidate_id ? (source.body.replace(/<!--[\s\S]*?-->/g, '').match(/\S+/gu)?.length ?? 0) : chapter.word_count;
   const sourceDetails = (candidateId ? 'Candidate' : 'Saved manuscript') +
     (source ? ` · ${wordCount.toLocaleString()} ${wordCount === 1 ? 'word' : 'words'}` : '');
-  const batch = batches.find(value => value.run_id === batchId);
-  const matchingSource = !!source && source.source_body_sha256 === batch?.source.source_body_sha256;
+  const batch = !reviewRunning ? batches.find(value => value.run_id === batchId) : undefined;
+  const streamedRun = execution?.runId && !batches.some(value => value.run_id === execution.runId) ? execution.runId : '';
+  const streamedPasses = execution && (reviewRunning || (streamedRun && streamedRun === batchId))
+    ? execution.passes : null;
+  const findingPasses = streamedPasses ?? batch?.passes ?? [];
+  const matchingSource = !!source && source.source_body_sha256 ===
+    (streamedPasses ? execution?.sourceBodyHash : batch?.source.source_body_sha256);
   const retrySourceMatches = matchingSource && source?.candidate_id === batch?.source.candidate_id &&
     source?.manuscript_sha256 === batch?.source.manuscript_sha256 && source?.project_sha256 === batch?.source.project_sha256;
   const chosen = batch?.passes.flatMap(pass => pass.findings.filter(item => item.decision === 'selected')) ?? [];
@@ -214,10 +302,10 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     });
   }
 
-  async function reload(prefer?: string) {
-    const response = await api<{ batches: Batch[] }>(route, undefined, workspaceId);
-    setBatches(response.batches);
-    if (prefer) setBatchId(prefer);
+  function selectBatch(result: Batch) {
+    setBatches(previous => [result, ...previous.filter(item => item.run_id !== result.run_id)]);
+    setBatchId(result.run_id);
+    setExecution(current => current && { ...current, passes: result.passes, error: result.error?.message });
   }
 
   function prepare(retry?: Batch) {
@@ -246,33 +334,72 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   }
 
   function runReviews() {
-    if (!preview) return;
-    const approval = preview.approval_id;
-    setPrepared(null);
+    if (!preview || !source || preview.approval_id === execution?.preview.approval_id) return;
+    setExecution({
+      preview, sourceBodyHash: source.source_body_sha256, runId: '',
+      passes: preview.passes.map(pass => ({ kind: pass.kind, requested_model: pass.model, status: 'queued', findings: [] })),
+      startedAt: performance.now(), finishedAt: null, cancelRequested: false,
+    });
     act('Running editorial reviews…', async () => {
       const abort = new AbortController();
       controller.current = abort;
       let run = '';
-      setProgress('Waiting for approval validation…');
+      let streamError = '';
+      let refreshHistory = false;
       try {
-        await streamApproval<Batch>('/reviews', approval, workspaceId, abort.signal, event => {
+        await streamApproval<Batch, ReviewProgress>('/reviews', preview.approval_id, workspaceId, abort.signal, event => {
           if (event.kind === 'start') {
             run = event.data.run_id;
-            setActiveRun(run);
+            setBatchId(run);
+            setExecution(current => current && { ...current, runId: run });
             setEvidence(previous => Object.fromEntries(Object.entries(previous).map(([key, value]) =>
               [key, { ...value, profiles: [] }])));
           }
-          if (event.kind === 'review_progress') setProgress(labelFor(event.data.kind) + ' · ' + event.data.status);
+          if (event.kind === 'review_progress') {
+            const update = event.data;
+            setExecution(current => current && { ...current,
+              passes: current.passes.map(pass => pass.kind === update.kind ? { ...pass, ...update } : pass),
+            });
+          }
           if (event.kind === 'done') {
-            setBatches(previous => [event.data, ...previous.filter(item => item.run_id !== event.data.run_id)]);
-            setBatchId(event.data.run_id);
+            selectBatch(event.data);
+            refreshHistory = !!event.data.retry_of;
           }
         });
+      } catch (err) {
+        streamError = errorMessage(err);
+        if (run && !abort.signal.aborted) {
+          try {
+            const saved = await api<{ batches: Batch[] }>(route, undefined, workspaceId);
+            const recovered = saved.batches.find(item => item.run_id === run && item.status !== 'running');
+            if (recovered) {
+              selectBatch(recovered);
+              setBatches(saved.batches);
+            }
+          } catch { /* Keep the most recent streamed results when the saved batch is unavailable. */ }
+        }
       } finally {
-        controller.current = null; setActiveRun(''); setProgress('');
-        if (run) await reload(run);
+        controller.current = null;
+        const finishedAt = performance.now();
+        setExecution(current => current && { ...current, finishedAt, error: current.error ?? (streamError || undefined) });
+      }
+      if (refreshHistory) {
+        const saved = await api<{ batches: Batch[] }>(route, undefined, workspaceId);
+        setBatches(saved.batches);
       }
     });
+  }
+
+  async function cancelReviews() {
+    const runId = execution?.runId;
+    if (!runId || !reviewRunning || execution.cancelRequested) return;
+    setExecution(current => current && { ...current, cancelRequested: true, error: undefined });
+    try {
+      await api('/generations/' + runId + '/cancel', {}, workspaceId);
+    } catch (err) {
+      setExecution(current => current?.runId === runId && current.finishedAt === null
+        ? { ...current, cancelRequested: false, error: errorMessage(err) } : current);
+    }
   }
 
   async function cancel() {
@@ -333,16 +460,17 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   }
 
   const groups = new Map<string, Finding[]>();
-  for (const pass of batch?.passes ?? []) {
+  for (const pass of findingPasses) {
     for (const item of pass.findings) {
       if ((!showKeep && item.priority === 'KEEP') || (!showDismissed && item.decision === 'dismissed')) continue;
       const key = item.span?.join(':') ?? item.quote;
       groups.set(key, [...groups.get(key) ?? [], item]);
     }
   }
+  const hasFindings = findingPasses.some(pass => pass.findings.length > 0);
   const pending = working || busy;
   const validLimits = !limitsEnabled || prefs.enabled.every(kind => !limitOverrideFor(kind) || validOverride(Number(limitOverrideFor(kind))));
-  const previewLimit = preview?.passes[0]?.max_completion_tokens ?? null;
+  const previewLimit = displayedPreview?.passes[0]?.max_completion_tokens ?? null;
   const missingModel = prefs.enabled.some(kind => !available.some(model => model.id === modelFor(kind)));
   const modelOptions = available.map(model => <option key={model.id} value={model.id}>{model.id}</option>);
   const unavailableOption = (model?: string) => model && !available.some(item => item.id === model)
@@ -367,11 +495,10 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       <div className="actions">
         <button type="button" disabled={!source} onClick={() => setReader({})}>Read reviewed prose</button>
         <button type="button" disabled={pending} onClick={onClose}>Back to reading</button>
-        {controller.current && <button type="button" onClick={() => void cancel()}>Cancel generation</button>}
+        {!reviewRunning && controller.current && <button type="button" onClick={() => void cancel()}>Cancel generation</button>}
       </div>
     </header>
     {error && <p role="alert" className="notice">{error}</p>}
-    {progress && <p role="status">{progress}</p>}
     {unsaved && <p className="hint">Your unsaved edits are still in the editor. Save or discard them before applying a replacement.</p>}
     {reader && source && <dialog ref={readerDialog} className="workspace-dialog review-reader" aria-labelledby="review-reader-title"
       onClose={() => setReader(null)}>
@@ -389,7 +516,8 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       </pre>
         : <div className="review-reader-prose" tabIndex={0} aria-label="Reviewed prose" role="region">{renderProse(source.body)}</div>}
     </dialog>}
-    <fieldset disabled={pending} aria-label="Review configuration">
+    <fieldset disabled={pending} aria-label="Review configuration"
+      aria-describedby={reviewRunning ? 'review-execution-note' : undefined}>
       <div className="review-catalog">
         <label htmlFor="shared-review-model">Review model</label>
         <select id="shared-review-model" value={sharedModel} disabled={catalogLoading}
@@ -512,59 +640,57 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
         disabled={!source || !prefs.enabled.length || missingModel || !validLimits || catalogLoading} onClick={() => prepare()}>
         Preview reviews
       </button>
-      {preview && <section className="review-batch-preview" aria-labelledby="review-preview-heading">
-        <h3 id="review-preview-heading" ref={previewHeading} tabIndex={-1}>Review preview</h3>
-        {previewLimit === null && <p>{completionBudgetLabel(null)}</p>}
-        <p><strong>{previewCostLabel(previewLimit, preview.estimated_cost_usd, preview.max_cost_usd)}</strong> · {preview.passes.length}{' '}
-          {preview.passes.length === 1 ? 'request' : 'requests'}</p>
-        {!!preview.unpriced_passes.length && <p className="hint">Unpriced passes · {preview.unpriced_passes.map(labelFor).join(', ')}</p>}
-        {preview.passes.map(pass => <section key={pass.kind} className="review-request">
-          <h4>{labelFor(pass.kind)}</h4>
-          <p>{pass.model} · {previewCostLabel(pass.max_completion_tokens, pass.estimated_cost_usd, pass.max_cost_usd)}</p>
-          <p className="hint">{pass.estimated_input_tokens.toLocaleString()} estimated input tokens ·
-            {pass.max_completion_tokens !== null && <> {' '}{completionBudgetLabel(pass.max_completion_tokens)} ·</>}
-            {' '}{pass.estimated_total_tokens.toLocaleString()} with margin
-            {pass.context_capacity ? ' / ' + pass.context_capacity.toLocaleString() + ' capacity' : ' · capacity unknown'}</p>
-          {pass.budget_status === 'exceeded' && <p className="notice">This request exceeds model capacity. Adjust evidence, completion ceiling, or model.</p>}
-          {pass.budget_status === 'unknown' && <p className="notice">This model is unavailable or lacks a known context capacity. Refresh the catalog or choose an available model.</p>}
-          <p className="hint">Current chapter included · {pass.sources.length ? 'Attached references' : 'No references attached'}</p>
-          {pass.sources.length > 0 && <ul className="sources">{pass.sources.map((path, index) =>
-            <li key={`${path}:${index}`}>{path}</li>)}</ul>}
-          <details>
-            <summary>Exact outgoing payload<span className="visually-hidden"> for {labelFor(pass.kind)}</span></summary>
-            <p className="hint">{pass.provider_url}</p>
-            <pre className="payload" tabIndex={0} aria-label={`Outgoing payload for ${labelFor(pass.kind)}`}>{JSON.stringify(pass.request_preview, null, 2)}</pre>
-          </details>
-        </section>)}
-        <button type="button" className="primary" disabled={catalogLoading || preview.passes.some(pass => pass.budget_status !== 'within')}
-          onClick={runReviews}>Approve and run reviews</button>
-      </section>}
     </fieldset>
+    {displayedPreview && <section className="review-batch-preview" aria-labelledby="review-preview-heading">
+      <h3 id="review-preview-heading" ref={previewHeading} tabIndex={-1}>Review preview</h3>
+      {previewLimit === null && <p>{completionBudgetLabel(null)}</p>}
+      <p><strong>{previewCostLabel(previewLimit, displayedPreview.estimated_cost_usd, displayedPreview.max_cost_usd)}</strong> · {displayedPreview.passes.length}{' '}
+        {displayedPreview.passes.length === 1 ? 'request' : 'requests'}</p>
+      {!!displayedPreview.unpriced_passes.length && <p className="hint">Unpriced passes · {displayedPreview.unpriced_passes.map(labelFor).join(', ')}</p>}
+      {displayedPreview.passes.map(pass => <section key={pass.kind} className="review-request">
+        <h4>{labelFor(pass.kind)}</h4>
+        <p>{pass.model} · {previewCostLabel(pass.max_completion_tokens, pass.estimated_cost_usd, pass.max_cost_usd)}</p>
+        <p className="hint">{pass.estimated_input_tokens.toLocaleString()} estimated input tokens ·
+          {pass.max_completion_tokens !== null && <> {' '}{completionBudgetLabel(pass.max_completion_tokens)} ·</>}
+          {' '}{pass.estimated_total_tokens.toLocaleString()} with margin
+          {pass.context_capacity ? ' / ' + pass.context_capacity.toLocaleString() + ' capacity' : ' · capacity unknown'}</p>
+        {pass.budget_status === 'exceeded' && <p className="notice">This request exceeds model capacity. Adjust evidence, completion ceiling, or model.</p>}
+        {pass.budget_status === 'unknown' && <p className="notice">This model is unavailable or lacks a known context capacity. Refresh the catalog or choose an available model.</p>}
+        <p className="hint">Current chapter included · {pass.sources.length ? 'Attached references' : 'No references attached'}</p>
+        {pass.sources.length > 0 && <ul className="sources">{pass.sources.map((path, index) =>
+          <li key={`${path}:${index}`}>{path}</li>)}</ul>}
+        <details>
+          <summary>Exact outgoing payload<span className="visually-hidden"> for {labelFor(pass.kind)}</span></summary>
+          <p className="hint">{pass.provider_url}</p>
+          <pre className="payload" tabIndex={0} aria-label={`Outgoing payload for ${labelFor(pass.kind)}`}>{JSON.stringify(pass.request_preview, null, 2)}</pre>
+        </details>
+      </section>)}
+      <button type="button" className="primary" disabled={pending || catalogLoading ||
+        displayedPreview.approval_id === execution?.preview.approval_id || displayedPreview.passes.some(pass => pass.budget_status !== 'within')}
+        onClick={runReviews}>Run selected reviews</button>
+    </section>}
+    {execution && <ReviewExecutionStatus execution={execution} onCancel={() => void cancelReviews()} />}
 
-    {batches.length > 0 && <section className="review-findings">
+    {(batch || hasFindings || (!reviewRunning && batches.length > 0)) && <section className="review-findings">
       <h3>Findings</h3>
-      <label>Review batch <select value={batchId} disabled={pending} onChange={e => {
+      {!reviewRunning && batches.length > 0 && <label>Review batch <select value={batchId} disabled={pending} onChange={e => {
         setBatchId(e.target.value); setReplacementPreview(null); setReplacement(null); setManualModel(null);
       }}>
+        {streamedRun && <option value={streamedRun}>Current batch · streamed results</option>}
         {batches.map(value => <option key={value.run_id} value={value.run_id}>
           {new Date(value.started_at).toLocaleString()} · {value.status} · {value.source.candidate_id ? 'candidate' : 'saved manuscript'}
         </option>)}
-      </select></label>
+      </select></label>}
       {batch && <>
         {batch.stale && <p className="notice">The reviewed prose has changed. These findings refer to the earlier version.</p>}
         {!batch.stale && !batch.revision_ready && <p className="hint">Accept the reviewed candidate before applying a manuscript revision.</p>}
-        {batch.error && <p className="notice">{batch.error.message}</p>}
-        <ul>
-          {batch.passes.map(pass => <li key={pass.kind}>
-            {labelFor(pass.kind)} · {pass.resolved_model || pass.requested_model} · {pass.status}
-            {pass.limited ? ' · limited to five findings' : ''}
-            {pass.status === 'completed' && !pass.findings.length ? ' · no findings' : ''}
-            {pass.usage && <> · {pass.usage.prompt_tokens ?? 'unknown'} input / {pass.usage.completion_tokens ?? 'unknown'} output tokens
-              {pass.usage.reasoning_tokens != null && <> ({pass.usage.reasoning_tokens} reasoning)</>} · {money(pass.estimated_cost_usd)}</>}
-            {pass.error && <div className="hint">{pass.error.message}</div>}
-          </li>)}
-        </ul>
+        {batch.run_id !== execution?.runId && <>
+          {batch.error && <p className="notice">{batch.error.message}</p>}
+          <ReviewPassStatuses rows={batch.passes} />
+        </>}
         {!!batch.retryable_passes.length && <button disabled={pending || !retrySourceMatches || batch.stale} onClick={() => prepare(batch)}>Preview retry for failed passes</button>}
+      </>}
+      {(batch || hasFindings) && <>
         <div className="actions">
           <label><input type="checkbox" checked={showKeep} onChange={e => setShowKeep(e.target.checked)} /> Show KEEP</label>
           <label><input type="checkbox" checked={showDismissed} onChange={e => setShowDismissed(e.target.checked)} /> Show dismissed</label>
@@ -578,21 +704,21 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
             {item.suggestion && <p>{item.suggestion}</p>}
             {item.location !== 'exact' && <p className="hint">Passage {item.location}</p>}
             <div className="actions">
-              <button disabled={!item.span || !matchingSource || batch.stale || pending}
+              <button disabled={!item.span || !matchingSource || batch?.stale || (pending && !reviewRunning)}
                 onClick={() => item.span && setReader({ span: item.span })}>Jump to passage</button>
-              <button disabled={pending} onClick={() => decide(item, item.decision === 'dismissed' ? 'open' : 'dismissed')}>
+              <button disabled={pending || !batch} onClick={() => decide(item, item.decision === 'dismissed' ? 'open' : 'dismissed')}>
                 {item.decision === 'dismissed' ? 'Reopen finding' : 'Dismiss'}
               </button>
-              <button disabled={pending || locked || !batch.revision_ready}
+              <button disabled={pending || locked || !batch?.revision_ready}
                 onClick={() => decide(item, 'manual')}>Edit myself</button>
-              <button disabled={pending || !item.span || batch.stale} aria-pressed={item.decision === 'selected'}
+              <button disabled={pending || !item.span || !batch || batch.stale} aria-pressed={item.decision === 'selected'}
                 onClick={() => decide(item, item.decision === 'selected' ? 'open' : 'selected')}>
                 {item.decision === 'selected' ? 'Remove from revision' : 'Select for revision'}
               </button>
             </div>
           </section>)}
         </article>)}
-        {chosen.length > 0 && <fieldset disabled={pending || locked || unsaved || !batch.revision_ready}>
+        {chosen.length > 0 && <fieldset disabled={pending || locked || unsaved || !batch?.revision_ready}>
           <legend>Revise selected passage</legend>
           {!samePassage && <p className="hint">Choose findings on the same passage for one replacement.</p>}
           <label>Revision model <select value={revisionModel} onChange={e => { setManualModel(e.target.value); setReplacementPreview(null); }}>
