@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import type { Element as MarkdownElement, Root } from 'hast';
 import novelaLogo from './assets/novela-logo.svg';
 import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
-import { EditorialReview, ManualFindingPanel, type ManualFinding } from './EditorialReview';
+import { EditorialReview, type ManualFinding } from './EditorialReview';
 import { Continuity, type ContinuityChoice, type ContinuityProposal } from './Continuity';
 import { ChapterRecordView } from './ChapterRecord';
 import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
@@ -38,7 +38,7 @@ type Draft = {
   result: Result | null;
 };
 
-type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record' | 'Review';
+type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record';
 
 type ManuscriptEditor = { body: string; context: string; title: string; canon: string; surface: 'title' | 'manuscript' };
 
@@ -93,12 +93,63 @@ function manuscriptClickOffset(body: string, x: number, y: number): number {
     : start;
 }
 
-function MarkdownProse({ text, empty, trackOffsets = false }: { text?: string; empty: string; trackOffsets?: boolean }) {
+// Review offsets are Unicode code points. Markdown source positions are UTF-16 offsets.
+function highlightReviewPassage(source: string, span: [number, number]) {
+  const characters = Array.from(source);
+  const start = characters.slice(0, span[0]).join('').length;
+  const end = start + characters.slice(...span).join('').length;
+
+  return () => (root: Root) => {
+    function highlight(node: Root | MarkdownElement) {
+      node.children = node.children.flatMap((child): typeof node.children => {
+        const from = child.position?.start.offset;
+        const to = child.position?.end.offset;
+        if (from === undefined || to === undefined || from >= end || to <= start) return [child];
+        if (child.type === 'element') {
+          if (from <= start && /^(p|h[1-6]|li|blockquote|pre)$/.test(child.tagName)) child.properties.dataReviewAnchor = true;
+          highlight(child);
+          return [child];
+        }
+        if (child.type !== 'text') return [child];
+        const raw = source.slice(from, to);
+        const left = Math.max(from, start) - from;
+        const right = Math.min(to, end) - from;
+        let first = left;
+        let last = right;
+        if (raw !== child.value) {
+          // Markdown can decode escapes and entities. Only map an unchanged literal
+          // when it is unique on both sides, or mark the whole rendered node.
+          if (left === 0 && right === raw.length) {
+            last = child.value.length;
+          } else {
+            const selected = raw.slice(left, right);
+            first = child.value.indexOf(selected);
+            if (first < 0 || raw.indexOf(selected) !== left || raw.lastIndexOf(selected) !== left ||
+                child.value.lastIndexOf(selected) !== first) return [child];
+            last = first + selected.length;
+          }
+        }
+        const output: typeof node.children = [];
+        if (first > 0) output.push({ type: 'text', value: child.value.slice(0, first) });
+        output.push({ type: 'element', tagName: 'mark', properties: { dataReviewPassage: true },
+          children: [{ type: 'text', value: child.value.slice(first, last) }] });
+        if (last < child.value.length) output.push({ type: 'text', value: child.value.slice(last) });
+        return output;
+      });
+    }
+    highlight(root);
+  };
+}
+
+function MarkdownProse({ text, empty, trackOffsets = false, highlight }: {
+  text?: string; empty: string; trackOffsets?: boolean; highlight?: [number, number];
+}) {
+  const plugins = text && highlight ? [highlightReviewPassage(text, highlight)]
+    : trackOffsets ? [markManuscriptOffsets] : undefined;
   return (
     <div className="prose markdown-prose">
       {text
-        ? <Markdown skipHtml rehypePlugins={trackOffsets ? [markManuscriptOffsets] : undefined}
-            components={{ img: ({ alt }) => <span>{alt}</span> }}>{text}</Markdown>
+        ? <Markdown skipHtml rehypePlugins={plugins} components={{ img: ({ alt }) => <span>{alt}</span> }}>{text}</Markdown>
         : <p>{empty}</p>}
     </div>
   );
@@ -278,6 +329,9 @@ export default function App() {
   const [bibleEntry, setBibleEntry] = useState<BibleEntry | null>(null);
   const [bibleSeed, setBibleSeed] = useState<BibleSeed>();
   const [record, setRecord] = useState<ChapterRecord | null>(null);
+  const [reviewMode, setReviewMode] = useState(false);
+  const [reviewEditing, setReviewEditing] = useState(false);
+  const reviewOrigin = useRef<{ position: number; focus: HTMLElement | null } | null>(null);
   const [reviewSource, setReviewSource] = useState<string | null>(null);
   const [manualFinding, setManualFinding] = useState<ManualFinding | null>(null);
   const [continuityChoices, setContinuityChoices] = useState<ContinuityChoice[]>([]);
@@ -322,7 +376,15 @@ export default function App() {
     if (busy || !input || !range) return;
     pendingManuscriptSelection.current = null;
     selectManuscriptPassage(input, range);
-  }, [busy, editor, view]);
+  }, [busy, editor, reviewEditing, view]);
+
+  useLayoutEffect(() => {
+    if (reviewMode || !reviewOrigin.current) return;
+    const { position, focus } = reviewOrigin.current;
+    reviewOrigin.current = null;
+    window.scrollTo(0, position);
+    focus?.focus({ preventScroll: true });
+  }, [reviewMode]);
 
   async function perform(label: string, action: () => Promise<void>) {
     if (activeAction.current) return;
@@ -354,6 +416,9 @@ export default function App() {
   function resetChapter() {
     pendingManuscriptSelection.current = null;
     setManualFinding(null);
+    setReviewMode(false);
+    setReviewEditing(false);
+    reviewOrigin.current = null;
     setChapter(null);
     setShowOutlineInstruction(false);
     setFiles([]);
@@ -666,11 +731,13 @@ export default function App() {
     }
     void perform('Opening Story Bible entry…', async () => {
       setBibleEntry(await api<BibleEntry>(documentRoute(entry.path, 'bible'), undefined, project.workspace_id));
+      if (reviewMode) closeReview(false);
       setFile(null);
     });
   }
 
   function startBibleEntry(seed?: BibleSeed) {
+    if (reviewMode) closeReview(false);
     setBibleSeed(seed);
     setRecordPreview(null);
     setError('');
@@ -720,6 +787,7 @@ export default function App() {
     if (!project) return;
     void perform('Opening document…', async () => {
       setFile(await api<LibraryDocument>(documentRoute(path), undefined, project.workspace_id));
+      if (reviewMode) closeReview(false);
       setBibleEntry(null);
     });
   }
@@ -780,7 +848,7 @@ export default function App() {
   function cancelChapterEdit() {
     setEditor(null);
     setError('');
-    if (manualFinding) backToFinding();
+    if (reviewEditing) setReviewEditing(false);
   }
 
   function submitEdit(afterSave?: 'review') {
@@ -798,7 +866,7 @@ export default function App() {
     }
     void perform('Saving chapter…', async () => {
       setChapter(await saveChapter(chapterId, edit, project.workspace_id));
-      if (manualFinding && edit.body !== undefined) setManualFinding({ ...manualFinding, saved: true });
+      if (reviewEditing && manualFinding && edit.body !== undefined) setManualFinding({ ...manualFinding, saved: true });
       setProject(await api<Project>('/project', undefined, project.workspace_id));
       setEditor(null);
       if (edit.context !== undefined) setContextChoices({});
@@ -806,9 +874,10 @@ export default function App() {
       setPreview(null);
       setDraft(null);
       setAccepted(false);
-      if (manualFinding) {
+      if (reviewEditing) {
+        if (reviewSource) setView('Manuscript');
         setReviewSource(null);
-        backToFinding();
+        setReviewEditing(false);
         setNotice('Chapter saved.');
       } else {
         if (afterSave === 'review') openReview(null);
@@ -906,29 +975,38 @@ export default function App() {
   const recordRoute = '/chapters/' + encodeURIComponent(chapterId) + '/record';
 
   function openReview(candidateId: string | null) {
+    reviewOrigin.current = {
+      position: window.scrollY,
+      focus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     setManualFinding(null);
     setReviewSource(candidateId);
-    setPreview(null);
-    setRecordPreview(null);
-    setView('Review');
+    setReviewEditing(false);
+    setReviewMode(true);
   }
 
-  function backToFinding() {
-    setView('Review');
+  function closeReview(restoreReading = true) {
+    if (reviewEditing && hasEdits && !window.confirm('Discard these unsaved passage edits and exit review?')) return;
+    if (!restoreReading) reviewOrigin.current = null;
+    if (reviewEditing) setEditor(null);
+    setReviewEditing(false);
+    setManualFinding(null);
+    setReviewMode(false);
   }
 
   function editFinding(finding: ManualFinding) {
-    if (!chapter || locked) return;
+    if (!chapter || locked || hasEdits) return;
     const saved = editorValues(chapter);
-    const { span, location } = finding.item;
-    if (span && location === 'exact' && (!editor || editor.body === saved.body)) {
-      const characters = Array.from(chapter.manuscript.body);
-      const offset = (end: number) => characters.slice(0, end).join('').replace(/\r\n?/g, '\n').length;
-      pendingManuscriptSelection.current = [offset(span[0]), offset(span[1])];
-    }
-    setManualFinding(finding);
-    setView('Manuscript');
-    setEditor(current => current ? { ...current, surface: 'manuscript' } : saved);
+    const { location, quote } = finding.item;
+    const { span } = finding;
+    const characters = Array.from(chapter.manuscript.body);
+    const offset = (end: number) => characters.slice(0, end).join('').replace(/\r\n?/g, '\n').length;
+    pendingManuscriptSelection.current = span && location === 'exact' && characters.slice(...span).join('') === quote
+      ? [offset(span[0]), offset(span[1])] : [0, 0];
+    setManualFinding(previous => previous?.saved && previous.batchId === finding.batchId && previous.item.id === finding.item.id
+      ? { ...finding, saved: true } : finding);
+    setReviewEditing(true);
+    setEditor(saved);
   }
 
   function openChapterRecord() {
@@ -1169,6 +1247,63 @@ export default function App() {
     : [];
   const bibleAvailability = project?.chapters.find(item => item.id === bibleEntry?.available_after)?.title;
 
+  const manuscriptForm = editor?.surface === 'manuscript' && project && (
+    <form id="manuscript-form" className="chapter-editor"
+      onSubmit={event => { event.preventDefault(); submitEdit(); }}>
+      <fieldset disabled={!!busy}>
+        <textarea ref={manuscriptInput} className="manuscript-edit" aria-label="Manuscript Markdown" rows={15} value={editor.body}
+          onChange={event => setEditor({ ...editor, body: event.target.value })} />
+        <div className="actions">
+          <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
+          {!reviewEditing && hasEdits && <button type="button" onClick={() => submitEdit('review')}>Save edits and review chapter</button>}
+          <button type="button" onClick={cancelChapterEdit}>
+            {hasEdits ? 'Discard edits' : 'Cancel editing'}
+          </button>
+        </div>
+        <details className="optional manuscript-details">
+          <summary>Chapter details</summary>
+            <label htmlFor="chapter-canon">Canon status</label>
+            <select id="chapter-canon" value={editor.canon} onChange={event => setEditor({ ...editor, canon: event.target.value })}>
+              <option value="canonical">Canonical</option><option value="noncanonical">Noncanonical</option>
+            </select>
+            <h3>Choose chapter context</h3>
+            {bibleEntries.length > 0 && <>
+              <label htmlFor="context-search">Search Story Bible context</label>
+              <input id="context-search" type="search" value={contextSearch}
+                onChange={event => setContextSearch(event.target.value)} />
+              {contextSearch && !bibleEntries.some(entry => matchesBible(entry, contextSearch)) &&
+                <p className="hint">No matching Story Bible entries.</p>}
+            </>}
+            <FileGroups entries={files.filter(entry => entry.bible
+              ? matchesBible(entry.bible, contextSearch)
+              : !entry.issue || editor.context.split('\n').includes(entry.path))}
+              render={entry => {
+                const selected = editor.context.split('\n').filter(Boolean);
+                const checked = selected.includes(entry.path);
+                return <>
+                  <label className="context-choice">
+                    <input type="checkbox" checked={checked} disabled={!!entry.issue && !checked}
+                      onChange={() => setEditor({ ...editor,
+                      context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
+                    })} />
+                    {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : contextTitle(entry, entry.path)}
+                  </label>
+                  {entry.summary?.estimated_tokens != null && <small className="hint">≈ {entry.summary.estimated_tokens.toLocaleString()} tokens</small>}
+                  {entry.issue && <small className="hint">{entry.issue}</small>}
+                  {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
+                </>;
+              }} />
+            <details className="optional">
+              <summary>Selected paths and order</summary>
+              <label htmlFor="context-edit">One workspace-relative path per line</label>
+              <textarea id="context-edit" rows={6} spellCheck={false} value={editor.context}
+                onChange={event => setEditor({ ...editor, context: event.target.value })} />
+            </details>
+        </details>
+      </fieldset>
+    </form>
+  );
+
   return (
     <>
       <header className="masthead">
@@ -1246,7 +1381,7 @@ export default function App() {
             : <button type="button" onClick={loadWorkspaces}>Reload workspaces</button>}
         </main>
       ) : (
-        <div className="workspace-layout">
+        <div className={reviewMode ? 'workspace-layout review-workspace' : 'workspace-layout'}>
           {confirmDelete && chapter && <WorkspaceDialog title="Delete chapter?" busy={!!busy}
             onClose={() => { setConfirmDelete(false); setError(''); }}>
             <p>Remove <strong>{String(title)}</strong> from this novel?</p>
@@ -1266,14 +1401,20 @@ export default function App() {
           <aside className="chapters" aria-label="Chapter navigation">
             <h2>{project.title}</h2>
             <ChapterList project={project} selected={chapterId} disabled={!!busy || entryBeingEdited}
-              onSelect={id => void perform('Loading chapter…', () => loadChapter(id, project.workspace_id))}
+              onSelect={id => {
+                if (reviewMode && id === chapterId) return;
+                void perform('Loading chapter…', () => loadChapter(id, project.workspace_id));
+              }}
               onAdd={position => { setError(''); setAddPosition(position); }} onMove={moveChapter} />
             <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
             <section className="story-bible" aria-labelledby="story-bible-title">
               <h3 id="story-bible-title">Story Bible</h3>
               <button type="button" disabled={!!busy || entryBeingEdited || showBibleImport} onClick={() => startBibleEntry()}>New entry</button>
               <button type="button" disabled={!!busy || entryBeingEdited || showBibleImport}
-                onClick={() => setShowBibleImport(true)}>Import Story Bible</button>
+                onClick={() => {
+                  if (reviewMode) closeReview(false);
+                  setShowBibleImport(true);
+                }}>Import Story Bible</button>
               {bibleEntries.length > 0 && <>
                 <label htmlFor="bible-search">Search title or alias</label>
                 <input id="bible-search" type="search" value={bibleSearch}
@@ -1293,7 +1434,7 @@ export default function App() {
             </section>
           </aside>
 
-          <main className="writing">
+          <main className="writing" hidden={reviewMode}>
             {showBibleImport ? <BibleImport project={project} onClose={() => setShowBibleImport(false)} onChange={async () => {
               setProject(await api<Project>('/project', undefined, project.workspace_id));
               await loadFiles(chapterId, project.workspace_id);
@@ -1447,11 +1588,10 @@ export default function App() {
               <div className="actions manuscript-actions">
                 <button type="button" className="icon-button" aria-label={lockAction} title={lockAction}
                   disabled={!!busy || !!editor} onClick={toggleLock}><LockIcon locked={locked} /></button>
-                <button type="button" disabled={!!busy || !chapter.word_count || (!!editor && !!manualFinding)}
+                <button type="button" disabled={!!busy || !chapter.word_count}
                   onClick={() => {
                     if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
                   }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
-                {manualFinding && !editor && <button type="button" disabled={!!busy} onClick={backToFinding}>Back to finding</button>}
                 <button type="button" disabled={!!busy || !!editor} onClick={openChapterRecord}>Finish chapter</button>
                 <button type="button" className="icon-button" disabled={!manuscriptToCopy} aria-label="Copy all manuscript text"
                   title="Copy all manuscript text" onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}><CopyIcon /></button>
@@ -1460,61 +1600,7 @@ export default function App() {
                   onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter</button>
               </div>
               {editor?.surface === 'manuscript' ? (
-                <form id="manuscript-form" className={manualFinding ? 'chapter-editor manual-finding-layout' : 'chapter-editor'}
-                  onSubmit={event => { event.preventDefault(); submitEdit(); }}>
-                  {manualFinding && <ManualFindingPanel item={manualFinding.item} busy={!!busy} onBack={backToFinding} />}
-                  <fieldset disabled={!!busy}>
-                    <textarea ref={manuscriptInput} className="manuscript-edit" aria-label="Manuscript Markdown" rows={15} value={editor.body}
-                      onChange={event => setEditor({ ...editor, body: event.target.value })} />
-                    <div className="actions">
-                      <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
-                      {!manualFinding && hasEdits && <button type="button" onClick={() => submitEdit('review')}>Save edits and review chapter</button>}
-                      <button type="button" onClick={cancelChapterEdit}>
-                        {hasEdits ? 'Discard edits' : 'Cancel editing'}
-                      </button>
-                    </div>
-                    <details className="optional manuscript-details">
-                      <summary>Chapter details</summary>
-                        <label htmlFor="chapter-canon">Canon status</label>
-                        <select id="chapter-canon" value={editor.canon} onChange={event => setEditor({ ...editor, canon: event.target.value })}>
-                          <option value="canonical">Canonical</option><option value="noncanonical">Noncanonical</option>
-                        </select>
-                        <h3>Choose chapter context</h3>
-                        {bibleEntries.length > 0 && <>
-                          <label htmlFor="context-search">Search Story Bible context</label>
-                          <input id="context-search" type="search" value={contextSearch}
-                            onChange={event => setContextSearch(event.target.value)} />
-                          {contextSearch && !bibleEntries.some(entry => matchesBible(entry, contextSearch)) &&
-                            <p className="hint">No matching Story Bible entries.</p>}
-                        </>}
-                        <FileGroups entries={files.filter(entry => entry.bible
-                          ? matchesBible(entry.bible, contextSearch)
-                          : !entry.issue || editor.context.split('\n').includes(entry.path))}
-                          render={entry => {
-                            const selected = editor.context.split('\n').filter(Boolean);
-                            const checked = selected.includes(entry.path);
-                            return <>
-                              <label className="context-choice">
-                                <input type="checkbox" checked={checked} disabled={!!entry.issue && !checked}
-                                  onChange={() => setEditor({ ...editor,
-                                  context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
-                                })} />
-                                {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : contextTitle(entry, entry.path)}
-                              </label>
-                              {entry.summary?.estimated_tokens != null && <small className="hint">≈ {entry.summary.estimated_tokens.toLocaleString()} tokens</small>}
-                              {entry.issue && <small className="hint">{entry.issue}</small>}
-                              {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
-                            </>;
-                          }} />
-                        <details className="optional">
-                          <summary>Selected paths and order</summary>
-                          <label htmlFor="context-edit">One workspace-relative path per line</label>
-                          <textarea id="context-edit" rows={6} spellCheck={false} value={editor.context}
-                            onChange={event => setEditor({ ...editor, context: event.target.value })} />
-                        </details>
-                    </details>
-                  </fieldset>
-                </form>
+                !reviewEditing && manuscriptForm
               ) : options.operation === 'revise' ? (
                 <>
                   <label htmlFor="passage">Select the passage to revise</label>
@@ -1620,28 +1706,35 @@ export default function App() {
                 </div>
               </div>
             )}
-            {view === 'Review' && chapter && <EditorialReview key={JSON.stringify([project.workspace_id, chapterId, reviewSource])}
+            </>}
+          </main>
+
+            {reviewMode && chapter && <EditorialReview key={JSON.stringify([project.workspace_id, chapterId])}
               completionSettings={completionSettings}
               chapter={chapter} chapterId={chapterId}
               projectId={project.id} projectHash={project.sha256} workspaceId={project.workspace_id} candidateId={reviewSource}
               catalogVersion={catalogRequest.current} catalogLoading={catalogLoading} catalogError={catalogError}
-              models={models ?? []} files={files.filter(file => !file.issue).map(file => ({
+              models={models ?? []} files={files.filter(file => !file.issue && !file.path.endsWith('/outline.md')).map(file => ({
                 path: file.path, label: contextTitle(file, file.path), profile_context: file.profile_context,
-              }))} continuity={continuityChoices} returnFinding={manualFinding} busy={!!busy} unsaved={hasEdits} retainPrompt={false}
+              }))} continuity={continuityChoices} reusablePaths={selectedContext}
+              returnFinding={manualFinding} editor={reviewEditing ? manuscriptForm : null} busy={!!busy} unsaved={hasEdits} retainPrompt={false}
               onRefreshModels={() => void refreshModels(project.workspace_id)} onAction={(label, action) => void perform(label, action)}
-              onClose={() => setView(!editor && reviewSource && draft ? 'Candidate' : 'Manuscript')}
               onSaved={async () => {
-                await loadChapter(chapterId, project.workspace_id);
+                setPreview(null);
+                setRecordPreview(null);
+                setSelection(null);
+                setDraft(null);
+                setAccepted(false);
+                setView('Manuscript');
+                setReviewSource(null);
+                setChapter(await api<Chapter>('/chapters/' + encodeURIComponent(chapterId), undefined, project.workspace_id));
                 setNotice('Final reading · Replacement accepted.');
               }}
-              onManualEdit={editFinding}
-              renderProse={body => <MarkdownProse text={body} empty="The manuscript is empty." />}
+              onManualEdit={editFinding} onExit={() => closeReview()}
+              renderProse={(body, highlight) => <MarkdownProse text={body} highlight={highlight} empty="The manuscript is empty." />}
               renderCandidateStatus={result => <DraftStatus result={result} />}
               onCopyCandidate={text => void copyAll(text, 'Candidate')} />}
-            </>}
-          </main>
-
-          <aside className="draft-panel" aria-label="Draft settings and context">
+          <aside className="draft-panel" aria-label="Draft settings and context" hidden={reviewMode}>
             <h2>Draft settings</h2>
             {provider && <details className="optional"><summary>Provider · {provider.name}</summary>
               <p className="hint">{provider.base_url}</p>

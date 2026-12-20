@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, put, streamApproval, streamDraft, type Chapter, type Model, type Result } from './api';
 import type { ContinuityChoice } from './Continuity';
 import type { ProfileChoice, ProfileContext } from './api';
@@ -7,11 +7,11 @@ import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
 import type { CompletionSettings } from './api';
 
 const passes = [
-  ['dialogue', 'Dialogue and personality', 'Check character voice, dialogue, and behavioral consistency.'],
-  ['continuity', 'Lore and continuity', 'Check established facts and internal contradictions.'],
-  ['sequencing', 'Action and sequencing', 'Check movement, logical progression, and event sequencing.'],
+  ['dialogue', 'Dialogue & personality', 'Check character voice, dialogue, and behavioral consistency.'],
+  ['continuity', 'Lore & continuity', 'Check established facts and internal contradictions.'],
+  ['sequencing', 'Action & sequencing', 'Check movement, logical progression, and event sequencing.'],
   ['prose', 'Prose authenticity', 'Check repetitive patterns, unnatural phrasing, and excessive exposition.'],
-  ['appearance', 'Appearance and visual continuity', 'Check physical descriptions, clothing, and visual consistency.'],
+  ['appearance', 'Appearance & continuity', 'Check physical descriptions, clothing, and visual consistency.'],
 ] as const;
 type Pass = typeof passes[number][0];
 type Decision = 'open' | 'dismissed' | 'manual' | 'selected' | 'addressed';
@@ -25,7 +25,7 @@ type Finding = {
   id: string; pass: Pass; quote: string; priority: string; reason: string; evidence: string; suggestion: string;
   location: string; span: [number, number] | null; decision: Decision; evidence_verified: boolean;
 };
-export type ManualFinding = { batchId: string; item: Finding; saved: boolean };
+export type ManualFinding = { batchId: string; item: Finding; span: [number, number] | null; saved: boolean };
 type ReviewPass = {
   kind: Pass; status: 'queued' | 'running' | 'completed' | 'failed' | 'incomplete' | 'cancelled';
   findings: Finding[]; limited?: boolean;
@@ -73,10 +73,10 @@ const passStatus: Record<ReviewPass['status'], string> = {
   failed: 'Failed', incomplete: 'Incomplete', cancelled: 'Cancelled',
 };
 
-function ReviewPassStatuses({ rows }: { rows: ReviewPass[] }) {
+function ReviewPassStatuses({ rows, diagnostics = false }: { rows: ReviewPass[]; diagnostics?: boolean }) {
   return <ul className="review-status-list">
     {rows.map(pass => {
-      const status = pass.status === 'incomplete' && pass.error ? 'Failed' : passStatus[pass.status];
+      const status = passStatus[pass.status];
       return <li key={pass.kind}>
         <div className="review-status-row">
           <strong>{labelFor(pass.kind)}</strong>
@@ -84,9 +84,9 @@ function ReviewPassStatuses({ rows }: { rows: ReviewPass[] }) {
             {status}{pass.status === 'completed' && !pass.findings.length && ' · No findings'}
           </span>
         </div>
-        <div className="hint">Model {pass.resolved_model || pass.requested_model}{pass.limited && ' · Limited to five findings'}</div>
+        {diagnostics && <div className="hint">Model {pass.resolved_model || pass.requested_model}{pass.limited && ' · Limited to five findings'}</div>}
         {pass.error && <p className="review-status-error">{pass.error.message}</p>}
-        {(pass.usage || pass.estimated_cost_usd != null || pass.status === 'completed' || pass.error) && <div className="hint">
+        {diagnostics && <div className="hint">
           {pass.usage ? <>{pass.usage.prompt_tokens?.toLocaleString() ?? 'Unknown'} input /{' '}
             {pass.usage.completion_tokens?.toLocaleString() ?? 'unknown'} output tokens
             {pass.usage.reasoning_tokens != null && <> ({pass.usage.reasoning_tokens.toLocaleString()} reasoning)</>}
@@ -105,81 +105,57 @@ function FindingPriority({ priority }: { priority: string }) {
   </span>;
 }
 
+function FeedbackText({ text }: { text: string }) {
+  if (text.length <= 450) return <p>{text}</p>;
+  const split = text.lastIndexOf(' ', 360);
+  const short = text.slice(0, split > 0 ? split : 360);
+  return <details className="finding-long-feedback">
+    <summary><span>{short}… </span>Read full feedback</summary>
+    <p>{text}</p>
+  </details>;
+}
+
 function FindingGuidance({ item }: { item: Finding }) {
   return <>
     <section className="finding-comment">
-      <h5>Editorial comment</h5>
-      <p>{item.reason}</p>
+      <h4>Editorial comment</h4>
+      <FeedbackText text={item.reason} />
     </section>
     <section className="finding-suggestion">
-      <div className="finding-heading">
-        <h5>Suggested fix</h5>
-        {item.suggestion && <small>Reviewer guidance</small>}
-      </div>
-      {item.suggestion ? <p>{item.suggestion}</p> : <p className="finding-help">No recommendation provided.</p>}
+      <h4>Suggested fix</h4>
+      {item.suggestion ? <FeedbackText text={item.suggestion} /> : <p className="finding-help">No recommendation provided.</p>}
     </section>
   </>;
 }
 
-export function ManualFindingPanel({ item, busy, onBack }: { item: Finding; busy: boolean; onBack: () => void }) {
-  const content = <>
-    <div className="finding-heading"><h4>{labelFor(item.pass)}</h4><FindingPriority priority={item.priority} /></div>
-    <FindingGuidance item={item} />
-    <button type="button" disabled={busy} onClick={onBack}>Back to finding</button>
-  </>;
-  return <>
-    <aside className="manual-finding-panel manual-finding-sidebar" aria-label="Active finding">
-      <h3>Active finding</h3>
-      {content}
-    </aside>
-    <details className="manual-finding-panel manual-finding-disclosure" open>
-      <summary>Active finding</summary>
-      {content}
-    </details>
-  </>;
-}
-
-function EditorialFinding({ item, batch, matchingSource, pending, reviewRunning, locked, canAddress, onJump, onDecide }: {
-  item: Finding; batch?: Batch; matchingSource: boolean; pending: boolean; reviewRunning: boolean; locked: boolean;
-  canAddress: boolean; onJump: (span: [number, number]) => void; onDecide: (item: Finding, decision: Decision) => void;
+function EditorialFinding({ item, batch, span, pending, locked, unsaved, editing, canEditCurrent, renderedPassage, canAddress, onJump, onDecide }: {
+  item: Finding; batch?: Batch; span: [number, number] | null; pending: boolean; locked: boolean; unsaved: boolean;
+  editing: boolean; canEditCurrent: boolean; renderedPassage: boolean; canAddress: boolean; onJump: () => void; onDecide: (item: Finding, decision: Decision) => void;
 }) {
-  const span = item.location === 'exact' ? item.span : null;
-  const stale = !!batch?.stale;
-  const canEdit = !!batch?.revision_ready && !locked;
+  const canEdit = (!!batch?.revision_ready || canEditCurrent) && !locked && !unsaved;
   const selected = item.decision === 'selected';
   const addressed = item.decision === 'addressed';
   const closed = item.decision === 'dismissed' || addressed;
+  const passageIssue = item.location === 'ambiguous' ? 'This quotation appears more than once in the reviewed prose.'
+    : item.location !== 'exact' ? 'This quotation could not be matched exactly in the reviewed prose.'
+    : batch?.stale ? 'The reviewed prose has changed.' : 'This passage belongs to a different source version.';
 
-  return <article className="editorial-finding" aria-labelledby={`finding-${item.id}`}>
+  return <article className="editorial-finding">
     <header className="finding-header">
-      <h4 id={`finding-${item.id}`} tabIndex={-1}>{labelFor(item.pass)}</h4>
+      <h3>{labelFor(item.pass)}</h3>
       <div className="finding-heading">
-        {addressed && <span className="finding-badge" data-decision="addressed">Addressed</span>}
+        {closed && <span className="finding-badge" data-decision={item.decision}>{addressed ? 'Addressed' : 'Dismissed'}</span>}
         <FindingPriority priority={item.priority} />
       </div>
     </header>
-
-    <section className="finding-passage">
-      <div className="finding-heading">
-        <h5>Manuscript passage</h5>
-        <span className="finding-badge" data-verification={span && !stale ? 'verified' : 'unverified'}>
-          {!span ? 'Unverified passage' : stale ? 'Earlier version' : 'Verified passage'}
-        </span>
-      </div>
-      <blockquote className="prose">{item.quote}</blockquote>
-      {span && matchingSource && !stale && <button type="button" className="finding-jump"
-        disabled={pending && !reviewRunning} onClick={() => onJump(span)}>Jump to passage</button>}
-      {!span ? <p className="finding-help">
-        {item.location === 'ambiguous' ? 'This quotation appears more than once in the reviewed prose.'
-          : 'This quotation was not found in the reviewed prose.'}{' '}
-        Jump to passage and revision selection require a unique match.
-        {canEdit && ' Edit myself opens the manuscript without selecting a passage.'}
-      </p> : stale ? <p className="finding-help">The reviewed prose has changed. Jump to passage and revision selection are unavailable.</p>
-        : !matchingSource && <p className="finding-help">Open the matching review source to jump to this passage.</p>}
-    </section>
-
     <FindingGuidance item={item} />
-
+    <details className="finding-evidence" open={span && renderedPassage ? undefined : true}>
+      <summary>{span ? 'Verified passage' : 'Reported passage'}</summary>
+      <blockquote className="prose">{item.quote}</blockquote>
+      {span && !renderedPassage && <p className="finding-help">The exact quotation includes Markdown that cannot be highlighted in the reader.</p>}
+      {!span && <p className="finding-help">{passageIssue} Precise targeting is unavailable.
+        {canEdit && ' You can edit the chapter manually.'}</p>}
+    </details>
     <details className="finding-evidence">
       <summary>Supporting evidence
         {item.evidence && <span className="finding-badge" data-verification={item.evidence_verified ? 'verified' : 'unverified'}>
@@ -189,49 +165,74 @@ function EditorialFinding({ item, batch, matchingSource, pending, reviewRunning,
       {item.evidence ? <blockquote>{item.evidence}</blockquote> : <p className="finding-help">No supporting quotation provided.</p>}
     </details>
 
-    <footer className="actions finding-actions" role="group" aria-label="Author actions">
-      <button type="button" disabled={pending || !batch} onClick={() => onDecide(item, closed ? 'open' : 'dismissed')}>
-        {closed ? 'Reopen finding' : 'Dismiss'}
-      </button>
+    {!editing && <footer className="actions finding-actions" role="group" aria-label="Author actions">
+      {span && <button type="button" onClick={onJump}>Return to passage</button>}
       {!addressed && <>
-        <button type="button" disabled={pending || !canEdit} onClick={() => onDecide(item, 'manual')}>Edit myself</button>
-        <button type="button" disabled={pending || !span || !batch || stale} aria-pressed={selected}
+        <button type="button" className="primary" disabled={pending || !canEdit}
+          onClick={() => onDecide(item, 'manual')}>
+          {span ? 'Edit passage' : batch?.stale ? 'Edit current manuscript' : 'Edit chapter manually'}
+        </button>
+        <button type="button" disabled={pending || !span || !batch || locked || unsaved} aria-pressed={selected}
           onClick={() => onDecide(item, selected ? 'open' : 'selected')}>
           {selected ? 'Remove from revision' : 'Select for revision'}
         </button>
       </>}
+      <button type="button" disabled={pending || !batch} onClick={() => onDecide(item, closed ? 'open' : 'dismissed')}>
+        {closed ? 'Reopen finding' : 'Dismiss'}
+      </button>
       {canAddress && item.decision === 'manual' && <button type="button" disabled={pending}
         onClick={() => onDecide(item, 'addressed')}>Mark as addressed</button>}
-    </footer>
+    </footer>}
   </article>;
 }
 
+function reviewScope(count: number) {
+  if (count === 0) return 'This chapter only';
+  return 'Chapter + ' + count + (count === 1 ? ' reference' : ' references');
+}
+
+function PreviewDetails({ preview }: { preview: BatchPreview }) {
+  return <details className="review-secondary">
+    <summary>Requests, models and estimates</summary>
+    {preview.passes.map(pass => <section key={pass.kind} className="review-request">
+      <h4>{labelFor(pass.kind)}</h4>
+      <p>{pass.model} · {previewCostLabel(pass.max_completion_tokens, pass.estimated_cost_usd, pass.max_cost_usd)}</p>
+      <p className="hint">{pass.estimated_input_tokens.toLocaleString()} estimated input tokens ·
+        {' '}{completionBudgetLabel(pass.max_completion_tokens)} ·{' '}
+        {pass.estimated_total_tokens.toLocaleString()} with margin
+        {pass.context_capacity ? ' / ' + pass.context_capacity.toLocaleString() + ' capacity' : ' · capacity unknown'}</p>
+      <p className="hint">{reviewScope(pass.sources.length)}</p>
+      {pass.sources.length > 0 && <ul className="sources">{pass.sources.map((path, index) =>
+        <li key={path + ':' + index}>{path}</li>)}</ul>}
+      <details>
+        <summary>Exact outgoing payload<span className="visually-hidden"> for {labelFor(pass.kind)}</span></summary>
+        <p className="hint">{pass.provider_url}</p>
+        <pre className="payload" tabIndex={0} aria-label={'Outgoing payload for ' + labelFor(pass.kind)}>{JSON.stringify(pass.request_preview, null, 2)}</pre>
+      </details>
+    </section>)}
+  </details>;
+}
+
 function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecution; onCancel: () => void }) {
-  const { passes: rows, runId, startedAt, finishedAt, cancelRequested, error } = execution;
+  const { passes: rows, runId, startedAt, cancelRequested, error } = execution;
   const [now, setNow] = useState(() => performance.now());
   const statusHeading = useRef<HTMLHeadingElement>(null);
-  const running = finishedAt === null;
   const completed = rows.filter(pass => pass.status === 'completed').length;
-  const elapsed = Math.floor(Math.max(0, (finishedAt ?? now) - startedAt) / 1000);
+  const elapsed = Math.floor(Math.max(0, now - startedAt) / 1000);
   const clock = Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0');
-  const unresolved = rows.some(pass => pass.status === 'queued' || pass.status === 'running');
-  const finishedMessage = !runId ? 'The batch start could not be confirmed.'
-    : unresolved ? 'Showing the last reported statuses for unfinished reviews.' : 'Batch finished.';
-
   useEffect(() => {
     statusHeading.current?.focus();
   }, [startedAt]);
 
   useEffect(() => {
-    if (!running) return;
     const timer = window.setInterval(() => setNow(performance.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [running, startedAt]);
+  }, [startedAt]);
 
   return <section className="review-execution" aria-labelledby="review-execution-heading">
     <div className="review-header">
       <h3 id="review-execution-heading" ref={statusHeading} tabIndex={-1}>Batch execution</h3>
-      {running && runId && <button type="button" disabled={cancelRequested} onClick={onCancel}>
+      {runId && <button type="button" disabled={cancelRequested} onClick={onCancel}>
         {cancelRequested ? 'Cancellation requested' : 'Cancel reviews'}
       </button>}
     </div>
@@ -241,16 +242,12 @@ function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecu
     </div>
     <progress aria-label="Completed reviews" value={completed} max={rows.length} />
     <p className="hint" id="review-execution-note" role="status">
-      {running ? <>
-        {runId ? (cancelRequested ? 'Novela will stop at the next cancellation check.' : 'Reviews are running in sequence.')
-          : 'Validating the approved preview…'} Configuration is temporarily locked to preserve the approved requests.
-      </> : finishedMessage}
+      {runId ? (cancelRequested ? 'Novela will stop at the next cancellation check.' : 'Checks run in sequence.')
+        : 'Validating the approved preview…'}
     </p>
     {error && <p role="alert" className="review-status-error">{error}</p>}
-    <details className="review-secondary">
-      <summary>Review diagnostics</summary>
-      <ReviewPassStatuses rows={rows} />
-    </details>
+    <ReviewPassStatuses rows={rows} />
+    <PreviewDetails preview={execution.preview} />
   </section>;
 }
 
@@ -291,15 +288,16 @@ function EvidenceChoices({ files, continuity, value, onChange }: {
 export function EditorialReview({ chapter, chapterId, workspaceId, projectId, projectHash, candidateId, models, catalogVersion,
   completionSettings,
   catalogLoading, catalogError, files, continuity, returnFinding,
-  busy, unsaved, retainPrompt, onRefreshModels, onAction, onClose, onSaved, onManualEdit, renderProse, renderCandidateStatus, onCopyCandidate }: {
+  busy, unsaved, retainPrompt, reusablePaths, editor, onRefreshModels, onAction, onSaved, onManualEdit, onExit, renderProse, renderCandidateStatus, onCopyCandidate }: {
   chapter: Chapter; chapterId: string; workspaceId: string; projectId: string; projectHash: string; candidateId: string | null;
   models: Model[]; catalogVersion: number; catalogLoading: boolean; catalogError: string;
   completionSettings: CompletionSettings;
   files: EvidenceFile[]; continuity: ContinuityChoice[]; busy: boolean; unsaved: boolean; retainPrompt: boolean;
   onRefreshModels: () => void; onAction: (label: string, action: () => Promise<void>) => void;
   returnFinding: ManualFinding | null;
-  onClose: () => void; onSaved: () => Promise<void>; onManualEdit: (finding: ManualFinding) => void;
-  renderProse: (text: string) => ReactNode;
+  reusablePaths: string[]; editor: ReactNode;
+  onSaved: () => Promise<void>; onManualEdit: (finding: ManualFinding) => void; onExit: () => void;
+  renderProse: (text: string, span?: [number, number]) => ReactNode;
   renderCandidateStatus: (result: Result) => ReactNode;
   onCopyCandidate: (text: string) => void;
 }) {
@@ -307,19 +305,24 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const [prefs, setPrefs] = useState(() => storedPreferences(storageKey));
   const [loadedSource, setSource] = useState<Source | null>(null);
   const [batches, setBatches] = useState<Batch[]>([]);
-  const [batchId, setBatchId] = useState(returnFinding?.batchId ?? '');
+  const [batchId, setBatchId] = useState('');
+  const [stage, setStage] = useState<'loading' | 'setup' | 'notes'>('loading');
+  const [activeId, setActiveId] = useState('');
+  const [checkFilter, setCheckFilter] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
+  const [collapsed, setCollapsed] = useState(false);
+  const [renderedPassage, setRenderedPassage] = useState(true);
   const [prepared, setPrepared] = useState<{
     preview: BatchPreview; source: Source; catalogVersion: number; retainPrompt: boolean;
   } | null>(null);
   const [evidence, setEvidence] = useState<Partial<Record<Pass, Evidence>>>({});
   const [evidencePass, setEvidencePass] = useState<Pass | null>(null);
   const { completion_limits_enabled: limitsEnabled, default_completion_tokens: defaultCeiling } = completionSettings;
-  const [showKeep, setShowKeep] = useState(returnFinding?.item.priority === 'KEEP');
+  const [showKeep, setShowKeep] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
   const [error, setError] = useState('');
   const [execution, setExecution] = useState<ReviewExecution | null>(null);
   const [activeRun, setActiveRun] = useState('');
-  const [reader, setReader] = useState<{ span?: [number, number] } | null>(null);
   const [working, setWorking] = useState(false);
   const [manualModel, setManualModel] = useState<string | null>(null);
   const [revisionInstruction, setRevisionInstruction] = useState('');
@@ -328,10 +331,12 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const [replacement, setReplacement] = useState<{ result: Result; text: string; selected: string } | null>(null);
   const controller = useRef<AbortController | null>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
-  const returnFocus = useRef(returnFinding?.item.id);
-  const readerDialog = useRef<HTMLDialogElement>(null);
-  const markedPassage = useRef<HTMLElement>(null);
-  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const readingPane = useRef<HTMLDivElement>(null);
+  const readingPositionBeforeEdit = useRef<number | null>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const submitted = useRef('');
+  const initialized = useRef(false);
+  const previewHeading = useRef<HTMLButtonElement>(null);
   const route = '/reviews?chapter_id=' + encodeURIComponent(chapterId);
   const available = models.filter(model => model.offline !== true);
   const sharedModel = prefs.shared.trim();
@@ -344,18 +349,23 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const preview = source && prepared?.source === source && prepared.catalogVersion === catalogVersion &&
     prepared.retainPrompt === retainPrompt ? prepared.preview : null;
   const reviewRunning = execution?.finishedAt === null;
-  const displayedPreview = reviewRunning ? execution.preview : preview;
   const chapterTitle = String(chapter.manuscript.metadata.title ?? 'Chapter');
   const wordCount = source?.candidate_id ? (source.body.replace(/<!--[\s\S]*?-->/g, '').match(/\S+/gu)?.length ?? 0) : chapter.word_count;
   const sourceDetails = (candidateId ? 'Candidate' : 'Saved manuscript') +
-    (source ? ` · ${wordCount.toLocaleString()} ${wordCount === 1 ? 'word' : 'words'}` : '');
-  const batch = !reviewRunning ? batches.find(value => value.run_id === batchId) : undefined;
+    (source || !candidateId ? ` · ${wordCount.toLocaleString()} ${wordCount === 1 ? 'word' : 'words'}` : '');
+  const batch = batches.find(value => value.run_id === batchId);
+  const runningBatch = batches.find(value => value.status === 'running');
+  const observing = !reviewRunning && batch?.status === 'running';
+  const externalRunId = !reviewRunning ? runningBatch?.run_id : undefined;
+  const [cancelledRun, setCancelledRun] = useState('');
+  const notes = stage === 'notes' && !preview && !reviewRunning;
   const streamedRun = execution?.runId && !batches.some(value => value.run_id === execution.runId) ? execution.runId : '';
   const streamedPasses = execution && (reviewRunning || (streamedRun && streamedRun === batchId))
     ? execution.passes : null;
   const findingPasses = streamedPasses ?? batch?.passes ?? [];
-  const matchingSource = !!source && source.source_body_sha256 ===
-    (streamedPasses ? execution?.sourceBodyHash : batch?.source.source_body_sha256);
+  const matchingSource = !!source && (streamedPasses ? source.source_body_sha256 === execution?.sourceBodyHash :
+    source.source_body_sha256 === batch?.source.source_body_sha256 &&
+    (source.candidate_id === batch.source.candidate_id || (!source.candidate_id && batch.revision_ready)));
   const retrySourceMatches = matchingSource && source?.candidate_id === batch?.source.candidate_id &&
     source?.manuscript_sha256 === batch?.source.manuscript_sha256 && source?.project_sha256 === batch?.source.project_sha256;
   const chosen = batch?.passes.flatMap(pass => pass.findings.filter(item => item.decision === 'selected')) ?? [];
@@ -368,41 +378,110 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     reviewHeading.current?.focus({ preventScroll: true });
   }, []);
 
+  const noteKey = storageKey + '.note.' + chapterId + '.' + (candidateId ?? 'manuscript');
+  const findings = findingPasses.flatMap(pass => pass.findings);
+  const priorities = [...new Set(findings.map(item => item.priority))];
+  const visible = findings.filter(item =>
+    (!checkFilter || item.pass === checkFilter) && (!priorityFilter || item.priority === priorityFilter) &&
+    (showKeep || priorityFilter === 'KEEP' || item.priority !== 'KEEP') &&
+    (showDismissed || (item.decision !== 'dismissed' && item.decision !== 'addressed')));
+  const index = Math.max(0, visible.findIndex(item => item.id === activeId));
+  const active = visible[index];
+  const span = notes && matchingSource && !batch?.stale && active?.location === 'exact' && active.span && source &&
+    Array.from(source.body).slice(...active.span).join('') === active.quote ? active.span : null;
+
+  const canEditCurrent = !!source && !source.candidate_id && !!batch && !batch.source.candidate_id && !span;
+
+  function revealPassage(focus = false) {
+    const pane = readingPane.current;
+    if (!pane) return;
+    const mark = pane.querySelector('[data-review-passage]');
+    const target = mark ?? pane.querySelector('[data-review-anchor]');
+    if (target) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientHeight / 3;
+    setRenderedPassage(!!mark);
+    if (focus) pane.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    if (editor) return;
+    if (span) revealPassage();
+    else if (readingPane.current && readingPositionBeforeEdit.current !== null) {
+      readingPane.current.scrollTop = readingPositionBeforeEdit.current;
+    }
+    readingPositionBeforeEdit.current = null;
+  }, [active?.id, span, editor, collapsed]);
+
+  useEffect(() => {
+    if (!active || !notes || !batch || !matchingSource) return;
+    try { localStorage.setItem(noteKey, JSON.stringify({ batch: batch.run_id, note: active.id, hash: source?.source_body_sha256 })); }
+    catch { /* Storage is optional. */ }
+  }, [active?.id, notes, batch?.run_id, matchingSource, noteKey, source?.source_body_sha256]);
+
   useEffect(() => {
     let ignore = false;
     const sourceRoute = '/reviews/source?chapter_id=' + encodeURIComponent(chapterId) +
       (candidateId ? '&candidate_id=' + encodeURIComponent(candidateId) : '');
-    api<Source>(sourceRoute, undefined, workspaceId).then(value => { if (!ignore) setSource(value); })
-      .catch(err => { if (!ignore) setError(errorMessage(err)); });
-    api<{ batches: Batch[] }>(route, undefined, workspaceId).then(value => {
-      if (!ignore) {
-        setBatches(value.batches);
-        setBatchId(current => value.batches.some(batch => batch.run_id === current) ? current : (value.batches[0]?.run_id ?? ''));
+    void Promise.allSettled([
+      api<Source>(sourceRoute, undefined, workspaceId),
+      api<{ batches: Batch[] }>(route, undefined, workspaceId),
+    ]).then(([snapshot, history]) => {
+      if (ignore) return;
+      if (snapshot.status === 'fulfilled') {
+        setSource(snapshot.value);
+        if (snapshot.value.manuscript_sha256 !== chapter.manuscript.sha256 || snapshot.value.project_sha256 !== projectHash) {
+          setError('The saved chapter or project changed. Reopen the chapter to review the current version.');
+        }
+      } else setError(errorMessage(snapshot.reason));
+      if (history.status === 'fulfilled') setBatches(history.value.batches);
+      else setError(errorMessage(history.reason));
+      if (initialized.current) return;
+      initialized.current = true;
+      const current = snapshot.status === 'fulfilled' ? snapshot.value : null;
+      const matching = current && history.status === 'fulfilled' ? history.value.batches.filter(value =>
+        !value.stale && value.source.candidate_id === current.candidate_id &&
+        value.source.source_body_sha256 === current.source_body_sha256) : [];
+      const recent = matching[0];
+      let remembered: { batch: string; note: string; hash: string } | null = null;
+      try { remembered = JSON.parse(localStorage.getItem(noteKey) ?? 'null'); } catch { /* Storage is optional. */ }
+      const openNotes = (value: Batch) => value.passes.flatMap(row => row.findings).filter(item =>
+        item.decision !== 'dismissed' && item.decision !== 'addressed');
+      const previous = remembered?.hash === current?.source_body_sha256 &&
+        matching.find(value => value.run_id === remembered?.batch && openNotes(value).some(item => item.id === remembered?.note));
+      const interrupted = recent?.status === 'running' || recent?.status === 'incomplete';
+      const resume = interrupted ? recent
+        : previous || (recent?.status === 'partial' ? recent : matching.find(value => openNotes(value).length));
+      if (resume) {
+        const list = openNotes(resume);
+        const note = (resume.run_id === remembered?.batch && list.find(item => item.id === remembered?.note)) ||
+          list.find(item => item.priority !== 'KEEP') || list[0];
+        setBatchId(resume.run_id);
+        setActiveId(note ? note.id : '');
+        setShowKeep(note ? note.priority === 'KEEP' : false);
       }
-    }).catch(err => { if (!ignore) setError(errorMessage(err)); });
-    return () => { ignore = true; controller.current?.abort(); };
-  }, [route, chapter.manuscript.sha256, projectHash, candidateId, chapterId, workspaceId]);
+      setStage(resume ? 'notes' : 'setup');
+    });
+    return () => { ignore = true; };
+  }, [route, noteKey, chapter.manuscript.sha256, projectHash, candidateId, chapterId, workspaceId]);
+
+  useEffect(() => () => controller.current?.abort(), []);
 
   useEffect(() => {
-    const id = returnFocus.current;
-    if (!id || !batch || batch.run_id !== returnFinding?.batchId || busy || working) return;
-    const finding = document.getElementById(`finding-${id}`);
-    if (!finding) return;
-    returnFocus.current = undefined;
-    finding.focus({ preventScroll: true });
-    finding.scrollIntoView({ block: 'start' });
-  }, [batch, returnFinding, busy, working]);
-
-  useEffect(() => {
-    const modal = readerDialog.current;
-    if (!modal || !reader || !source) return;
-    if (!modal.open) modal.showModal();
-    const mark = markedPassage.current;
-    const prose = mark?.parentElement;
-    if (mark && prose) {
-      prose.scrollTop = mark.getBoundingClientRect().top - prose.getBoundingClientRect().top - prose.clientHeight / 3;
+    if (!externalRunId) return;
+    let ignore = false;
+    let timer: number;
+    async function refresh() {
+      try {
+        const result = await api<{ batches: Batch[] }>(route, undefined, workspaceId);
+        if (!ignore) setBatches(result.batches);
+      } catch (err) {
+        if (!ignore) setError(errorMessage(err));
+      } finally {
+        if (!ignore) timer = window.setTimeout(() => void refresh(), 3000);
+      }
     }
-  }, [reader, source]);
+    timer = window.setTimeout(() => void refresh(), 3000);
+    return () => { ignore = true; window.clearTimeout(timer); };
+  }, [externalRunId, route, workspaceId]);
 
   useEffect(() => {
     if (preview) previewHeading.current?.focus();
@@ -435,6 +514,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   }
 
   function prepare(retry?: Batch) {
+    if (busy || working || externalRunId || !source) return;
     setPrepared(null);
     act('Preparing reviews…', async () => {
       if (!source) return;
@@ -460,7 +540,12 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   }
 
   function runReviews() {
-    if (!preview || !source || preview.approval_id === execution?.preview.approval_id) return;
+    if (!preview || !source || busy || working || externalRunId || preview.approval_id === submitted.current) return;
+    submitted.current = preview.approval_id;
+    setPrepared(null);
+    setBatchId('');
+    resetNoteFilters();
+    setStage('notes');
     setExecution({
       preview, sourceBodyHash: source.source_body_sha256, runId: '',
       passes: preview.passes.map(pass => ({ kind: pass.kind, requested_model: pass.model, status: 'queued', findings: [] })),
@@ -478,8 +563,6 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
             run = event.data.run_id;
             setBatchId(run);
             setExecution(current => current && { ...current, runId: run });
-            setEvidence(previous => Object.fromEntries(Object.entries(previous).map(([key, value]) =>
-              [key, { ...value, profiles: [] }])));
           }
           if (event.kind === 'review_progress') {
             const update = event.data;
@@ -498,10 +581,8 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           try {
             const saved = await api<{ batches: Batch[] }>(route, undefined, workspaceId);
             const recovered = saved.batches.find(item => item.run_id === run && item.status !== 'running');
-            if (recovered) {
-              selectBatch(recovered);
-              setBatches(saved.batches);
-            }
+            if (recovered) selectBatch(recovered);
+            setBatches(saved.batches);
           } catch { /* Keep the most recent streamed results when the saved batch is unavailable. */ }
         }
       } finally {
@@ -528,6 +609,17 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     }
   }
 
+  async function cancelObserved() {
+    if (!externalRunId || cancelledRun === externalRunId) return;
+    setCancelledRun(externalRunId);
+    try {
+      await api('/generations/' + externalRunId + '/cancel', {}, workspaceId);
+    } catch (err) {
+      setCancelledRun('');
+      setError(errorMessage(err));
+    }
+  }
+
   async function cancel() {
     try {
       if (activeRun) await api('/generations/' + activeRun + '/cancel', {}, workspaceId);
@@ -536,16 +628,27 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   }
 
   function decide(item: Finding, decision: Decision) {
-    if (!batch) return;
+    if (!batch || busy || working || editor) return;
+    const manual = decision === 'manual';
+    if (manual && (locked || unsaved || (!batch.revision_ready && !canEditCurrent))) return;
     setReplacementPreview(null);
     act('Saving review decision…', async () => {
+      if (manual) {
+        const current = await api<Chapter>('/chapters/' + encodeURIComponent(chapterId), undefined, workspaceId);
+        if (current.manuscript.sha256 !== chapter.manuscript.sha256) {
+          throw new Error('The saved chapter changed. Reopen it before editing this finding.');
+        }
+      }
       const updated = await put<Batch>('/reviews/' + batch.run_id + '/findings/' + item.id, { decision }, workspaceId);
       setBatches(previous => previous.map(value => value.run_id === updated.run_id ? updated : value));
-      if (decision === 'manual') {
-        if (!updated.revision_ready || updated.source.source_body_sha256 !== chapter.source_body_sha256) {
-          throw new Error('The reviewed prose changed. Reopen the chapter before editing this finding.');
-        }
-        onManualEdit({ batchId: batch.run_id, item, saved: false });
+      if (decision === 'dismissed' || decision === 'addressed') {
+        if (!showDismissed) setActiveId((visible[index + 1] ?? visible[index - 1])?.id ?? '');
+      }
+      if (manual) {
+        const savedMatches = updated.revision_ready && updated.source.source_body_sha256 === chapter.source_body_sha256;
+        if (!savedMatches && !canEditCurrent) throw new Error('The reviewed prose changed. Reopen the chapter before editing.');
+        readingPositionBeforeEdit.current = readingPane.current?.scrollTop ?? null;
+        onManualEdit({ batchId: batch.run_id, item, span: savedMatches ? span : null, saved: false });
       }
     });
   }
@@ -590,137 +693,172 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     });
   }
 
-  const groups = new Map<string, Finding[]>();
-  const findingsByCategory = findingPasses.map(pass => {
-    const visible = pass.findings.filter(item => (showKeep || item.priority !== 'KEEP') &&
-      (showDismissed || item.decision !== 'dismissed'));
-    for (const item of visible) {
-      const key = item.span ? `span:${item.span.join(':')}` : `quote:${item.quote}`;
-      groups.set(key, [...groups.get(key) ?? [], item]);
-    }
-    return { kind: pass.kind, count: visible.length };
-  }).filter(category => category.count > 0);
-  const hasFindings = findingPasses.some(pass => pass.findings.length > 0);
+  function resetNoteFilters() {
+    setActiveId('');
+    setCheckFilter('');
+    setPriorityFilter('');
+    setShowKeep(false);
+    setShowDismissed(false);
+  }
+
+  function showBatch(id: string) {
+    resetNoteFilters();
+    setBatchId(id);
+    setPrepared(null);
+    setReplacementPreview(null);
+    setReplacement(null);
+    setManualModel(null);
+    setStage('notes');
+  }
+
+  function newReview() {
+    if (pending || editor) return;
+    setPrepared(null);
+    setEvidence({});
+    setEvidencePass(null);
+    setError('');
+    setStage('setup');
+    sidebar.current?.scrollTo(0, 0);
+  }
+
   const pending = working || busy;
   const validLimits = !limitsEnabled || prefs.enabled.every(kind => !limitOverrideFor(kind) || validOverride(Number(limitOverrideFor(kind))));
-  const previewLimit = displayedPreview?.passes[0]?.max_completion_tokens ?? null;
   const missingModel = prefs.enabled.some(kind => !available.some(model => model.id === modelFor(kind)));
   const modelOptions = available.map(model => <option key={model.id} value={model.id}>{model.id}</option>);
   const unavailableOption = (model?: string) => model && !available.some(item => item.id === model)
     ? <option value={model}>{model} (unavailable)</option> : null;
-  const selectedEvidencePaths = prefs.enabled.flatMap(kind => {
+  const pathKey = (choice: ContinuityChoice) => 'chapters/' + choice.chapter_id + '/continuity.md#' + choice.id;
+  const referenceCount = new Set(prefs.enabled.flatMap(kind => {
     const choice = evidence[kind] ?? noEvidence;
-    return [...choice.context_paths, ...choice.continuity.map(item => `chapters/${item.chapter_id}/continuity.md`)];
-  });
-  const evidencePaths = preview ? preview.passes.flatMap(pass => pass.sources) : selectedEvidencePaths;
-  const hasBible = evidencePaths.some(path => path.startsWith('bible/'));
-  const hasPrevious = evidencePaths.some(path => path.startsWith('chapters/') && path.split('/')[1] !== chapterId);
-  const hasOther = evidencePaths.some(path => path === 'memory/shared.md' || path === `chapters/${chapterId}/notes.md`);
-  const contextualChapter = !!preview || (!!source && prefs.enabled.length > 0);
-  const referenceStatus = (attached: boolean) => attached ? (preview ? 'Included' : 'Selected') : 'Not attached';
-  const passage = source && reader?.span ? Array.from(source.body) : null;
-  return <section className="chapter-editor editorial-panel" aria-labelledby="review-heading">
-    <header className="review-header">
-      <div>
-        <h2 id="review-heading" ref={reviewHeading} tabIndex={-1}>Review chapter</h2>
-        <p className="hint">{sourceDetails}</p>
-      </div>
-      <div className="actions">
-        <button type="button" disabled={!source} onClick={() => setReader({})}>Read reviewed prose</button>
-        <button type="button" disabled={pending} onClick={onClose}>Back to reading</button>
-        {!reviewRunning && controller.current && <button type="button" onClick={() => void cancel()}>Cancel generation</button>}
-      </div>
-    </header>
-    {error && <p role="alert" className="notice">{error}</p>}
-    {unsaved && <p className="hint">Your unsaved edits are still in the editor. Save or discard them before applying a replacement.</p>}
-    {reader && source && <dialog ref={readerDialog} className="workspace-dialog review-reader" aria-labelledby="review-reader-title"
-      onClose={() => setReader(null)}>
-      <header className="review-header">
-        <div>
-          <h2 id="review-reader-title">{chapterTitle}</h2>
-          <p className="hint">{sourceDetails}</p>
+    return [...choice.context_paths, ...choice.continuity.map(pathKey)];
+  })).size;
+  const actualReferenceCount = new Set(preview?.passes.flatMap(pass => pass.sources)).size;
+  const varyingReferences = preview && new Set(preview.passes.map(pass => JSON.stringify([...pass.sources].sort()))).size > 1;
+  const overrides = prefs.enabled.some(kind => prefs.overrides[kind] || prefs.structured[kind] !== undefined ||
+    (limitsEnabled && prefs.limits[kind]));
+  const modelsInUse = [...new Set(prefs.enabled.map(modelFor).filter(Boolean))];
+  const effectiveModel = sharedModel || (modelsInUse.length === 1 && prefs.enabled.every(modelFor) ? modelsInUse[0] : '');
+  const count = prefs.enabled.length;
+  const reuse = [...new Set(reusablePaths)].filter(path =>
+    !path.endsWith('/notes.md') && files.some(file => file.path === path));
+  const rows = findingPasses;
+  const completed = rows.filter(row => row.status === 'completed').length;
+  const clean = rows.length > 0 && rows.every(row => row.status === 'completed');
+  const relatedExecution = execution && (batch?.run_id === execution.runId || (streamedRun && streamedRun === batchId) ||
+    (!execution.runId && !batchId)) ? execution : null;
+  const incompleteLabel = !completed ? 'No checks completed' : completed + ' of ' + rows.length + ' checks completed';
+  const resultLabel = clean ? (findings.length ? findings.length + (findings.length === 1 ? ' note' : ' notes') : 'No findings')
+    : observing ? 'Review in progress' : incompleteLabel;
+
+  useEffect(() => {
+    sidebar.current?.scrollTo(0, 0);
+  }, [stage, batchId, preview, reviewRunning]);
+
+  const wasEditing = useRef(false);
+  useEffect(() => {
+    if (wasEditing.current && !editor) reviewHeading.current?.focus({ preventScroll: true });
+    wasEditing.current = !!editor;
+  }, [editor]);
+
+  return <>
+    <main className={'review-main' + (editor ? ' review-editing' : '')}>
+      <header className="review-chapter-heading">
+        <div className="chapter-heading"><h1>{chapterTitle}</h1></div>
+        <div className="review-source-row">
+          <p className="hint">{editor ? 'Editing saved manuscript' : sourceDetails}{locked && ' · Locked'}</p>
+          <button type="button" disabled={busy || working} onClick={onExit}>Exit review</button>
         </div>
-        <button type="button" autoFocus onClick={() => readerDialog.current?.close()}>Close reading</button>
       </header>
-      {passage && reader.span ? <pre className="prose review-reader-prose" tabIndex={0} aria-label="Reviewed passage" role="region">
-        {passage.slice(0, reader.span[0]).join('')}
-        <mark ref={markedPassage}>{passage.slice(...reader.span).join('')}</mark>
-        {passage.slice(reader.span[1]).join('')}
-      </pre>
-        : <div className="review-reader-prose" tabIndex={0} aria-label="Reviewed prose" role="region">{renderProse(source.body)}</div>}
-    </dialog>}
-    <fieldset disabled={pending} aria-label="Review configuration"
-      aria-describedby={reviewRunning ? 'review-execution-note' : undefined}>
-      <div className="review-catalog">
-        <label htmlFor="shared-review-model">Review model</label>
-        <select id="shared-review-model" value={sharedModel} disabled={catalogLoading}
-          onChange={e => updatePrefs({ ...prefs, shared: e.target.value })}>
-          <option value="">Choose a model</option>
-          {unavailableOption(sharedModel)}
-          {modelOptions}
-        </select>
-        <button type="button" aria-label="Refresh review models" disabled={catalogLoading} onClick={() => {
-          setPrepared(null); onRefreshModels();
-        }}>{catalogLoading ? 'Refreshing…' : 'Refresh'}</button>
+      <div className="review-reading" ref={readingPane} role="region" tabIndex={0}
+        aria-label={editor ? 'Chapter editor' : 'Reviewed prose'}>
+        {editor || (source ? renderProse(source.body, span ?? undefined)
+          : candidateId ? <p role="status">{error ? 'Candidate prose is unavailable.' : 'Loading the reviewed candidate…'}</p>
+            : renderProse(chapter.manuscript.body))}
       </div>
-      {catalogError && <p className="notice" role="alert">Model catalog unavailable. {catalogError}</p>}
-      {!catalogLoading && !catalogError && !available.length && <p className="hint">Refresh to load the review model catalog.</p>}
-      {missingModel && prefs.enabled.some(kind => modelFor(kind)) && <p className="hint">Choose an available model for each selected review.</p>}
+    </main>
+    <aside className="draft-panel review-sidebar" aria-label="Chapter review" ref={sidebar} data-collapsed={collapsed}>
+      <header className="review-header review-sidebar-header">
+        <h2 id="review-heading" ref={reviewHeading} tabIndex={-1}>
+          {reviewRunning || observing ? 'Reviewing chapter' : preview ? 'Review preview' : notes ? 'Review notes' : 'Review chapter'}
+        </h2>
+        {notes && !observing && <button type="button" className="review-quiet" disabled={pending || !!editor} onClick={newReview}>New review</button>}
+        <button type="button" className="review-panel-toggle" aria-expanded={!collapsed} aria-controls="review-sidebar-content"
+          onClick={() => setCollapsed(value => !value)}>{collapsed ? 'Show panel' : 'Collapse panel'}</button>
+      </header>
+      <div id="review-sidebar-content">
+        {error && <p role="alert" className="notice">{error}</p>}
+        {unsaved && !editor && <p className="hint">The review uses saved prose. Your unsaved edits are still in the manuscript editor.</p>}
+        {stage === 'loading' && <p role="status">Opening review…</p>}
+        {externalRunId && !observing && <p className="hint" role="status">A review batch is active. <button type="button"
+          disabled={!!editor || pending} onClick={() => showBatch(externalRunId)}>View progress</button></p>}
+        {stage === 'setup' && !preview && !reviewRunning && <fieldset disabled={pending || !!externalRunId} aria-label="Review configuration">
+          <section className="review-pass-picker" aria-labelledby="review-passes-title">
+            <div className="review-header">
+              <h3 id="review-passes-title">What should I check?</h3>
+              <button type="button" className="review-quiet" onClick={() => updatePrefs({ ...prefs,
+                enabled: count === passes.length ? [] : passes.map(([kind]) => kind) })}>
+                {count === passes.length ? 'Clear all' : 'Select all'}
+              </button>
+            </div>
+            {passes.map(([kind, title, description]) => <label className="review-pass-choice" key={kind} title={description}>
+              <input type="checkbox" checked={prefs.enabled.includes(kind)} aria-describedby={'review-description-' + kind}
+                onChange={e => updatePrefs({ ...prefs, enabled: e.target.checked ? [...prefs.enabled, kind] :
+                  prefs.enabled.filter(value => value !== kind) })} />
+              {title}<span className="visually-hidden" id={'review-description-' + kind}>{description}</span>
+            </label>)}
+          </section>
 
-      <section className="review-pass-picker" aria-labelledby="review-passes-title">
-        <div className="review-header">
-          <div className="review-pass-heading">
-            <h3 id="review-passes-title">Review passes</h3>
-            <small role="status">{prefs.enabled.length} of {passes.length} selected</small>
-          </div>
-          <div className="actions review-selection-actions">
-            <button type="button" disabled={prefs.enabled.length === passes.length}
-              onClick={() => updatePrefs({ ...prefs, enabled: passes.map(([kind]) => kind) })}>Select all</button>
-            <button type="button" disabled={!prefs.enabled.length}
-              onClick={() => updatePrefs({ ...prefs, enabled: [] })}>Clear all</button>
-          </div>
-        </div>
-        {passes.map(([kind, title, description]) => <label className="review-pass-choice" key={kind}>
-          <input type="checkbox" checked={prefs.enabled.includes(kind)} aria-labelledby={`review-pass-${kind}`}
-            aria-describedby={`review-description-${kind}${prefs.overrides[kind] ? ` review-override-${kind}` : ''}`}
-            onChange={e => updatePrefs({ ...prefs, enabled: e.target.checked ? [...prefs.enabled, kind] :
-              prefs.enabled.filter(value => value !== kind) })} />
-          <span>
-            <span id={`review-pass-${kind}`}>{title}</span>
-            {prefs.overrides[kind] && <small id={`review-override-${kind}`} className="review-model-override">Custom model · {prefs.overrides[kind]}</small>}
-            <small id={`review-description-${kind}`}>{description}</small>
-          </span>
-        </label>)}
-      </section>
+          <details className="review-disclosure review-reference-picker">
+            <summary className="review-setting-row"><span>References</span><span>{reviewScope(referenceCount)}</span></summary>
+            <p className="hint">Choose eligible references for each check. Plot beats are unavailable as a dedicated attachment.</p>
+            <label htmlFor="review-evidence-pass">References for</label>
+            <select id="review-evidence-pass" value={selectedPass} onChange={e => setEvidencePass(e.target.value as Pass)}>
+              {passes.map(([kind, title]) => <option key={kind} value={kind}>
+                {title} ({evidenceCount(evidence[kind])}){prefs.enabled.includes(kind) ? '' : ' · unchecked'}
+              </option>)}
+            </select>
+            {reuse.length > 0 && <button type="button" className="review-quiet" onClick={() => {
+              const current = evidence[selectedPass] ?? noEvidence;
+              setEvidence({ ...evidence, [selectedPass]: { ...current, context_paths: [...new Set([...current.context_paths, ...reuse])] } });
+              setPrepared(null);
+            }}>Reuse eligible draft references for this check</button>}
+            <div key={selectedPass} className="review-evidence-choices">
+              {[
+                { title: 'Story Bible', files: files.filter(file => file.path.startsWith('bible/')), excerpts: [] },
+                { title: 'Earlier chapters', files: files.filter(file => file.path.startsWith('chapters/') &&
+                  file.path.split('/')[1] !== chapterId), excerpts: continuity },
+                { title: 'Other references', files: files.filter(file => !file.path.startsWith('bible/') &&
+                  (!file.path.startsWith('chapters/') || file.path.split('/')[1] === chapterId)), excerpts: [] },
+              ].map(group => <details key={group.title}>
+                <summary>{group.title}</summary>
+                <EvidenceChoices files={group.files} continuity={group.excerpts} value={evidence[selectedPass] ?? noEvidence}
+                  onChange={value => { setEvidence({ ...evidence, [selectedPass]: value }); setPrepared(null); }} />
+              </details>)}
+            </div>
+          </details>
 
-      <section className="review-context" aria-label="Review context">
-        <details className="review-disclosure">
-          <summary>Evidence and references</summary>
-          <p className="hint">Choose evidence for each pass separately.</p>
-          <label htmlFor="review-evidence-pass">Evidence for</label>
-          <select id="review-evidence-pass" value={selectedPass} onChange={e => setEvidencePass(e.target.value as Pass)}>
-            {passes.map(([kind, title]) => <option key={kind} value={kind}>
-              {title} ({evidenceCount(evidence[kind])}){prefs.enabled.includes(kind) ? '' : ' · not selected'}
-            </option>)}
-          </select>
-          <div key={selectedPass} className="review-evidence-choices">
-            <EvidenceChoices files={files} continuity={continuity} value={evidence[selectedPass] ?? noEvidence}
-              onChange={value => { setEvidence({ ...evidence, [selectedPass]: value }); setPrepared(null); }} />
-          </div>
-        </details>
-        <dl className="review-context-summary">
-          <div><dt>Current chapter</dt><dd>{contextualChapter ? 'Included' : 'Not attached'}</dd></div>
-          <div><dt>Original plot beats</dt><dd>{referenceStatus(evidencePaths.includes(`chapters/${chapterId}/outline.md`))}</dd></div>
-          <div><dt>Story Bible</dt><dd>{referenceStatus(hasBible)}</dd></div>
-          <div><dt>Previous chapters</dt><dd>{referenceStatus(hasPrevious)}</dd></div>
-          {hasOther && <div><dt>Other references</dt><dd>{referenceStatus(hasOther)}</dd></div>}
-        </dl>
-        {(prefs.enabled.length > 0 || preview) && !evidencePaths.length &&
-          <p className="hint">Reviews will check consistency within this chapter only.</p>}
-      </section>
+          <details className="review-disclosure">
+            <summary className="review-setting-row"><span>Model</span><span title={effectiveModel}>
+              {effectiveModel || (missingModel || !modelsInUse.length ? 'Choose a model' : 'Per-check models')}
+            </span></summary>
+            <div className="review-catalog">
+              <label htmlFor="shared-review-model">Shared review model</label>
+              <select id="shared-review-model" value={sharedModel} disabled={catalogLoading}
+                onChange={e => updatePrefs({ ...prefs, shared: e.target.value })}>
+                <option value="">Choose a model</option>
+                {unavailableOption(sharedModel)}
+                {modelOptions}
+              </select>
+              <button type="button" aria-label="Refresh review models" disabled={catalogLoading} onClick={() => {
+                setPrepared(null); onRefreshModels();
+              }}>{catalogLoading ? 'Refreshing…' : 'Refresh'}</button>
+            </div>
+            {catalogError && <p className="notice" role="alert">Model catalog unavailable. {catalogError}</p>}
+            {!catalogLoading && !catalogError && !available.length && <p className="hint">Refresh to load available review models.</p>}
+          </details>
 
       <details className="review-disclosure review-advanced">
-        <summary>Advanced settings</summary>
+        <summary>Advanced settings{overrides && <span className="hint"> · Overrides active</span>}</summary>
         <div className="review-shared-settings">
           {limitsEnabled && <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000}
             value={prefs.sharedLimit} placeholder={String(defaultCeiling)}
@@ -768,67 +906,102 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           </fieldset>;
         })}
       </details>
-      {!validLimits && <p className="notice">Enter a completion ceiling from 128 to 12,000 tokens for each selected review.</p>}
-      <button type="button" className={preview ? undefined : 'primary'}
-        disabled={!source || !prefs.enabled.length || missingModel || !validLimits || catalogLoading} onClick={() => prepare()}>
-        Preview reviews
-      </button>
-    </fieldset>
-    {displayedPreview && <section className="review-batch-preview" aria-labelledby="review-preview-heading">
-      <h3 id="review-preview-heading" ref={previewHeading} tabIndex={-1}>Review preview</h3>
-      {previewLimit === null && <p>{completionBudgetLabel(null)}</p>}
-      <p><strong>{previewCostLabel(previewLimit, displayedPreview.estimated_cost_usd, displayedPreview.max_cost_usd)}</strong> · {displayedPreview.passes.length}{' '}
-        {displayedPreview.passes.length === 1 ? 'request' : 'requests'}</p>
-      {!!displayedPreview.unpriced_passes.length && <p className="hint">Unpriced passes · {displayedPreview.unpriced_passes.map(labelFor).join(', ')}</p>}
-      {displayedPreview.passes.map(pass => <section key={pass.kind} className="review-request">
-        <h4>{labelFor(pass.kind)}</h4>
-        <p>{pass.model} · {previewCostLabel(pass.max_completion_tokens, pass.estimated_cost_usd, pass.max_cost_usd)}</p>
-        <p className="hint">{pass.estimated_input_tokens.toLocaleString()} estimated input tokens ·
-          {pass.max_completion_tokens !== null && <> {' '}{completionBudgetLabel(pass.max_completion_tokens)} ·</>}
-          {' '}{pass.estimated_total_tokens.toLocaleString()} with margin
-          {pass.context_capacity ? ' / ' + pass.context_capacity.toLocaleString() + ' capacity' : ' · capacity unknown'}</p>
-        {pass.budget_status === 'exceeded' && <p className="notice">This request exceeds model capacity. Adjust evidence, completion ceiling, or model.</p>}
-        {pass.budget_status === 'unknown' && <p className="notice">This model is unavailable or lacks a known context capacity. Refresh the catalog or choose an available model.</p>}
-        <p className="hint">Current chapter included · {pass.sources.length ? 'Attached references' : 'No references attached'}</p>
-        {pass.sources.length > 0 && <ul className="sources">{pass.sources.map((path, index) =>
-          <li key={`${path}:${index}`}>{path}</li>)}</ul>}
-        <details>
-          <summary>Exact outgoing payload<span className="visually-hidden"> for {labelFor(pass.kind)}</span></summary>
-          <p className="hint">{pass.provider_url}</p>
-          <pre className="payload" tabIndex={0} aria-label={`Outgoing payload for ${labelFor(pass.kind)}`}>{JSON.stringify(pass.request_preview, null, 2)}</pre>
-        </details>
-      </section>)}
-      <button type="button" className="primary" disabled={pending || catalogLoading ||
-        displayedPreview.approval_id === execution?.preview.approval_id || displayedPreview.passes.some(pass => pass.budget_status !== 'within')}
-        onClick={runReviews}>Run selected reviews</button>
-    </section>}
-    {execution && <ReviewExecutionStatus execution={execution} onCancel={() => void cancelReviews()} />}
 
-    {(batch || streamedPasses || (!reviewRunning && batches.length > 0)) && <section className="review-findings" aria-labelledby="review-findings-heading">
-      <h3 id="review-findings-heading">Findings</h3>
-      {findingsByCategory.length > 0 && <dl className="findings-summary" aria-label="Visible findings by review category">
-        {findingsByCategory.map(({ kind, count }) => <div key={kind}>
-          <dt>{labelFor(kind)}</dt><dd>{count}</dd>
-        </div>)}
-      </dl>}
-      {hasFindings && <div className="actions findings-filters">
-        <label><input type="checkbox" checked={showKeep} onChange={e => setShowKeep(e.target.checked)} /> Show KEEP</label>
-        <label><input type="checkbox" checked={showDismissed} onChange={e => setShowDismissed(e.target.checked)} /> Show dismissed</label>
-      </div>}
-      {batch?.stale && <p className="hint">These findings refer to an earlier version of the reviewed prose.</p>}
-      {batch && !batch.stale && !batch.revision_ready && <p className="hint">Accept the reviewed candidate before editing or applying a manuscript revision from these findings.</p>}
-      {locked && hasFindings && <p className="hint">Unlock the chapter to edit the manuscript or apply a revision.</p>}
-      {reviewRunning && hasFindings && <p className="hint">Author actions are available when the batch finishes.</p>}
-      {!groups.size && <p className="hint">{hasFindings ? 'No findings match these filters.'
-        : reviewRunning ? 'No findings reported yet.' : 'This batch reported no findings.'}</p>}
-      {[...groups.entries()].map(([key, group]) => <div className="finding-group" key={key}>
-        {group.map(item => <EditorialFinding key={item.id} item={item} batch={batch} matchingSource={matchingSource}
-          pending={pending} reviewRunning={reviewRunning} locked={locked}
-          canAddress={!!returnFinding?.saved && returnFinding.batchId === batch?.run_id && returnFinding.item.id === item.id}
-          onJump={span => setReader({ span })} onDecide={decide} />)}
-      </div>)}
-      {chosen.length > 0 && <fieldset className="review-revision" disabled={pending || locked || unsaved || !batch?.revision_ready}>
-        <legend>Revise selected passage</legend>
+          {!count && <p className="hint" role="status">Select at least one check to preview the review.</p>}
+          {count > 0 && missingModel && <p className="hint" role="status">Choose an available model for the selected checks.</p>}
+          {!validLimits && <p className="notice">Enter a completion ceiling from 128 to 12,000 tokens for each selected check.</p>}
+          <button type="button" className="primary review-preview-action"
+            disabled={!source || !count || missingModel || !validLimits || catalogLoading} onClick={() => prepare()}>
+            {count ? 'Preview ' + count + (count === 1 ? ' check' : ' checks') : 'Preview checks'}
+          </button>
+          <p className="hint review-preview-hint">Preview the requests before approving a paid run.</p>
+        </fieldset>}
+
+        {preview && !reviewRunning && <section className="review-batch-preview" aria-label="Review request preview">
+          <p>{chapterTitle} · {sourceDetails}</p>
+          <p><strong>Checks</strong> {preview.passes.map(pass => labelFor(pass.kind)).join(' · ')}</p>
+          <p><strong>Scope</strong> {reviewScope(actualReferenceCount)}{varyingReferences && ' · References vary by check'}</p>
+          <p><strong>{previewCostLabel(preview.passes[0].max_completion_tokens,
+            preview.estimated_cost_usd, preview.max_cost_usd)}</strong></p>
+          {!!preview.unpriced_passes.length && <p className="hint">Unpriced checks · {preview.unpriced_passes.map(labelFor).join(', ')}</p>}
+          {preview.passes.some(pass => pass.budget_status !== 'within') &&
+            <p className="notice" role="alert">Some requests exceed capacity or have unknown capacity. Go back to adjust references, limits or models.</p>}
+          <PreviewDetails preview={preview} />
+          <div className="actions">
+            <button type="button" ref={previewHeading} disabled={pending} onClick={() => setPrepared(null)}>Back</button>
+            <button type="button" className="primary" disabled={pending || catalogLoading || !!externalRunId ||
+              preview.passes.some(pass => pass.budget_status !== 'within')} onClick={runReviews}>Approve and run paid checks</button>
+          </div>
+        </section>}
+
+        {reviewRunning && <ReviewExecutionStatus execution={execution} onCancel={() => void cancelReviews()} />}
+        {reviewRunning && findings.length > 0 && <details className="review-secondary">
+          <summary>Notes received ({findings.length})</summary>
+          {findings.map(item => <section key={item.id} className="review-streamed-note">
+            <h3>{labelFor(item.pass)} · {item.priority}</h3>
+            <blockquote>{item.quote}</blockquote>
+            <FindingGuidance item={item} />
+          </section>)}
+        </details>}
+
+        {notes && <section aria-label="Review findings">
+          <div className="review-note-toolbar">
+            <details className="review-note-menu">
+              <summary>All notes</summary>
+              <label>Check <select value={checkFilter} disabled={!!editor} onChange={event => setCheckFilter(event.target.value)}>
+                <option value="">All checks</option>{passes.map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
+              </select></label>
+              <label>Priority <select value={priorityFilter} disabled={!!editor} onChange={event => setPriorityFilter(event.target.value)}>
+                <option value="">All priorities</option>{priorities.map(value => <option key={value}>{value}</option>)}
+              </select></label>
+              <label className="context-choice"><input type="checkbox" checked={showKeep} disabled={!!editor}
+                onChange={event => setShowKeep(event.target.checked)} />Show KEEP notes</label>
+              <label className="context-choice"><input type="checkbox" checked={showDismissed} disabled={!!editor}
+                onChange={event => setShowDismissed(event.target.checked)} />Show dismissed and addressed notes</label>
+              <ol aria-label="Filtered notes">
+                {visible.map(item => <li key={item.id}><button type="button" disabled={!!editor}
+                  aria-current={item.id === active?.id ? 'true' : undefined} onClick={event => {
+                    const menu = event.currentTarget.closest('details');
+                    setActiveId(item.id);
+                    if (menu) { menu.open = false; menu.querySelector('summary')?.focus(); }
+                  }}>
+                  <strong>{labelFor(item.pass)} · {item.priority}</strong>
+                  <span>{item.quote}</span>
+                </button></li>)}
+              </ol>
+            </details>
+            {active && <div className="review-note-pagination">
+              <span role="status">{index + 1} of {visible.length}</span>
+              <button type="button" aria-label="Previous note" disabled={!!editor || index === 0}
+                onClick={() => setActiveId(visible[index - 1].id)}>‹</button>
+              <button type="button" aria-label="Next note" disabled={!!editor || index + 1 >= visible.length}
+                onClick={() => setActiveId(visible[index + 1].id)}>›</button>
+            </div>}
+          </div>
+          {(!clean || !active) && <p className="review-result" role="status"><strong>{resultLabel}</strong>
+            {clean && !findings.length && ' · All selected checks completed.'}
+            {!clean && !observing && (completed ? ' · This review is incomplete.'
+              : batch?.retryable_passes.length && retrySourceMatches ? ' · Open Run details or preview a retry.'
+                : ' · Open Run details or start a new review.')}
+          </p>}
+          {observing && <>
+            <p className="hint" role="status">Showing the latest saved check statuses.</p>
+            <button type="button" disabled={cancelledRun === externalRunId} onClick={() => void cancelObserved()}>
+              {cancelledRun === externalRunId ? 'Cancellation requested' : 'Cancel reviews'}
+            </button>
+            <ReviewPassStatuses rows={rows} />
+          </>}
+          {active ? <EditorialFinding key={active.id} item={active} batch={batch} span={span}
+            pending={pending || !!externalRunId} locked={locked} unsaved={unsaved} editing={!!editor}
+            canEditCurrent={canEditCurrent} renderedPassage={renderedPassage} canAddress={!!returnFinding?.saved && returnFinding.batchId === batch?.run_id && returnFinding.item.id === active.id}
+            onJump={() => revealPassage(true)} onDecide={decide} /> : !!findings.length &&
+            <p className="hint">No notes match the current filters.</p>}
+          {!reviewRunning && activeRun && <button type="button" onClick={() => void cancel()}>Cancel generation</button>}
+      {chosen.length > 0 && !editor && <details className="review-secondary">
+        <summary>Revise selected passage ({chosen.length})</summary>
+        <fieldset className="review-revision" disabled={pending || locked || unsaved || !batch?.revision_ready}>
+        <legend className="visually-hidden">Revise selected passage</legend>
+        {!batch?.revision_ready && <p className="hint">Preparing a replacement requires the exact reviewed version in the saved manuscript.</p>}
         {!samePassage && <p className="hint">Choose findings on the same passage for one replacement.</p>}
         <label>Revision model <select value={revisionModel} onChange={e => { setManualModel(e.target.value); setReplacementPreview(null); }}>
           <option value="">Choose model</option>
@@ -869,25 +1042,35 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
             <button onClick={() => applyReplacement(false)}>Reject replacement</button>
           </div>
         </>}
-      </fieldset>}
-      {batch && batch.run_id !== execution?.runId && <details key={batch.run_id} className="review-secondary">
-        <summary>Review diagnostics</summary>
-        {batch.error && <p className="review-status-error">{batch.error.message}</p>}
-        <ReviewPassStatuses rows={batch.passes} />
-      </details>}
-      {!!batch?.retryable_passes.length && <button type="button" className="review-retry"
-        disabled={pending || !retrySourceMatches || batch.stale} onClick={() => prepare(batch)}>Preview retry for failed passes</button>}
-      {!reviewRunning && batches.length > 0 && <details className="review-secondary">
-        <summary>Review history</summary>
-        <label>Review batch <select value={batchId} disabled={pending} onChange={e => {
-          setBatchId(e.target.value); setReplacementPreview(null); setReplacement(null); setManualModel(null);
-        }}>
-          {streamedRun && <option value={streamedRun}>Current batch · streamed results</option>}
-          {batches.map(value => <option key={value.run_id} value={value.run_id}>
-            {new Date(value.started_at).toLocaleString()} · {value.status} · {value.source.candidate_id ? 'candidate' : 'saved manuscript'}
-          </option>)}
-        </select></label>
-      </details>}
-    </section>}
-  </section>;
+      </fieldset></details>}
+
+          {!!batch?.retryable_passes.length && !editor && <button type="button" className="review-retry"
+            disabled={pending || !!externalRunId || !retrySourceMatches || batch.stale || catalogLoading} onClick={() => prepare(batch)}>
+            Preview retry for failed checks
+          </button>}
+          {(batch || relatedExecution) && <details className="review-secondary">
+            <summary>Run details</summary>
+            {(batch?.error?.message || relatedExecution?.error) &&
+              <p className="review-status-error">{batch?.error?.message ?? relatedExecution?.error}</p>}
+            {relatedExecution?.finishedAt != null && <p className="hint">Elapsed {Math.floor((relatedExecution.finishedAt - relatedExecution.startedAt) / 1000)} seconds</p>}
+            {!observing && rows.some(row => ['queued', 'running'].includes(row.status)) &&
+              <p className="hint">The stream ended before all outcomes were confirmed. These are the last reported statuses.</p>}
+            <ReviewPassStatuses rows={rows} diagnostics />
+            {relatedExecution && <PreviewDetails preview={relatedExecution.preview} />}
+          </details>}
+        </section>}
+
+        {!reviewRunning && !preview && batches.length > 0 && <details className="review-secondary">
+          <summary>History</summary>
+          <ul className="review-history">
+            {batches.map(value => <li key={value.run_id}><button type="button" disabled={pending || !!editor}
+              aria-current={notes && value.run_id === batchId ? 'true' : undefined} onClick={() => showBatch(value.run_id)}>
+              {new Date(value.started_at).toLocaleString()} · {value.status} · {value.source.candidate_id ? 'Candidate' : 'Saved manuscript'}
+              {value.stale && ' · Earlier version'}
+            </button></li>)}
+          </ul>
+        </details>}
+      </div>
+    </aside>
+  </>;
 }
