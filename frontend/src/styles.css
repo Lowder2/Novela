@@ -146,16 +146,64 @@ textarea { display: block; resize: vertical; }
 .chapter-heading .chapter-title-editing { flex: 1 0 100%; margin-bottom: 0; }
 .chapter-title-input { font: inherit; padding: 0.12em 0.2em; }
 .locked { padding: 0.15rem 0.5rem; color: var(--ink-muted); font-size: 0.8rem; }
+.chapter-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.35rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+  margin: 0.65rem 0 1.5rem;
+}
 .document-nav {
   display: flex;
   flex-wrap: wrap;
   gap: 0.25rem;
-  border-bottom: 1px solid var(--line);
-  margin: 0.65rem 0 1.5rem;
+  margin-bottom: -1px;
 }
 .document-nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; }
 .document-nav button[aria-pressed='true'] { color: var(--green); border-bottom-color: var(--green); font-weight: 600; }
 .document-nav button:hover:not(:disabled) { border-bottom-color: var(--accent); }
+.chapter-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-inline-start: auto;
+  padding-bottom: 0.35rem;
+}
+.chapter-toolbar-actions > .primary { padding: 0.3rem 0.65rem; font-weight: 600; }
+.chapter-actions-toggle {
+  min-width: 2.25rem;
+  padding: 0.3rem 0.4rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--green);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+.chapter-actions-toggle[aria-expanded='true'], .chapter-actions-toggle:hover { background: var(--panel); }
+.chapter-actions-popover {
+  position: fixed;
+  z-index: 2;
+  width: min(15rem, calc(100% - 1rem));
+  overflow: auto;
+  padding: 0.35rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: 0 0.35rem 1rem rgb(35 40 34 / 16%);
+}
+.chapter-actions-popover button {
+  display: block;
+  width: 100%;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+}
+.chapter-actions-popover button:hover:not(:disabled) { background: var(--panel); }
+.chapter-actions-popover button:focus-visible { outline-offset: -2px; }
+.chapter-actions-popover .delete-chapter:disabled { color: var(--ink-muted); }
+.chapter-actions-popover hr { border: 0; border-top: 1px solid var(--line); margin: 0.3rem 0; }
+.chapter-toolbar + .context-review { margin-bottom: 1rem; }
 
 .prose {
   font: clamp(1.05rem, 1.4vw, 1.22rem)/1.85 var(--serif);
