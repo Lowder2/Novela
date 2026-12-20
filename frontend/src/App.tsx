@@ -5,7 +5,7 @@ import novelaLogo from './assets/novela-logo.svg';
 import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
 import { EditorialReview, type ManualFinding } from './EditorialReview';
 import { Continuity, type ContinuityChoice, type ContinuityProposal } from './Continuity';
-import { ChapterRecordView } from './ChapterRecord';
+import { ChapterRecordView, type ChapterRecordActivity } from './ChapterRecord';
 import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
 import { DraftContext, contextTitle } from './DraftContext';
 import { AuthorPreferences, ParagraphCheck } from './AuthorPreferences';
@@ -118,8 +118,8 @@ function ChapterActions({ children }: { children: ReactNode }) {
         <span aria-hidden="true">•••</span>
       </button>
       {open && <div id="chapter-actions" className="chapter-actions-popover" ref={popover}
-        onClickCapture={event => {
-          // Restore focus before an action can move it into a dialog.
+        onClick={event => {
+          // Run the button's handler before dismissing, then restore focus before a dialog mounts.
           if (event.target instanceof Element && event.target.closest('button:enabled')) closeAndFocus();
         }}>
         {children}
@@ -421,6 +421,7 @@ export default function App() {
   const [proposeContinuity, setProposeContinuity] = useState(false);
   const [recordEdit, setRecordEdit] = useState<string | null>(null);
   const [recordPreview, setRecordPreview] = useState<Preview | null>(null);
+  const [recordActivity, setRecordActivity] = useState<ChapterRecordActivity | null>(null);
   const [editingBible, setEditingBible] = useState(false);
   const [bibleSearch, setBibleSearch] = useState('');
   const [contextSearch, setContextSearch] = useState('');
@@ -1106,14 +1107,19 @@ export default function App() {
   function previewChapterRecord() {
     if (!project || !chapter) return;
     void perform('Preparing summary preview…', async () => {
+      setRecordActivity('preview');
       setPreview(null);
       setRecordPreview(null);
       setContinuityProposal(null);
-      setRecordPreview(await api<Preview>(recordRoute + '/preview', {
-        model: options.model.trim(), source_body_sha256: chapter.source_body_sha256,
-        regenerate: !!record?.summary && !record.stale,
-        propose_continuity: proposeContinuity,
-      }, project.workspace_id));
+      try {
+        setRecordPreview(await api<Preview>(recordRoute + '/preview', {
+          model: options.model.trim(), source_body_sha256: chapter.source_body_sha256,
+          regenerate: !!record?.summary && !record.stale,
+          propose_continuity: proposeContinuity,
+        }, project.workspace_id));
+      } finally {
+        setRecordActivity(null);
+      }
     });
   }
 
@@ -1145,18 +1151,20 @@ export default function App() {
       stream.current = controller;
       stopping.current = false;
       setRecordPreview(null);
+      setRecordActivity('starting');
       try {
         let result: Result | undefined;
         await streamDraft(approval.approval_id, project.workspace_id, controller.signal, event => {
           if (event.kind === 'start') {
             if (event.data.chapter_id !== chapterId) throw new Error('The summary target changed.');
             streamRunId.current = event.data.run_id;
-            setBusy('Generating chapter record…');
+            if (!stopping.current) setRecordActivity('generating');
           } else if (event.kind === 'done') {
             result = event.data;
           }
         });
         if (result?.status === 'completed') {
+          setRecordActivity('loading');
           setRecord(await api<ChapterRecord>(recordRoute, undefined, project.workspace_id));
           setNotice('Chapter record saved.');
         } else if (result?.status === 'cancelled') {
@@ -1168,6 +1176,7 @@ export default function App() {
         if (!controller.signal.aborted) throw failure;
         setNotice('The connection stopped. Reopen the chapter record to see the saved summary.');
       } finally {
+        setRecordActivity(null);
         stream.current = null;
         streamRunId.current = null;
         stopping.current = false;
@@ -1240,6 +1249,7 @@ export default function App() {
     if (!stream.current || stopping.current) return;
     const controller = stream.current;
     stopping.current = true;
+    if (view === 'Record') setRecordActivity('stopping');
     setBusy('Stopping stream…');
     const runId = streamRunId.current;
     if (!runId || !project) {
@@ -1386,6 +1396,11 @@ export default function App() {
     </form>
   );
 
+  const recordVisible = view === 'Record' && !!chapter && !reviewMode && !showBibleImport && !editingBible && !bibleEntry && !file;
+  const bannerBusy = recordVisible && recordActivity ? '' : busy;
+  const bannerError = recordVisible ? '' : error;
+  const bannerNotice = recordVisible ? '' : notice;
+
   return (
     <>
       <header className="masthead">
@@ -1448,11 +1463,11 @@ export default function App() {
       {dialog === 'settings' && <WorkspaceSettings busy={!!busy} error={workspaceError} onSave={saveSettings}
         onClose={() => showWorkspaceDialog(project || !workspaceListReady ? null : 'pick')} />}
 
-      {(busy || error || notice) && (
+      {(bannerBusy || bannerError || bannerNotice) && (
         <div className="feedback">
-          {busy && <span role="status">{busy}</span>}
-          {notice && <span role="status">{notice}</span>}
-          {error && <span role="alert">{error}</span>}
+          {bannerBusy && <span role="status">{bannerBusy}</span>}
+          {bannerNotice && <span role="status">{bannerNotice}</span>}
+          {bannerError && <span role="alert">{bannerError}</span>}
         </div>
       )}
 
@@ -1660,6 +1675,7 @@ export default function App() {
                 onReviewProposal={setContinuityProposal}
                 onDismissProposal={dismissContinuityProposal}
                 record={record} edit={recordEdit} preview={recordPreview} model={options.model}
+                activity={recordActivity} error={error} notice={notice} onStop={() => void stop()}
                 busy={!!busy} canPrepare={!catalogLoading && chapter.word_count > 0} modelOffline={!!model?.offline}
                 proseWords={chapter.word_count} onModelChange={value => changeOption('model', value)}
                 onPrepare={previewChapterRecord} onApprove={() => recordPreview && generateChapterRecord(recordPreview)}
@@ -1682,9 +1698,6 @@ export default function App() {
                 dismissContinuityProposal(continuityProposal);
                 setContinuityProposal(null);
               }} />}
-            {view === 'Record' && stream.current && <button className="stop" type="button" disabled={stopping.current}
-              onClick={() => void stop()}>Stop summary generation</button>}
-
             {view === 'Manuscript' && chapter && <>
               {editor?.surface === 'manuscript' ? (
                 !reviewEditing && manuscriptForm

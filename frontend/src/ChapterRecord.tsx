@@ -1,11 +1,48 @@
 import type { ContinuityProposal } from './Continuity';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChapterRecord, LoreSuggestion, Preview } from './api';
 import { categoryLabel } from './StoryBible';
 
+export type ChapterRecordActivity = 'preview' | 'starting' | 'generating' | 'stopping' | 'loading';
+
+const activityLabels: Record<ChapterRecordActivity, { title: string; detail?: string }> = {
+  preview: { title: 'Preparing summary preview…', detail: 'You’ll be able to review the request before approving it.' },
+  starting: { title: 'Starting summary generation…' },
+  generating: { title: 'Generating chapter summary…' },
+  stopping: { title: 'Stopping summary generation…', detail: 'The current provider response may take a moment to finish.' },
+  loading: { title: 'Loading the saved chapter record…', detail: 'Summary generation completed.' },
+};
+
+function ChapterRecordLoading({ activity, onStop }: { activity: ChapterRecordActivity; onStop: () => void }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [elapsed, setElapsed] = useState(0);
+  const { title, detail } = activityLabels[activity];
+
+  useEffect(() => {
+    heading.current?.focus();
+    const startedAt = performance.now();
+    const timer = window.setInterval(() => setElapsed(Math.floor((performance.now() - startedAt) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <div className="record-loading">
+      <span className="record-spinner" aria-hidden="true" />
+      <div role="status">
+        <h3 ref={heading} tabIndex={-1}>{title}</h3>
+        {detail && <p>{detail}</p>}
+      </div>
+      <p className="hint">Elapsed {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</p>
+      {(activity === 'starting' || activity === 'generating' || activity === 'stopping') &&
+        <button type="button" disabled={activity === 'stopping'} onClick={onStop}>Stop summary generation</button>}
+    </div>
+  );
+}
+
 export function ChapterRecordView({ record, edit, preview, model, busy, canPrepare, modelOffline, proseWords,
   savedBody, proposeContinuity, onProposeContinuity, onReviewProposal, onDismissProposal,
-  onModelChange, onPrepare, onApprove, onBack, onEdit, onSave, onCancelEdit, onUseSuggestion, renderMarkdown, renderPreview }: {
+  activity, error, notice, onStop, onModelChange, onPrepare, onApprove, onBack, onEdit, onSave,
+  onCancelEdit, onUseSuggestion, renderMarkdown, renderPreview }: {
   savedBody: string;
   proposeContinuity: boolean;
   onProposeContinuity: (value: boolean) => void;
@@ -16,9 +53,13 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   preview: Preview | null;
   model: string;
   busy: boolean;
+  activity: ChapterRecordActivity | null;
+  error: string;
+  notice: string;
   canPrepare: boolean;
   modelOffline: boolean;
   proseWords: number;
+  onStop: () => void;
   onModelChange: (value: string) => void;
   onPrepare: () => void;
   onApprove: () => void;
@@ -30,12 +71,21 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   renderMarkdown: (text: string) => ReactNode;
   renderPreview: (preview: Preview) => ReactNode;
 }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const working = activity !== null;
   const summary = record?.summary;
   const omittedLore = record?.omitted_lore_suggestions ?? 0;
+
+  useEffect(() => {
+    if (!working) heading.current?.focus();
+  }, [working]);
+
   return (
     <section className="chapter-editor chapter-record" aria-labelledby="chapter-record-title">
-      <h2 id="chapter-record-title">Chapter record</h2>
-      {edit !== null ? (
+      <h2 id="chapter-record-title" ref={heading} tabIndex={-1}>Chapter record</h2>
+      {error && <p className="record-feedback" role="alert">{error}</p>}
+      {notice && <p className="record-feedback" role="status">{notice}</p>}
+      {activity ? <ChapterRecordLoading activity={activity} onStop={onStop} /> : edit !== null ? (
         <form onSubmit={event => { event.preventDefault(); onSave(); }}>
           <fieldset disabled={busy}>
             {record?.stale && <div className="reading-columns">
