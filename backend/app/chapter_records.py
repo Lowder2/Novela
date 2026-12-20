@@ -22,7 +22,8 @@ INSTRUCTION = (
     '100–200 words if useful. Use the manuscript\'s language. Record only what happened through '
     'its final line. Distinguish what is true from what each character knows or believes. '
     'Preserve uncertainty. Do not predict the next scene. Suggest up to 12 durable facts. '
-    'Each suggestion needs a short exact quote from the chapter as evidence. '
+    'For evidence, copy a short, contiguous span of the supplied Markdown exactly, including '
+    'punctuation and formatting. Omit the suggestion if you cannot quote its evidence verbatim. '
     'Use empty arrays where appropriate. Do not write file paths or change canon.'
 )
 
@@ -68,6 +69,7 @@ class SavedLore(BaseModel):
     chapter_id: str
     source_body_sha256: str
     suggestions: list[LoreSuggestion] = Field(max_length=12)
+    omitted_suggestions: int = Field(default=0, ge=0, le=12)
 
 
 def body_digest(body: str) -> str:
@@ -94,12 +96,12 @@ def read_summary(workspace: Workspace, chapter_id: str) -> Document | None:
     return summary
 
 
-def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) -> list[dict]:
+def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) -> tuple[list[dict], int]:
     if summary.metadata.get("manually_confirmed"):
-        return []
+        return [], 0
     run_id = summary.metadata.get("run_id")
     if run_id is None:
-        return []
+        return [], 0
     if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
         raise WorkspaceError("The summary has an invalid analysis run ID.")
     path = workspace.root / "runs" / run_id / "lore.json"
@@ -119,7 +121,7 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
                 body = read_entry(workspace, match["path"])["body"]
                 match.update(body=body, contains_fact=suggestion.fact in body)
         suggestions.append(suggestion.model_dump() | {"matches": matches})
-    return suggestions
+    return suggestions, data.omitted_suggestions
 
 
 def chapter_record(workspace: Workspace, chapter_id: str) -> dict:
@@ -131,7 +133,10 @@ def chapter_record(workspace: Workspace, chapter_id: str) -> dict:
     result = {"summary": {"body": summary.body, "sha256": summary.sha256, "source_body_sha256": digest},
               "stale": current != digest, "suggestions": []}
     try:
-        result["suggestions"] = _lore_for_summary(workspace, chapter_id, summary)
+        suggestions, omitted = _lore_for_summary(workspace, chapter_id, summary)
+        result["suggestions"] = suggestions
+        if omitted:
+            result["omitted_lore_suggestions"] = omitted
     except WorkspaceError as error:
         result["suggestions_issue"] = str(error)
     if not result["stale"] and not summary.metadata.get("manually_confirmed"):
@@ -230,8 +235,9 @@ def save_analysis(
     chapter = workspace.chapters.get(chapter_id)
     if chapter is None or body_digest(chapter.body) != digest:
         raise WorkspaceError("The saved manuscript changed during analysis. Prepare a new preview.")
-    if any(not item.evidence.strip() or item.evidence not in chapter.body for item in analysis.lore_suggestions):
-        raise WorkspaceError("The model returned lore evidence that does not occur in the saved manuscript.")
+    suggestions = [
+        item for item in analysis.lore_suggestions if item.evidence.strip() and item.evidence in chapter.body
+    ]
     proposals = analysis.continuity_proposals if isinstance(analysis, ExtendedAnalysis) else []
     if any(not item.evidence.strip() or item.evidence not in chapter.body for item in proposals):
         raise WorkspaceError("The model returned continuity evidence that does not occur in the saved manuscript.")
@@ -242,8 +248,11 @@ def save_analysis(
         replace_file(directory / "continuity-proposals.json", json.dumps(
             {"body_sha256": digest, "items": list(unique.values())}, ensure_ascii=False,
         ).encode("utf-8"))
-    lore = SavedLore(chapter_id=chapter_id, source_body_sha256=digest, suggestions=analysis.lore_suggestions)
-    replace_file(directory / "lore.json", (lore.model_dump_json(indent=2) + "\n").encode("utf-8"))
+    lore = SavedLore(
+        chapter_id=chapter_id, source_body_sha256=digest, suggestions=suggestions,
+        omitted_suggestions=len(analysis.lore_suggestions) - len(suggestions),
+    )
+    replace_file(directory / "lore.json", (lore.model_dump_json(indent=2, exclude_defaults=True) + "\n").encode("utf-8"))
     target = workspace.resolve(summary_path(chapter_id), missing_ok=True)
     if cancelled is not None and cancelled.is_set():
         return False

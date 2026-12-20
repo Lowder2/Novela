@@ -124,7 +124,17 @@ textarea { display: block; resize: vertical; }
 .add-chapter-dialog .hint { overflow-wrap: anywhere; }
 .writing { padding: clamp(1rem, 3vw, 3.5rem); min-width: 0; }
 .chapter-heading { display: flex; align-items: flex-start; gap: 0.65rem; flex-wrap: wrap; }
-.chapter-heading h1 { overflow-wrap: anywhere; }
+.chapter-heading h1 { overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
+.chapter-title-button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+.chapter-heading .chapter-title-editing { flex: 1 0 100%; margin-bottom: 0; }
+.chapter-title-input { font: inherit; padding: 0.12em 0.2em; }
 .locked { padding: 0.15rem 0.5rem; color: var(--ink-muted); font-size: 0.8rem; }
 .document-nav {
   display: flex;
@@ -155,6 +165,10 @@ textarea { display: block; resize: vertical; }
 .markdown-prose h6 { line-height: 1.25; }
 .markdown-prose pre { overflow-x: auto; }
 .manuscript-actions { margin-bottom: 1rem; }
+.manuscript-edit-surface { cursor: text; min-height: 8rem; }
+.manuscript-edit-surface a { cursor: pointer; }
+.manuscript-edit { font: clamp(1.05rem, 1.4vw, 1.22rem)/1.85 var(--serif); min-height: 16rem; }
+.manuscript-details { margin-top: 1rem; }
 .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .comparison section + section { border-left: 1px solid var(--line); padding-left: 1rem; margin-left: 1rem; }
 .review { margin-top: 1.5rem; border-top: 1px solid var(--line); padding-top: 1rem; }
@@ -162,6 +176,8 @@ textarea { display: block; resize: vertical; }
 .run-details dl { overflow-wrap: anywhere; }
 .run-details dt { text-transform: capitalize; }
 .actions { display: flex; gap: 0.55rem; flex-wrap: wrap; }
+.icon-button { display: inline-grid; place-items: center; min-width: 2.6rem; min-height: 2.6rem; padding: 0.45rem; }
+.icon-button svg { width: 1.2rem; height: 1.2rem; }
 .primary { border-color: var(--green); background: var(--green); color: #fffaf0; }
 .primary:hover:not(:disabled) { background: #3c5c48; }
 .hint, small { color: var(--ink-muted); font-size: 0.83rem; }

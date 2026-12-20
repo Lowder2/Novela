@@ -277,7 +277,7 @@ def test_external_lock_blocks_fresh_manual_save_and_candidate_acceptance(api, wo
     assert request(port, route, edit, method="PUT", headers=headers)[0] == 200
 
 
-def test_external_prose_edit_blocks_stale_manual_save_and_candidate_acceptance(api, workspace):
+def test_external_prose_edit_blocks_stale_manual_save_and_restored_candidate_acceptance(api, workspace):
     port, _ = api
     headers = {"X-Novela-Workspace": "1"}
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
@@ -287,6 +287,8 @@ def test_external_prose_edit_blocks_stale_manual_save_and_candidate_acceptance(a
     manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
     original = manuscript.read_bytes() + b"\\nAn author edit.\\n"
     manuscript.write_bytes(original)
+    assert request(port, f"/api/generations/{run_id}/reject", {})[0] == 200
+    assert request(port, f"/api/generations/{run_id}/restore", {})[0] == 200
     run = workspace / "runs" / run_id
     original_result = (run / "result.json").read_bytes()
     edit = {"sha256": base["sha256"], "body": "A replacement."}
@@ -492,7 +494,42 @@ def test_finish_saved_chapter_and_reuse_record_without_provider_call(api, worksp
     assert request(port, record_url, headers=headers)[1]["stale"] is True
 
 
-@pytest.mark.parametrize("failure", ["schema", "quote", "source", "summary", "cancel"])
+@pytest.mark.parametrize("include_valid", [True, False])
+def test_chapter_record_omits_lore_without_verbatim_evidence(api, workspace, include_valid):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    headers = {"X-Novela-Workspace": "1"}
+    chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": chapter["sha256"], "body": SAVED_PROSE},
+                   method="PUT", headers=headers)[0] == 200
+    status, preview, _ = _record_preview(port, workspace)
+    assert status == 200
+    valid = ANALYSIS["lore_suggestions"][0]
+    invalid = [{"evidence": "Mira took the ledger."}, {"evidence": " "}]
+    suggestions = [valid | item for item in invalid]
+    if include_valid:
+        suggestions.insert(1, valid)
+    response = json.dumps(ANALYSIS | {"lore_suggestions": suggestions})
+    provider.events = [TextDelta(response), provider.events[-1]]
+
+    status, stream, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200
+    result = stream_events(stream)[-1][1]
+    assert result["status"] == "completed" and result["error"] is None
+    assert len(provider.requests) == 1
+
+    status, record, _ = request(port, chapter_url + "/record", headers=headers)
+    assert status == 200
+    assert "Mira believes Ivo escaped." in record["summary"]["body"]
+    assert record["omitted_lore_suggestions"] == 2
+    assert [item["evidence"] for item in record["suggestions"]] == ([valid["evidence"]] if include_valid else [])
+    stored = json.loads((workspace / "runs" / result["run_id"] / "lore.json").read_bytes())
+    assert stored["suggestions"] == ([valid] if include_valid else [])
+    assert stored["omitted_suggestions"] == 2
+
+
+@pytest.mark.parametrize("failure", ["schema", "source", "summary", "cancel"])
 def test_failed_regeneration_preserves_existing_record(api, workspace, failure):
     port, provider = api
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
@@ -520,10 +557,6 @@ def test_failed_regeneration_preserves_existing_record(api, workspace, failure):
             assert release.wait(5)
         if failure == "schema":
             yield TextDelta('{"events":[]}')
-        elif failure == "quote":
-            yield TextDelta(json.dumps(ANALYSIS | {
-                "lore_suggestions": [ANALYSIS["lore_suggestions"][0] | {"evidence": "A fabricated quote."}],
-            }))
         else:
             yield TextDelta(json.dumps(ANALYSIS))
         yield completion
@@ -1400,9 +1433,11 @@ def test_missing_outline_can_be_created_for_structured_draft(api, workspace):
     assert any(source["section"] == "outline" for source in preview["manifest"])
 
 
-@pytest.mark.parametrize("operation", ["continue", "revise"])
-def test_generation_modes_and_history(api, workspace, operation):
-    port, _ = api
+@pytest.mark.parametrize(("operation", "changed"), [
+    ("continue", None), ("continue", "edited"), ("continue", "cleared"), ("revise", None), ("revise", "edited"),
+])
+def test_generation_modes_and_history(api, workspace, operation, changed):
+    port, provider = api
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
     headers = {"X-Novela-Workspace": "1"}
     path = f"/api/chapters/{CHAPTER}"
@@ -1425,10 +1460,43 @@ def test_generation_modes_and_history(api, workspace, operation):
     result = stream_events(values)[-1][1]
     run = f"/api/generations/{result['run_id']}"
     candidate = request(port, run, headers=headers)[1]["candidate"]
-    assert request(port, path, headers=headers)[1]["manuscript"]["body"] == body
-    assert request(port, run + "/accept", {}, headers=headers)[0] == 200
-    expected = body + "\r\n\r\n" + candidate if operation == "continue" else body.replace("Selected prose.", candidate)
-    assert request(port, path, headers=headers)[1]["manuscript"]["body"] == expected
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    original = manuscript.read_bytes()
+    assert request(port, run + "/reject", {}, headers=headers)[0] == 200
+    assert request(port, run + "/accept", {}, headers=headers)[0] == 409
+    for _ in range(2):
+        status, restored, _ = request(port, run + "/restore", {}, headers=headers)
+        assert status == 200 and "rejected_at" not in restored
+    assert request(port, run, headers=headers)[1]["candidate"] == candidate
+    history = request(port, f"/api/generations?chapter_id={CHAPTER}", headers=headers)[1]["runs"]
+    assert "rejected_at" not in history[0]
+    assert manuscript.read_bytes() == original
+    backup = workspace / "runs" / result["run_id"] / "previous.md"
+    assert not backup.exists()
+    if changed is not None:
+        body = "A revised opening.\r\nAn author ending." if changed == "edited" else ""
+        latest = request(port, path, headers=headers)[1]["manuscript"]
+        edit = {"sha256": latest["sha256"], "body": body, "title": "Updated chapter title"}
+        assert request(port, path, edit, method="PUT", headers=headers)[0] == 200
+    current = manuscript.read_bytes()
+    status, accepted, _ = request(port, run + "/accept", {}, headers=headers)
+    if operation == "revise" and changed:
+        assert status == 409 and "manuscript changed" in accepted["detail"]
+        assert manuscript.read_bytes() == current and not backup.exists()
+        return
+    assert status == 200
+    assert backup.read_bytes() == current
+    assert request(port, run + "/restore", {}, headers=headers)[0] == 409
+    assert request(port, run + "/accept", {}, headers=headers)[0] == 409
+    if operation == "continue":
+        expected = body + "\r\n\r\n" + candidate if body else candidate
+    else:
+        expected = body.replace("Selected prose.", candidate)
+    outcome = request(port, path, headers=headers)[1]["manuscript"]
+    assert outcome["body"] == expected
+    if changed:
+        assert outcome["metadata"]["title"] == "Updated chapter title"
+    assert len(provider.requests) == 1
     history = request(port, f"/api/generations?chapter_id={CHAPTER}", headers=headers)[1]["runs"]
     assert len(history) == 1 and history[0]["accepted_at"] and history[0]["operation"] == operation
 
