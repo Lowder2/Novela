@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
-import { api, errorMessage, put, type BibleEntry, type ChapterSummary, type LibraryEntry, type ProfileChoice } from './api';
+import { useEffect, useState, type ReactNode } from 'react';
+import { api, errorMessage, put, type BibleEntry, type BibleSummary, type ChapterSummary, type LibraryEntry, type ProfileChoice } from './api';
+import { CharacterHistoryEditor, type CharacterHistory, type HistoryDetails } from './CharacterHistory';
+import { ProfileAttributes } from './ProfileAttributes';
 import { TextProfileAnalysis } from './ProfileAnalysis';
 import { VisualReferences } from './VisualReferences';
 
@@ -9,13 +11,10 @@ export type Attribute = { id: string; group: string; label: string; value: strin
 type Outfit = { id: string; name: string; description: string; visibility: 'private' | 'selected'; available_after: string | null };
 type Change = { field_id: string; after_chapter: string; value: string };
 export type Profile = { fields: Attribute[]; outfits: Outfit[]; changes: Change[] };
-export type ProfileDetails = { sha256: string; profile_version: number | null; profile: Profile | null; writing_reference: string;
+export type ProfileDetails = HistoryDetails & { sha256: string; profile_version: number | null; profile: Profile | null; writing_reference: string;
   reference_approved: boolean; original: string; groups: Record<string, string[]>; suggestions?: Suggestion[] };
 type Suggestion = Pick<Attribute, 'group' | 'label' | 'section' | 'value'> & { start: number; end: number; excerpt: string };
 const profileEndpoint = (path: string) => '/character-profile/' + path.split('/').map(encodeURIComponent).join('/');
-const visibility: Record<Visibility, string> = {
-  private: 'Private', selected: 'Only when selected', eligible: 'Eligible for writing reference',
-};
 const isPersonality = (group: string) => group.startsWith('Personality');
 const empty: Profile = { fields: [], outfits: [], changes: [] };
 const id = () => crypto.randomUUID();
@@ -37,48 +36,54 @@ export function ProfileContextChoices({ file, choice, onChange }: {
     </label>)}
     {Object.keys(context.outfits).length > 0 && <label>Outfit for this request <select value={current.outfit ?? ''}
       onChange={event => onChange({ ...current, outfit: event.target.value || null })}>
-      <option value="">No outfit</option>
+      <option value="">Use chapter outfit</option>
       {Object.entries(context.outfits).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
     </select></label>}
   </details>;
 }
 
-export function CharacterProfile({ entry, workspaceId, completionSettingsKey, chapters, onSave }: {
-  entry: BibleEntry; workspaceId: string; completionSettingsKey: string; chapters: ChapterSummary[]; onSave: () => Promise<void>;
+const emptyHistory: CharacterHistory = { changes: [], notes: [] };
+
+export function CharacterProfile({ entry, workspaceId, completionSettingsKey, chapters, chapterId, renderMarkdown, onOpenEntry, onSave }: {
+  entry: BibleEntry; workspaceId: string; completionSettingsKey: string; chapters: ChapterSummary[];
+  chapterId: string; renderMarkdown: (text: string) => ReactNode; onOpenEntry: (entry: BibleSummary) => void; onSave: () => Promise<void>;
 }) {
   const [details, setDetails] = useState<ProfileDetails>();
   const [profile, setProfile] = useState<Profile>(empty);
+  const [history, setHistory] = useState<CharacterHistory>(emptyHistory);
   const [reference, setReference] = useState('');
   const [approve, setApprove] = useState(false);
-  const [tab, setTab] = useState('Overview');
+  const [tab, setTab] = useState<'Profile' | 'Chapter state' | 'Reference notes'>('Profile');
+  const [profileView, setProfileView] = useState<'Appearance' | 'Personality' | 'Writing reference' | 'Original'>('Appearance');
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [notice, setNotice] = useState('');
-  const [customGroup, setCustomGroup] = useState('');
-  const [customLabel, setCustomLabel] = useState('');
-  const dirty = details && (JSON.stringify(details.profile ?? empty) !== JSON.stringify(profile) ||
+  const profileDirty = details && (JSON.stringify(details.profile ?? empty) !== JSON.stringify(profile) ||
     details.writing_reference !== reference);
-  const section: Section = tab === 'Personality' ? 'personality' : 'appearance';
-  const grouped = Object.entries(details?.groups ?? {}).filter(([group]) => isPersonality(group) === (section === 'personality'));
-  const custom = profile.fields.filter(item => item.section === section &&
-    !grouped.some(([group, labels]) => group === item.group && labels.includes(item.label)));
+  const historyDirty = !!details && JSON.stringify(details.history) !== JSON.stringify(history);
+  const dirty = profileDirty || historyDirty;
+  const section: Section = profileView === 'Personality' ? 'personality' : 'appearance';
+  const suggestions = Object.fromEntries(Object.entries(details?.groups ?? {})
+    .filter(([group]) => isPersonality(group) === (section === 'personality')));
+  const invalidAttribute = profile.fields.some(field => !field.label.trim() || !field.group.trim() || !field.value.trim());
   const chapterOptions = chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>);
 
   function receive(result: ProfileDetails) {
     setDetails(previous => ({ ...result, suggestions: result.suggestions ?? previous?.suggestions }));
     setProfile(result.profile ?? empty);
+    if (result.history) setHistory(result.history);
     setReference(result.writing_reference);
     setApprove(false);
   }
   useEffect(() => {
     let current = true;
-    api<ProfileDetails>(profileEndpoint(entry.path), undefined, workspaceId)
+    api<ProfileDetails>(profileEndpoint(entry.path) + '?chapter_id=' + encodeURIComponent(chapterId), undefined, workspaceId)
       .then(result => { if (current) receive(result); })
       .catch(error => { if (current) setIssue(errorMessage(error)); });
     return () => { current = false; };
-  }, [entry.path, entry.sha256, workspaceId]);
+  }, [entry.path, entry.sha256, workspaceId, chapterId]);
 
-  function add(group: string, label: string, value = '', target = section, provenance?: object) {
+  function add(group: string, label: string, value: string, target: Section, provenance?: object) {
     setProfile(previous => ({ ...previous, fields: [...previous.fields,
       { id: id(), group, label, value, section: target, ...(provenance ? { provenance } : {}),
         visibility: provenance || sensitive(group, label) ? 'selected' : 'eligible' }] }));
@@ -88,37 +93,35 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
     setProfile(previous => ({ ...previous, fields: previous.fields.map(field => field.id === item.id ? item : field) }));
     setApprove(false);
   }
-  function fieldEditor(field: Attribute, custom = false) {
-    return <div className="optional" key={field.id}>
-      {custom && <>
-        <label>Group <input value={field.group} onChange={event => update({ ...field, group: event.target.value })} /></label>
-        <label>Label <input value={field.label} onChange={event => update({ ...field, label: event.target.value })} /></label>
-      </>}
-      <label>{field.label}<textarea rows={3} value={field.value}
-        onChange={event => update({ ...field, value: event.target.value })} /></label>
-      <label>Visibility <select value={field.visibility}
-        onChange={event => update({ ...field, visibility: event.target.value as Visibility })}>
-        {Object.entries(visibility).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
-      </select></label>
-      <button onClick={() => {
-        setProfile({ ...profile, fields: profile.fields.filter(item => item.id !== field.id),
-          changes: profile.changes.filter(item => item.field_id !== field.id) });
-        setApprove(false);
-      }}>Remove {field.label}</button>
-    </div>;
+  function removeAttribute(id: string) {
+    setProfile(previous => ({ ...previous, fields: previous.fields.filter(item => item.id !== id),
+      changes: previous.changes.filter(change => change.field_id !== id) }));
+    setApprove(false);
+  }
+  function moveAttribute(id: string, neighborId: string) {
+    setProfile(previous => {
+      const first = previous.fields.findIndex(field => field.id === id);
+      const second = previous.fields.findIndex(field => field.id === neighborId);
+      const fields = [...previous.fields];
+      [fields[first], fields[second]] = [fields[second], fields[first]];
+      return { ...previous, fields };
+    });
+    setApprove(false);
   }
   async function save() {
-    if (!details) return;
+    if (!details || invalidAttribute) return;
     setBusy(true); setIssue(''); setNotice('');
     try {
       const stored = await put<ProfileDetails>('/character-profile', {
-        path: entry.path, sha256: details.sha256, profile: { ...profile,
-          fields: profile.fields.filter(field => field.value.trim() || profile.changes.some(change => change.field_id === field.id)) },
+        path: entry.path, sha256: details.sha256, chapter_id: chapterId,
+        profile: profileDirty || approve ? profile : null,
+        ...(historyDirty ? { history } : {}),
         writing_reference: reference, approve_reference: approve,
       }, workspaceId);
       receive(stored);
       await onSave();
-      setNotice(stored.reference_approved ? 'Profile and writing reference saved.' : 'Profile saved. The writing reference awaits review.');
+      setNotice(profileDirty && !stored.reference_approved
+        ? 'Character saved. Review the compact writing reference to use it in requests.' : 'Character saved.');
     } catch (error) { setIssue(errorMessage(error)); }
     finally { setBusy(false); }
   }
@@ -129,36 +132,32 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
     {issue && <p role="alert" className="notice">{issue}</p>}
     {notice && <p role="status" className="notice">{notice}</p>}
     <fieldset disabled={busy}>
-      <div className="actions" aria-label="Character profile sections">
-        {['Overview', 'Appearance', 'Personality', 'Outfits and changes', 'Writing reference', 'Original'].map(name =>
-          <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}
+      <div className="actions character-tabs" aria-label="Character sections">
+        {(['Profile', 'Chapter state', 'Reference notes'] as const).map(name =>
+          <button key={name} type="button" aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}
       </div>
-      {tab === 'Overview' && <>
-        <p>{details.profile ? 'Structured profile' : 'Legacy Markdown entry'}</p>
-        <p className="hint">{details.profile ? (details.reference_approved && !dirty
-          ? 'Compact writing reference approved.' : 'Review the writing reference before selecting this character for generation.')
-          : 'Saving a profile preserves the original Markdown and enables field-by-field context.'}</p>
-        <p className="hint">Edits to unrelated manuscript prose remain under your control.</p>
+      {tab !== 'Profile' && <CharacterHistoryEditor mode={tab} details={details} history={history} chapters={chapters}
+        chapterId={chapterId} outfits={profile.outfits} onChange={setHistory} onOpenEntry={onOpenEntry} />}
+      {tab === 'Profile' && <>
+        <p className="hint">{details.profile ? (details.reference_approved && !profileDirty
+          ? 'Compact writing reference approved.' : 'Review the compact writing reference before selecting this character for generation.')
+          : 'Legacy Markdown entry. Converting the profile preserves its original text.'}</p>
+        <div className="actions" aria-label="Profile views">
+          {(['Appearance', 'Personality', 'Writing reference', 'Original'] as const).map(name =>
+            <button key={name} type="button" aria-pressed={profileView === name} onClick={() => setProfileView(name)}>{name}</button>)}
+        </div>
       </>}
-      {(tab === 'Appearance' || tab === 'Personality') && <>
-        {grouped.map(([group, labels]) => <details key={group} className="optional">
-          <summary>{group}</summary>
-          {labels.map(label => {
-            const field = profile.fields.find(item => item.group === group && item.label === label);
-            return field ? fieldEditor(field) : <button key={label} onClick={() => add(group, label)}>Add {label}</button>;
-          })}
-        </details>)}
-        <details className="optional"><summary>Custom fields</summary>
-          {custom.map(field => fieldEditor(field, true))}
-          <label>Group <input value={customGroup} onChange={event => setCustomGroup(event.target.value)} /></label>
-          <label>Label <input value={customLabel} onChange={event => setCustomLabel(event.target.value)} /></label>
-          <button disabled={!customGroup.trim() || !customLabel.trim()} onClick={() => {
-            add(customGroup.trim(), customLabel.trim()); setCustomGroup(''); setCustomLabel('');
-          }}>Add custom field</button>
-        </details>
-      </>}
-      {tab === 'Outfits and changes' && <>
-        <h3>Outfit variants</h3>
+      {tab === 'Profile' && (profileView === 'Appearance' || profileView === 'Personality') &&
+        <ProfileAttributes key={section} title={profileView} attributes={profile.fields.filter(field => field.section === section)}
+          allAttributes={profile.fields} suggestions={suggestions} renderMarkdown={renderMarkdown}
+          historicalFields={new Set(profile.changes.map(change => change.field_id))}
+          onAdd={attribute => {
+            setProfile(previous => ({ ...previous, fields: [...previous.fields, { ...attribute, id: id(), section }] }));
+            setApprove(false);
+          }}
+          onUpdate={update} onRemove={removeAttribute} onMove={moveAttribute} />}
+      {tab === 'Chapter state' && <details className="optional">
+        <summary>Outfit variants</summary>
         {profile.outfits.map((item, index) => {
           function edit(values: Partial<Outfit>) {
             setProfile({ ...profile, outfits: profile.outfits.map((value, position) => position === index ? { ...value, ...values } : value) });
@@ -183,7 +182,9 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
         })}
         <button onClick={() => { setProfile({ ...profile, outfits: [...profile.outfits,
           { id: id(), name: '', description: '', visibility: 'selected', available_after: null }] }); setApprove(false); }}>Add outfit</button>
-        <h3>Timeline changes</h3>
+      </details>}
+      {tab === 'Profile' && (profileView === 'Appearance' || profileView === 'Personality') && <details className="optional">
+        <summary>Historical profile changes</summary>
         {profile.changes.map((item, index) => {
           function edit(values: Partial<Change>) {
             setProfile({ ...profile, changes: profile.changes.map((value, position) => position === index ? { ...value, ...values } : value) });
@@ -205,38 +206,44 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
           setProfile({ ...profile, changes: [...profile.changes, { field_id: profile.fields[0].id,
             after_chapter: chapters[0].id, value: '' }] }); setApprove(false);
         }}>Add timeline change</button>
-      </>}
-      {tab === 'Writing reference' && <>
+      </details>}
+      {tab === 'Profile' && profileView === 'Writing reference' && <>
         <label>Optional compact reference (Markdown)
           <textarea rows={5} value={reference} onChange={event => { setReference(event.target.value); setApprove(false); }} />
         </label>
         <h3>Eligible fields</h3>
         <pre className="bible-source-text">{profile.fields.filter(item => item.visibility === 'eligible' && item.value.trim())
           .map(item => (item.section === 'appearance' ? 'Appearance' : 'Personality') + ' · ' + item.label + ': ' + item.value).join('\n')}</pre>
-        <label className="context-choice"><input type="checkbox" checked={approve} onChange={event => setApprove(event.target.checked)} />
-          Approve this writing reference and eligible fields when saving
-        </label>
       </>}
-      {tab === 'Original' && <>
+      {tab === 'Profile' && profileView === 'Original' && <>
         <pre className="bible-source-text">{details.original}</pre>
         <TextProfileAnalysis path={entry.path} original={details.original} chapters={chapters} workspaceId={workspaceId}
           completionSettingsKey={completionSettingsKey}
           onUse={item => add(item.group, item.field, item.value, isPersonality(item.group) ? 'personality' : 'appearance', item)} />
-        {(details.suggestions ?? []).map(suggestion => <details className="optional" key={suggestion.start}>
-          <summary>{suggestion.group} · {suggestion.label}</summary>
-          <div className="bible-comparison"><pre className="bible-source-text">{suggestion.excerpt}</pre>
-            <pre className="bible-source-text">{suggestion.value}</pre></div>
-          <button onClick={() => {
-            const existing = profile.fields.find(item => item.group === suggestion.group && item.label === suggestion.label);
-            if (existing) update({ ...existing, value: suggestion.value });
-            else add(suggestion.group, suggestion.label, suggestion.value, suggestion.section);
-          }}>Use proposed field</button>
-        </details>)}
+        {(details.suggestions ?? []).map(suggestion => {
+          const matches = profile.fields.filter(item =>
+            item.section === suggestion.section && item.group === suggestion.group && item.label === suggestion.label);
+          const existing = matches.length === 1 ? matches[0] : undefined;
+          return <details className="optional" key={suggestion.start}>
+            <summary>{suggestion.group} · {suggestion.label}</summary>
+            <div className="bible-comparison"><pre className="bible-source-text">{suggestion.excerpt}</pre>
+              <pre className="bible-source-text">{suggestion.value}</pre></div>
+            <button type="button" onClick={() => {
+              if (existing) update({ ...existing, value: suggestion.value });
+              else add(suggestion.group, suggestion.label, suggestion.value, suggestion.section);
+            }}>{existing ? 'Use proposed value for ' + existing.label : 'Use proposed field'}</button>
+          </details>;
+        })}
       </>}
-      <div className="actions"><button className="primary" disabled={!dirty && !approve} onClick={() => void save()}>
-        {details.profile ? 'Save profile' : 'Convert and save profile'}</button></div>
+      {(profileDirty || (details.profile && !details.reference_approved) ||
+        (tab === 'Profile' && profileView === 'Writing reference')) &&
+        <label className="context-choice profile-approval"><input type="checkbox" checked={approve}
+          onChange={event => setApprove(event.target.checked)} />Approve this writing reference and eligible attributes when saving</label>}
+      {invalidAttribute && <p role="alert" className="notice">Enter a name, group and value for every attribute before saving.</p>}
+      <div className="actions"><button className="primary" disabled={invalidAttribute || (!dirty && !approve)} onClick={() => void save()}>
+        {!details.profile && (profileDirty || approve) ? 'Convert and save profile' : 'Save character'}</button></div>
     </fieldset>
-    <VisualReferences path={entry.path} workspaceId={workspaceId} completionSettingsKey={completionSettingsKey} profile={details.profile}
-      canAdopt={!!details.profile && !dirty && !busy} onAdopt={async result => { receive(result); await onSave(); }} />
+    {tab === 'Profile' && profileView === 'Original' && <VisualReferences path={entry.path} workspaceId={workspaceId} completionSettingsKey={completionSettingsKey} profile={details.profile}
+      canAdopt={!!details.profile && !dirty && !busy} onAdopt={async result => { receive(result); await onSave(); }} />}
   </section>;
 }

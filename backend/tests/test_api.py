@@ -1947,9 +1947,10 @@ def test_continuity_proposals_and_manual_recap_binding(api, workspace):
     corrupt_reply = reply | {"continuity_proposals": [{"evidence": "Invented passage."}]}
     provider.events = [TextDelta(json.dumps(corrupt_reply)), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
     bad = request(port, path + "/preview", opts | {"regenerate": True}, headers=headers)[1]
-    failed = request(port, "/api/generations", {"approval_id": bad["approval_id"]}, headers=headers)[1]
-    assert stream_events(failed)[-1][1]["status"] == "failed"
-    assert request(port, path, headers=headers)[1] == record
+    regenerated = request(port, "/api/generations", {"approval_id": bad["approval_id"]}, headers=headers)[1]
+    assert stream_events(regenerated)[-1][1]["status"] == "completed"
+    record = request(port, path, headers=headers)[1]
+    assert not record.get("continuity_proposals") and record["omitted_continuity_proposals"] == 1
     manuscript = workspace / chapter.path
     manuscript.write_bytes(manuscript.read_bytes() + b"!\n")
     updated = Workspace(workspace).chapters[CHAPTER]

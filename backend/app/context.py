@@ -11,6 +11,7 @@ from unicodedata import normalize
 from .bible import describe_entry, entry_id
 from .bible_import import assert_reviewed
 from .chapter_records import body_digest, read_summary
+from .character_history import render_history
 from .character_profiles import ProfileChoice, is_character, read_profile, render_profile
 from .continuity import ExcerptChoice, editor_span, selected_excerpts
 from .metadata import Document, WorkspaceError, path_list, required_text
@@ -78,6 +79,13 @@ def _check_canon(document: Document, warnings: list[str]) -> None:
         raise WorkspaceError(f"{document.path}: reference status must be canon")
 
 
+def _check_bible_source(workspace: Workspace, document: Document) -> None:
+    if "source_summary_sha256" in document.metadata and "source_chapter" in document.metadata:
+        source = workspace.chapters.get(required_text(document, "source_chapter"))
+        if source is None or source.metadata["canon_status"] != "canonical":
+            raise WorkspaceError(f"{document.path}: the source chapter is not canonical")
+
+
 @dataclass(frozen=True)
 class ChapterBibleContext:
     rows: list[dict]
@@ -86,11 +94,12 @@ class ChapterBibleContext:
     source_hashes: dict[str, str | None]
     timeline_sha256: str
     excluded_paths: tuple[str, ...]
+    character_timeline_sha256: str
 
     @property
     def sha256(self) -> str:
         return sha256(json.dumps(
-            [self.rows, self.source_hashes, self.timeline_sha256], ensure_ascii=False,
+            [self.rows, self.source_hashes, self.character_timeline_sha256], ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
 
 
@@ -101,6 +110,9 @@ def chapter_bible_context(
     boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
     timeline = [workspace.order, boundary, workspace.chapters[chapter_id].metadata["canon_status"]]
     timeline_sha256 = sha256(json.dumps(timeline).encode("utf-8")).hexdigest()
+    chapter_dates = [(workspace.chapters[item].metadata.get("timeline_after"),
+                      workspace.chapters[item].metadata["canon_status"]) for item in workspace.order]
+    character_timeline = sha256(json.dumps([timeline, chapter_dates]).encode("utf-8")).hexdigest()
     rows, manifest, warnings, hashes = [], [], [], {}
     paths = [path for path in workspace.document_paths() if path.startswith("bible/")]
     path_set = set(paths)
@@ -126,9 +138,13 @@ def chapter_bible_context(
             try:
                 _check_canon(document, [])
                 _check_timeline(document, boundary, workspace.order)
+                _check_bible_source(workspace, document)
                 assert_reviewed(workspace, document)
-                profile = read_profile(document)
-                text = render_profile(workspace, document, profile, boundary, None)[0] if profile else document.body
+                if is_character(path):
+                    text, _, _ = character_context(workspace, document, chapter_id, boundary, None,
+                                                   include_links=False, excluded=excluded)
+                else:
+                    text = document.body
                 comparable = True
                 if path not in excluded:
                     row["established_content"] = text
@@ -140,12 +156,26 @@ def chapter_bible_context(
             "path": path, "title": entry["title"], "estimated_tokens": estimate_tokens(json.dumps(row, ensure_ascii=False)),
             "comparison": "established_content" in row, "can_compare": comparable,
         })
-    return ChapterBibleContext(rows, manifest, warnings, hashes, timeline_sha256, excluded_paths)
+    return ChapterBibleContext(rows, manifest, warnings, hashes, timeline_sha256, excluded_paths, character_timeline)
+
+
+def character_context(
+    workspace: Workspace, document: Document, chapter_id: str, boundary: int, choice: ProfileChoice | None,
+    *, include_links: bool = True, excluded: set[str] | None = None,
+) -> tuple[str, dict, dict[str, str]]:
+    profile = read_profile(document)
+    if not profile and choice:
+        raise WorkspaceError(f"{document.path}: choose details from a structured character profile.")
+    text, choices = render_profile(workspace, document, profile, boundary, choice) if profile else (document.body, {})
+    history, hashes = render_history(workspace, document, profile, chapter_id,
+                                     outfit_override=bool(choice and choice.outfit),
+                                     include_links=include_links, excluded=excluded)
+    return "\n\n".join(part for part in (text, history) if part), choices, hashes
 
 
 def select_chapter_context(
     workspace: Workspace, chapter_id: str, paths: list[str],
-    profiles: list[ProfileChoice] | None = None,
+    profiles: list[ProfileChoice] | None = None, *, dependencies: dict[str, str] | None = None,
 ) -> tuple[list[Document], list[Document], list[str]]:
     """Validate explicit references for both chapter saves and draft previews."""
     boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
@@ -161,14 +191,21 @@ def select_chapter_context(
         document = None if is_summary else workspace.read(path)
         if parts[0] == "bible" or path == "memory/shared.md":
             _check_canon(document, warnings)
+            if parts[0] == "bible":
+                _check_bible_source(workspace, document)
             assert_reviewed(workspace, document)
-            if profile := read_profile(document):
-                text, _ = render_profile(workspace, document, profile, boundary, choices.get(path))
+            if is_character(path):
+                text, options, hashes = character_context(
+                    workspace, document, chapter_id, boundary, choices.get(path),
+                    excluded={item for item in paths if item.startswith("bible/lore/")},
+                )
+                if dependencies is not None:
+                    dependencies.update(hashes)
                 document = replace(document, body=text)
+                if not options:
+                    warnings.append(f"{path}: this legacy entry sends its full Markdown body. Convert it for compact context.")
             elif path in choices:
                 raise WorkspaceError(f"{path}: choose details from a structured character profile.")
-            elif is_character(path):
-                warnings.append(f"{path}: this legacy entry sends its full Markdown body. Convert it for compact context.")
             group = references
         elif len(parts) == 3 and parts[0] == "chapters":
             reference_id, filename = parts[1:]
@@ -409,8 +446,9 @@ def build_context(
         add(model_profile, "directives")
 
     selected_paths = path_list(chapter, "context", required=True) if context_paths is None else context_paths
+    character_hashes: dict[str, str] = {}
     groups["references"], groups["chapter_context"], warnings = select_chapter_context(
-        workspace, chapter_id, selected_paths, profiles,
+        workspace, chapter_id, selected_paths, profiles, dependencies=character_hashes,
     )
     for document in groups["references"] + groups["chapter_context"]:
         expected = (context_hashes or {}).get(document.path)
@@ -446,6 +484,9 @@ def build_context(
         "Approved outline": sources["outline"],
     }
     guidance = ""
+    if character_hashes:
+        guidance += (" Use opening chapter state as the starting point. Track changes as they occur in the scene. "
+                     "Keep knowledge attributed to the characters who have it.")
     if any(doc.path.endswith("/summary.md") for doc in groups["chapter_context"]):
         guidance += " Use recaps as prior story state. Preserve their ending state and unresolved uncertainty."
     if outline is not None:
@@ -496,6 +537,7 @@ def build_context(
          "utf8_bytes": len(excerpt["text"].encode("utf-8")), "estimated_tokens": estimate_tokens(excerpt["text"])}
         for excerpt, source in zip(excerpts, excerpt_sources)
     ]
+    hashes.update(character_hashes)
     hashes.update(continuity_hashes)
     return {
         "preview_version": 1, "operation": operation, "draft_mode": draft_mode, "chapter_id": chapter_id,

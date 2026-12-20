@@ -39,6 +39,19 @@ function ChapterRecordLoading({ activity, onStop }: { activity: ChapterRecordAct
   );
 }
 
+function factDestination(fact: LoreFact) {
+  switch (fact.destination) {
+    case 'profile': return ['Profile', fact.label].filter(Boolean).join(' · ');
+    case 'discrepancy': return 'Profile · Review discrepancy';
+    case 'reference': return 'Reference notes · ' + fact.note_category;
+    case 'relationship': return ['Chapter state', fact.phase ?? 'ending', fact.label, fact.related_title].filter(Boolean).join(' · ');
+    case 'outfit':
+    case 'presentation':
+    case 'condition': return ['Chapter state', fact.phase ?? 'ending', fact.destination, fact.label].filter(Boolean).join(' · ');
+    default: return '';
+  }
+}
+
 function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, onReviewDraft, onReviewEntry }: {
   suggestion: LoreSuggestion;
   excluded: number[];
@@ -49,8 +62,14 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, o
   onReviewEntry: (entry: BibleSummary) => void;
 }) {
   const { subject, category, facts, matches } = suggestion;
-  const selected = facts.filter((fact, index) => !fact.kind && !excluded.includes(index));
-  const selectableCount = facts.filter(fact => !fact.kind).length;
+  const [referenceEdits, setReferenceEdits] = useState<Record<number, string>>({});
+  const classified = facts.some(fact => !!fact.destination);
+  const eligible = (fact: LoreFact) => !fact.kind && (!classified || !!fact.destination);
+  const selectableCount = facts.filter(eligible).length;
+  const selected = facts.filter((fact, index) => eligible(fact) && !excluded.includes(fact.index ?? index))
+    .map(fact => fact.destination === 'reference' && fact.index !== undefined && referenceEdits[fact.index] !== undefined
+      ? { ...fact, edited_value: referenceEdits[fact.index].trim() } : fact);
+  const invalidEdit = selected.some(fact => fact.edited_value === '');
   const status = suggestion.target_path ? 'Existing entry'
     : facts.some(fact => fact.kind === 'ambiguous') ? 'Uncertain match'
     : matches.length ? 'Possible update' : 'New entry';
@@ -63,15 +82,31 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, o
         {facts.some(fact => fact.kind === 'conflict') && <span className="hint">Potential canon conflict</span>}
       </summary>
       <fieldset disabled={busy || stale || suggestion.review_stale} aria-label={'Facts about ' + subject}>
-        {facts.map(({ fact, kind }, index) => kind ? (
-          <p key={index}><strong>{kind === 'conflict' ? 'Potential canon conflict' : 'Uncertain identity'}</strong> · {fact}</p>
-        ) : (
-          <label className="context-choice" key={index}>
-            <input type="checkbox" checked={!excluded.includes(index)}
-              onChange={event => onSelectFact(index, event.target.checked)} />
-            <span>{fact}</span>
-          </label>
-        ))}
+        {facts.map((item, position) => {
+          const index = item.index ?? position;
+          const destination = factDestination(item);
+          const key = item.index === undefined ? 'legacy-' + position : 'fact-' + item.index;
+          return eligible(item) ? (
+            <div key={key}>
+              <label className="context-choice">
+                <input type="checkbox" checked={!excluded.includes(index)}
+                  onChange={event => onSelectFact(index, event.target.checked)} />
+                <span>{destination && <small className="hint fact-destination">{destination}</small>}{item.fact}</span>
+              </label>
+              {item.destination === 'reference' && !excluded.includes(index) && <details className="optional">
+                <summary>Edit proposed note</summary>
+                <label>Reference note <textarea rows={3} maxLength={2400} value={referenceEdits[index] ?? item.fact}
+                  onChange={event => {
+                    const value = event.target.value;
+                    setReferenceEdits(previous => ({ ...previous, [index]: value }));
+                  }} /></label>
+              </details>}
+            </div>
+          ) : (
+            <p key={key}><strong>{destination || (item.kind === 'conflict' ? 'Potential canon conflict' :
+              item.kind === 'ambiguous' ? 'Uncertain identity' : 'Unclassified')}</strong> · {item.fact}</p>
+          );
+        })}
       </fieldset>
       <LoreEvidence facts={facts} />
       {matches.length > 0 && <div className="actions">
@@ -82,9 +117,10 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, o
       </div>}
       {suggestion.review_stale && <p className="notice">The Story Bible or timeline changed. Regenerate the record to review this suggestion.</p>}
       {selectableCount > 0 && <div className="actions record-suggestion-actions">
-        <button type="button" disabled={busy || stale || suggestion.review_stale || selected.length === 0}
+        <button type="button" disabled={busy || stale || suggestion.review_stale || selected.length === 0 || invalidEdit}
           onClick={() => onReviewDraft(suggestion, selected)}>
-          {suggestion.target_path ? 'Review dated addition' : 'Review Story Bible draft'}
+          {classified ? (suggestion.target_path ? 'Approve selected character changes' : 'Save selected facts as character draft')
+            : (suggestion.target_path ? 'Review dated addition' : 'Review Story Bible draft')}
         </button>
         <span className="hint">{selected.length} of {selectableCount} selected</span>
       </div>}
@@ -194,6 +230,9 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
             })}
           </section>
         )}
+        {!!record?.omitted_continuity_proposals && <p className="notice">
+          {record.omitted_continuity_proposals} invalid continuity {record.omitted_continuity_proposals === 1 ? 'proposal omitted' : 'proposals omitted'}.
+        </p>}
         {!!record?.continuity_proposals?.length && <section>
           <h3>Proposed continuity details</h3>
           {record.continuity_proposals.map(proposal => <article className="notice" key={proposal.index}>

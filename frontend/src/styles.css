@@ -590,3 +590,43 @@ details[open] > .review-setting-row::after { transform: rotate(90deg); }
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.character-tabs { margin-bottom: 1rem; }
+.character-tabs button[aria-pressed="true"] { font-weight: 700; }
+.character-state-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .75rem; }
+.character-state-grid .optional { margin: 0; }
+.character-category { text-transform: capitalize; }
+.fact-destination { display: block; margin-bottom: .2rem; }
+
+.profile-attributes { margin-top: 0.8rem; }
+.profile-attributes-heading { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; }
+.profile-attributes-heading h3, .profile-attribute-editor h4 { margin: 0; }
+.profile-attribute-list { margin: 0.65rem 0 0; }
+.profile-attribute-row {
+  display: grid;
+  grid-template-columns: minmax(6.5rem, 1fr) minmax(0, 2.25fr);
+  align-items: start;
+  gap: 0.45rem 1rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.profile-attribute-row dt > small, .profile-attribute-row dd > small { display: block; }
+.profile-attribute-row dd { margin: 0; }
+.profile-attribute-row .markdown-prose > :first-child { margin-top: 0; }
+.profile-attribute-row .markdown-prose > :last-child { margin-bottom: 0; }
+.profile-attribute-row .markdown-prose p { white-space: pre-wrap; }
+.profile-attribute-actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.profile-attribute-actions button { padding: 0.25rem 0.5rem; font-size: 0.85rem; }
+.profile-attribute-editor { grid-column: 1 / -1; display: grid; gap: 0.5rem; padding: 0.75rem; background: var(--panel); border-radius: 5px; }
+.profile-attribute-editor button { justify-self: start; }
+.profile-attribute-add { margin-top: 0.65rem; }
+.profile-attribute-editor select { display: block; max-width: 100%; }
+.attribute-settings-fields { display: flex; flex-wrap: wrap; gap: 0 0.75rem; }
+.attribute-warning { margin: 0.3rem 0 0; font-size: 0.85rem; }
+.profile-approval { margin-top: 0.8rem; }
+
+@media (max-width: 520px) {
+  .profile-attribute-row { grid-template-columns: minmax(0, 1fr); }
+  .profile-attribute-actions { grid-column: 1; }
+}

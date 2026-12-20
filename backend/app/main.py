@@ -28,13 +28,13 @@ from . import bible_import
 from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis, VisualReview
 from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_images, remove_image
 from .providers import vision_image_limit
-from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, render_profile, save_profile
+from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, save_profile
 from .chapter_records import (
-    RecordLoreDraft, body_digest, chapter_record, dismiss_proposal, edit_summary,
+    CharacterFactApproval, RecordLoreDraft, approve_character_facts, body_digest, chapter_record, dismiss_proposal, edit_summary,
     lore_draft_source, prose_word_count, summary_path,
 )
 from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
-from .context import _timeline_boundary, estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
+from .context import _timeline_boundary, character_context, estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
 from .generation import DraftGeneration, GenerationError
 from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
@@ -731,6 +731,15 @@ def create_app(
                 raise HTTPException(409, "The chapter summary changed. Reopen it before saving.")
             return chapter_record(load_workspace(workspace.root), chapter_id)
 
+    @app.post("/api/chapters/{chapter_id}/record/characters")
+    def save_record_character(chapter_id: str, approval: CharacterFactApproval, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            if chapter_id != approval.chapter_id:
+                raise HTTPException(422, "The character facts belong to another chapter.")
+            entry = approve_character_facts(workspace, approval)
+            return {"entry": entry, "record": chapter_record(load_workspace(workspace.root), chapter_id)}
+
     @app.post("/api/chapters/{chapter_id}/record/preview")
     def preview_chapter_record(chapter_id: str, options: PreviewChapterRecord, request: Request):
         with guard:
@@ -837,7 +846,7 @@ def create_app(
                     entry["sha256"] = doc.sha256
                     if path.startswith("bible/") and (profile := read_profile(doc)):
                         boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
-                        text, choices = render_profile(workspace, doc, profile, boundary, None)
+                        text, choices, _ = character_context(workspace, doc, chapter_id, boundary, None)
                         entry["profile_context"] = choices | {"text": text, "estimated_tokens": estimate_tokens(text)}
                 if path.startswith("bible/"):
                     entry["bible"] = describe_entry(path, doc)
@@ -867,10 +876,13 @@ def create_app(
             return {"documents": documents, "previous_summary": previous}
 
     @app.get("/api/character-profile/{path:path}")
-    def get_character_profile(path: str, request: Request):
+    def get_character_profile(path: str, request: Request, chapter_id: str | None = None):
         with guard:
             root, _ = require_active(request)
-            result = profile_details(load_workspace(root), path)
+            workspace = load_workspace(root)
+            if chapter_id is not None and chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            result = profile_details(workspace, path, chapter_id)
             return result | {"suggestions": mapping_suggestions(result["original"])}
 
     @app.put("/api/character-profile")

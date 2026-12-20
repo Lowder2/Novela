@@ -13,7 +13,7 @@ from threading import Event, Lock
 from uuid import uuid4
 
 from .chapter_records import (
-    BIBLE_INSTRUCTION, INSTRUCTION, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
+    BIBLE_INSTRUCTION, CHARACTER_INSTRUCTION, INSTRUCTION, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
     body_digest, prose_word_count, read_summary, save_analysis,
 )
 from .continuity import ExcerptChoice, selected_excerpts
@@ -298,7 +298,7 @@ class DraftGeneration:
             limit = self.completion_limits.effective(None)
             bible = chapter_bible_context(workspace, chapter_id, tuple(excluded_bible_paths or ()))
             request = self._provider.prepare_completion(model, [
-                {"role": "system", "content": INSTRUCTION + BIBLE_INSTRUCTION
+                {"role": "system", "content": INSTRUCTION + BIBLE_INSTRUCTION + CHARACTER_INSTRUCTION
                     + (PROPOSAL_INSTRUCTION if propose_continuity else "")},
                 {"role": "user", "content": chapter.body},
                 {"role": "user", "content": json.dumps({"story_bible": bible.rows}, ensure_ascii=False, separators=(",", ":"))},
