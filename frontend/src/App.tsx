@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import type { Element as MarkdownElement, Root } from 'hast';
 import novelaLogo from './assets/novela-logo.svg';
@@ -42,21 +42,102 @@ type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record';
 
 type ManuscriptEditor = { body: string; context: string; title: string; canon: string; surface: 'title' | 'manuscript' };
 
-function LockIcon({ locked }: { locked: boolean }) {
-  return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
-    strokeLinecap="round" strokeLinejoin="round">
-    <rect x="5" y="10" width="14" height="11" rx="2" />
-    <path d={locked ? 'M8 10V7a4 4 0 0 1 8 0v3' : 'M8 10V7a4 4 0 0 1 7.7-1.5'} />
-    <path d="M12 14v3" />
-  </svg>;
-}
-
 function CopyIcon() {
   return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
     strokeLinecap="round" strokeLinejoin="round">
     <rect x="8" y="8" width="12" height="12" rx="2" />
     <path d="M4 15V6a2 2 0 0 1 2-2h9" />
   </svg>;
+}
+
+function ChapterActions({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const disclosure = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popover = useRef<HTMLDivElement>(null);
+
+  function closeAndFocus() {
+    setOpen(false);
+    trigger.current?.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    const button = trigger.current;
+    const panel = popover.current;
+    if (!open || !button || !panel) return;
+
+    const position = () => {
+      const { top, right, bottom } = button.getBoundingClientRect();
+      const { clientWidth, clientHeight } = document.documentElement;
+      if (bottom <= 0 || top >= clientHeight) {
+        setOpen(false);
+        return;
+      }
+      const gap = 8;
+      const above = top - 2 * gap;
+      const below = clientHeight - bottom - 2 * gap;
+      const placeAbove = below < panel.scrollHeight && above > below;
+      panel.style.maxHeight = Math.max(0, placeAbove ? above : below) + 'px';
+      panel.style.left = Math.max(gap, Math.min(right, clientWidth - gap) - panel.offsetWidth) + 'px';
+      panel.style.top = placeAbove ? '' : Math.max(gap, bottom + gap) + 'px';
+      panel.style.bottom = placeAbove ? Math.max(gap, clientHeight - top + gap) + 'px' : '';
+    };
+
+    position();
+    window.addEventListener('resize', position);
+    window.addEventListener('scroll', position, true);
+    return () => {
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', position, true);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    function dismiss(event: PointerEvent) {
+      if (event.target instanceof Node && !disclosure.current?.contains(event.target)) setOpen(false);
+    }
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [open]);
+
+  return (
+    <div ref={disclosure}
+      onBlur={event => {
+        if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={event => {
+        if (open && event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeAndFocus();
+        }
+      }}>
+      <button type="button" ref={trigger} className="chapter-actions-toggle" aria-label="More chapter actions"
+        aria-expanded={open} aria-controls={open ? 'chapter-actions' : undefined} onClick={() => setOpen(!open)}>
+        <span aria-hidden="true">•••</span>
+      </button>
+      {open && <div id="chapter-actions" className="chapter-actions-popover" ref={popover}
+        onClickCapture={event => {
+          // Restore focus before an action can move it into a dialog.
+          if (event.target instanceof Element && event.target.closest('button:enabled')) closeAndFocus();
+        }}>
+        {children}
+      </div>}
+    </div>
+  );
+}
+
+function hideMatchingChapterHeading(title: string) {
+  const comparable = (value: string) => value.trim().replace(/^(Chapter[ \t]+\d+)(?:[ \t]*:[ \t]*|[ \t]+[-–—][ \t]+)(?=\S)/, '$1: ');
+  return () => (root: Root) => {
+    const first = root.children.findIndex(node => node.type !== 'text' || node.value.trim());
+    const heading = root.children[first];
+    if (heading?.type !== 'element' || heading.tagName !== 'h1' || heading.children.length !== 1) return;
+    const [label] = heading.children;
+    // Remove only the rendered node. The source positions of the remaining nodes still refer to the full body.
+    if (label.type === 'text' && comparable(label.value) === comparable(title)) root.children.splice(first, 1);
+  };
 }
 
 function markManuscriptOffsets() {
@@ -141,11 +222,12 @@ function highlightReviewPassage(source: string, span: [number, number]) {
   };
 }
 
-function MarkdownProse({ text, empty, trackOffsets = false, highlight }: {
-  text?: string; empty: string; trackOffsets?: boolean; highlight?: [number, number];
+function MarkdownProse({ text, empty, trackOffsets = false, highlight, chapterTitle }: {
+  text?: string; empty: string; trackOffsets?: boolean; highlight?: [number, number]; chapterTitle?: string;
 }) {
   const plugins = text && highlight ? [highlightReviewPassage(text, highlight)]
-    : trackOffsets ? [markManuscriptOffsets] : undefined;
+    : trackOffsets ? [markManuscriptOffsets] : [];
+  if (chapterTitle) plugins.push(hideMatchingChapterHeading(chapterTitle));
   return (
     <div className="prose markdown-prose">
       {text
@@ -1234,7 +1316,7 @@ export default function App() {
 
   const hasCompletedCandidate = draft?.result?.status === 'completed' && !!draft.text.trim() && !accepted;
   const canAccept = hasCompletedCandidate && !locked && !draft?.result?.rejected_at && !!chapter;
-  const views: DocumentView[] = ['Manuscript', 'Candidate', 'Compare'];
+  const views: DocumentView[] = chapter && draft ? ['Manuscript', 'Candidate', 'Compare'] : ['Manuscript', 'Candidate'];
   const outlineInstruction = legacyOutlineInstruction(chapter?.outline);
   const bibleEntries = files.flatMap(file => file.bible ? [file.bible] : [])
     .sort((first, second) => first.title.localeCompare(second.title));
@@ -1537,6 +1619,33 @@ export default function App() {
               )}
               {locked && <span className="locked">Locked</span>}
             </div>
+            <div className="chapter-toolbar">
+              <nav className="document-nav" aria-label="Chapter views">
+                {views.map(item => (
+                  <button key={item} type="button" aria-pressed={item === view}
+                    disabled={!!busy || entryBeingEdited || (item !== 'Candidate' && !chapter)}
+                    onClick={() => { setRecordPreview(null); setView(item); }}>{item}</button>
+                ))}
+              </nav>
+              {view === 'Manuscript' && chapter && (
+                <div className="chapter-toolbar-actions">
+                  <button className="primary" type="button" disabled={!!busy || !chapter.word_count}
+                    onClick={() => {
+                      if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
+                    }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
+                  <ChapterActions key={JSON.stringify([project.workspace_id, chapterId])}>
+                    <button type="button" disabled={!!busy || !!editor} onClick={openChapterRecord}>Finish chapter</button>
+                    <button type="button" disabled={!manuscriptToCopy}
+                      onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}>Copy manuscript</button>
+                    <button type="button" disabled={!!busy || !!editor} onClick={toggleLock}>{lockAction}</button>
+                    <hr />
+                    <button className="delete-chapter" type="button" disabled={!!busy || !!editor || locked || project.chapters.length === 1}
+                      title={locked ? 'Unlock this chapter first' : project.chapters.length === 1 ? 'Add another chapter first' : undefined}
+                      onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter…</button>
+                  </ChapterActions>
+                </div>
+              )}
+            </div>
             {project.context_review_chapters.includes(chapterId) && (
               <div className="notice context-review">
                 <p>Chapter order changed. Review this chapter’s references and continuity.</p>
@@ -1545,14 +1654,6 @@ export default function App() {
                 </button>
               </div>
             )}
-            <nav className="document-nav" aria-label="Chapter views">
-              {views.map(item => (
-                <button key={item} aria-pressed={item === view}
-                  disabled={!!busy || entryBeingEdited || (item === 'Compare' ? !chapter || !draft : item !== 'Candidate' && !chapter)}
-                  onClick={() => { setRecordPreview(null); setView(item); }}>{item}</button>
-              ))}
-            </nav>
-
             {view === 'Record' && chapter && (
               <ChapterRecordView savedBody={chapter.manuscript.body} proposeContinuity={proposeContinuity}
                 onProposeContinuity={value => { setProposeContinuity(value); setRecordPreview(null); }}
@@ -1585,20 +1686,6 @@ export default function App() {
               onClick={() => void stop()}>Stop summary generation</button>}
 
             {view === 'Manuscript' && chapter && <>
-              <div className="actions manuscript-actions">
-                <button type="button" className="icon-button" aria-label={lockAction} title={lockAction}
-                  disabled={!!busy || !!editor} onClick={toggleLock}><LockIcon locked={locked} /></button>
-                <button type="button" disabled={!!busy || !chapter.word_count}
-                  onClick={() => {
-                    if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
-                  }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
-                <button type="button" disabled={!!busy || !!editor} onClick={openChapterRecord}>Finish chapter</button>
-                <button type="button" className="icon-button" disabled={!manuscriptToCopy} aria-label="Copy all manuscript text"
-                  title="Copy all manuscript text" onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}><CopyIcon /></button>
-                <button className="delete-chapter" type="button" disabled={!!busy || !!editor || locked || project.chapters.length === 1}
-                  title={locked ? 'Unlock this chapter first' : project.chapters.length === 1 ? 'Add another chapter first' : undefined}
-                  onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter</button>
-              </div>
               {editor?.surface === 'manuscript' ? (
                 !reviewEditing && manuscriptForm
               ) : options.operation === 'revise' ? (
@@ -1628,7 +1715,8 @@ export default function App() {
                   <p className="hint">{selection ? (selection[1] - selection[0]) + ' characters selected' : 'No passage selected'}</p>
                 </>
               ) : locked || busy ? (
-                <MarkdownProse text={chapter.manuscript.body} empty="The manuscript is empty." />
+                <MarkdownProse chapterTitle={editor ? undefined : chapterTitle}
+                  text={chapter.manuscript.body} empty="The manuscript is empty." />
               ) : (
                 <div className="manuscript-edit-surface" role="group" tabIndex={0}
                   aria-label="Manuscript. Press Enter to edit."
@@ -1642,7 +1730,8 @@ export default function App() {
                     event.preventDefault();
                     startChapterEdit('manuscript');
                   }}>
-                  <MarkdownProse trackOffsets text={chapter.manuscript.body.replace(/\r\n?/g, '\n')} empty="Click to start writing." />
+                  <MarkdownProse trackOffsets chapterTitle={editor ? undefined : chapterTitle}
+                    text={chapter.manuscript.body.replace(/\r\n?/g, '\n')} empty="Click to start writing." />
                 </div>
               )}
             </>}
