@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
+import type { Element as MarkdownElement, Root } from 'hast';
 import novelaLogo from './assets/novela-logo.svg';
 import { BibleEditor, categoryLabel, matchesBible } from './StoryBible';
 import { EditorialReview, ManualFindingPanel, type ManualFinding } from './EditorialReview';
@@ -39,21 +40,74 @@ type Draft = {
 
 type DocumentView = 'Manuscript' | 'Candidate' | 'Compare' | 'Record' | 'Review';
 
-type ManuscriptEditor = { body: string; context: string; title: string; canon: string };
+type ManuscriptEditor = { body: string; context: string; title: string; canon: string; surface: 'title' | 'manuscript' };
 
-function MarkdownProse({ text, empty }: { text?: string; empty: string }) {
+function LockIcon({ locked }: { locked: boolean }) {
+  return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+    strokeLinecap="round" strokeLinejoin="round">
+    <rect x="5" y="10" width="14" height="11" rx="2" />
+    <path d={locked ? 'M8 10V7a4 4 0 0 1 8 0v3' : 'M8 10V7a4 4 0 0 1 7.7-1.5'} />
+    <path d="M12 14v3" />
+  </svg>;
+}
+
+function CopyIcon() {
+  return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+    strokeLinecap="round" strokeLinejoin="round">
+    <rect x="8" y="8" width="12" height="12" rx="2" />
+    <path d="M4 15V6a2 2 0 0 1 2-2h9" />
+  </svg>;
+}
+
+function markManuscriptOffsets() {
+  return (root: Root) => {
+    function mark(node: Root | MarkdownElement) {
+      for (const child of node.children) {
+        if (child.type !== 'element') continue;
+        if (child.position?.start.offset !== undefined && child.position.end.offset !== undefined) {
+          child.properties.dataSourceStart = child.position.start.offset;
+          child.properties.dataSourceEnd = child.position.end.offset;
+        }
+        mark(child);
+      }
+    }
+    mark(root);
+  };
+}
+
+function manuscriptClickOffset(body: string, x: number, y: number): number {
+  const caret = document.caretPositionFromPoint?.(x, y);
+  const range = caret ? null : document.caretRangeFromPoint?.(x, y);
+  const node = caret?.offsetNode ?? range?.startContainer;
+  const source = node?.parentElement?.closest<HTMLElement>('[data-source-start]');
+  if (!source) return 0;
+
+  const start = Number(source.dataset.sourceStart);
+  const fragment = body.slice(start, Number(source.dataset.sourceEnd));
+  const clickedText = node?.nodeType === Node.TEXT_NODE ? node.textContent : null;
+  if (!clickedText) return start;
+
+  const match = fragment.indexOf(clickedText);
+  return match >= 0 && fragment.indexOf(clickedText, match + 1) < 0
+    ? start + match + (caret?.offset ?? range?.startOffset ?? 0)
+    : start;
+}
+
+function MarkdownProse({ text, empty, trackOffsets = false }: { text?: string; empty: string; trackOffsets?: boolean }) {
   return (
     <div className="prose markdown-prose">
       {text
-        ? <Markdown skipHtml components={{ img: ({ alt }) => <span>{alt}</span> }}>{text}</Markdown>
+        ? <Markdown skipHtml rehypePlugins={trackOffsets ? [markManuscriptOffsets] : undefined}
+            components={{ img: ({ alt }) => <span>{alt}</span> }}>{text}</Markdown>
         : <p>{empty}</p>}
     </div>
   );
 }
 
-function editorValues(chapter: Chapter): ManuscriptEditor {
+function editorValues(chapter: Chapter, surface: ManuscriptEditor['surface'] = 'manuscript'): ManuscriptEditor {
   const context = chapter.manuscript.metadata.context;
   return {
+    surface,
     title: String(chapter.manuscript.metadata.title ?? ''),
     canon: String(chapter.manuscript.metadata.canon_status ?? 'canonical'),
     body: chapter.manuscript.body.replace(/\r\n?/g, '\n'),
@@ -226,7 +280,6 @@ export default function App() {
   const [record, setRecord] = useState<ChapterRecord | null>(null);
   const [reviewSource, setReviewSource] = useState<string | null>(null);
   const [manualFinding, setManualFinding] = useState<ManualFinding | null>(null);
-  const [continuityMode, setContinuityMode] = useState<'browse' | 'mark' | null>(null);
   const [continuityChoices, setContinuityChoices] = useState<ContinuityChoice[]>([]);
   const [continuityProposal, setContinuityProposal] = useState<ContinuityProposal | null>(null);
   const [proposeContinuity, setProposeContinuity] = useState(false);
@@ -344,7 +397,6 @@ export default function App() {
   async function loadChapter(id: string, workspaceId: string) {
     resetChapter();
     setChapterId(id);
-    setContinuityMode(null);
     setContinuityChoices([]);
     setContinuityProposal(null);
     const [loaded] = await Promise.all([
@@ -713,7 +765,25 @@ export default function App() {
     });
   }
 
-  function submitEdit(afterSave?: 'mark' | 'review') {
+  function startChapterEdit(surface: ManuscriptEditor['surface'], offset = 0) {
+    if (!chapter || locked || busy) return;
+    if (surface === 'manuscript') {
+      setContextSearch('');
+      pendingManuscriptSelection.current = [offset, offset];
+    }
+    setEditor(current => current ? { ...current, surface } : editorValues(chapter, surface));
+    setPreview(null);
+    setNotice('');
+    setError('');
+  }
+
+  function cancelChapterEdit() {
+    setEditor(null);
+    setError('');
+    if (manualFinding) backToFinding();
+  }
+
+  function submitEdit(afterSave?: 'review') {
     if (!chapter || !project || !editor || !editorBase || !hasEdits) return;
     const edit: ChapterEdit = { sha256: chapter.manuscript.sha256 };
     if (editor.title !== editorBase.title) edit.title = editor.title;
@@ -738,11 +808,9 @@ export default function App() {
       setAccepted(false);
       if (manualFinding) {
         setReviewSource(null);
-        if (afterSave === 'mark') setContinuityMode('mark');
-        else backToFinding();
+        backToFinding();
         setNotice('Chapter saved.');
       } else {
-        if (afterSave === 'mark') setContinuityMode('mark');
         if (afterSave === 'review') openReview(null);
         setNotice('Chapter saved. Preview a new request to review the saved context.');
       }
@@ -860,7 +928,7 @@ export default function App() {
     }
     setManualFinding(finding);
     setView('Manuscript');
-    if (!editor) setEditor(saved);
+    setEditor(current => current ? { ...current, surface: 'manuscript' } : saved);
   }
 
   function openChapterRecord() {
@@ -868,6 +936,7 @@ export default function App() {
     void perform('Opening chapter record…', async () => {
       setRecord(await api<ChapterRecord>(recordRoute, undefined, project.workspace_id));
       setRecordPreview(null);
+      setContinuityProposal(null);
       setBibleEntry(null);
       setFile(null);
       setView('Record');
@@ -879,6 +948,7 @@ export default function App() {
     void perform('Preparing summary preview…', async () => {
       setPreview(null);
       setRecordPreview(null);
+      setContinuityProposal(null);
       setRecordPreview(await api<Preview>(recordRoute + '/preview', {
         model: options.model.trim(), source_body_sha256: chapter.source_body_sha256,
         regenerate: !!record?.summary && !record.stale,
@@ -1046,7 +1116,20 @@ export default function App() {
     });
   }
 
+  function restoreCandidate(candidate: Draft) {
+    if (!project) return;
+    void perform('Restoring candidate?', async () => {
+      const result = await api<Result>('/generations/' + encodeURIComponent(candidate.runId) + '/restore', {}, project.workspace_id);
+      setDraft({ ...candidate, result });
+      setNotice('Candidate restored for review.');
+      await loadRuns(chapterId, project.workspace_id);
+    });
+  }
+
   const title = chapter?.manuscript.metadata.title ?? project?.chapters.find(item => item.id === chapterId)?.title;
+  const chapterTitle = typeof title === 'string' ? title : 'Choose a chapter';
+  const lockAction = locked ? 'Unlock chapter' : 'Lock chapter';
+  const manuscriptToCopy = editor?.surface === 'manuscript' ? editor.body : chapter?.manuscript.body ?? '';
   const chapterPosition = project?.chapters.findIndex(item => item.id === chapterId) ?? -1;
   const context = chapter?.manuscript.metadata.context;
   const defaultContext = new Set<string>(Array.isArray(context) ? context : []);
@@ -1071,7 +1154,8 @@ export default function App() {
     return () => { current = false; window.clearTimeout(timer); };
   }, [chapter, chapterId, workspaceId, options.instruction, summarySelection, files]);
 
-  const canAccept = draft?.result?.status === 'completed' && wordCount > 0 && !locked && !accepted && !draft?.result?.rejected_at && !!chapter;
+  const hasCompletedCandidate = draft?.result?.status === 'completed' && !!draft.text.trim() && !accepted;
+  const canAccept = hasCompletedCandidate && !locked && !draft?.result?.rejected_at && !!chapter;
   const views: DocumentView[] = ['Manuscript', 'Candidate', 'Compare'];
   const outlineInstruction = legacyOutlineInstruction(chapter?.outline);
   const bibleEntries = files.flatMap(file => file.bible ? [file.bible] : [])
@@ -1280,7 +1364,36 @@ export default function App() {
               </section>
             ) : <>
             <div className="chapter-heading">
-              <h1>{typeof title === 'string' ? title : 'Choose a chapter'}</h1>
+              {view === 'Manuscript' && editor ? (
+                <>
+                  <h1 className="chapter-title-editing">
+                    <input id="chapter-title" className="chapter-title-input" aria-label="Chapter title"
+                      form={editor.surface === 'title' ? 'chapter-title-form' : 'manuscript-form'}
+                      required maxLength={240} autoFocus={editor.surface === 'title'} disabled={!!busy}
+                      value={editor.title} onChange={event => setEditor({ ...editor, title: event.target.value })}
+                      onFocus={event => { if (editor.surface === 'title') event.currentTarget.select(); }}
+                      onKeyDown={event => {
+                        if (editor.surface !== 'title' || event.nativeEvent.isComposing) return;
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          if (hasEdits && editor.title.trim()) event.currentTarget.form?.requestSubmit();
+                        }
+                        if (event.key === 'Escape') cancelChapterEdit();
+                      }} />
+                  </h1>
+                  {editor.surface === 'title' && <form id="chapter-title-form" className="actions"
+                    onSubmit={event => { event.preventDefault(); submitEdit(); }}>
+                    <button className="primary" type="submit" disabled={!!busy || !editor.title.trim() || !hasEdits}>Save title</button>
+                    <button type="button" disabled={!!busy} onClick={cancelChapterEdit}>Cancel</button>
+                  </form>}
+                </>
+              ) : (
+                <h1>{view === 'Manuscript' && chapter && !locked
+                  ? <button type="button" className="chapter-title-button" title="Edit chapter title"
+                      aria-label={'Edit chapter title: ' + chapterTitle} disabled={!!busy}
+                      onClick={() => startChapterEdit('title')}>{chapterTitle}</button>
+                  : chapterTitle}</h1>
+              )}
               {locked && <span className="locked">Locked</span>}
             </div>
             {project.context_review_chapters.includes(chapterId) && (
@@ -1302,150 +1415,151 @@ export default function App() {
             {view === 'Record' && chapter && (
               <ChapterRecordView savedBody={chapter.manuscript.body} proposeContinuity={proposeContinuity}
                 onProposeContinuity={value => { setProposeContinuity(value); setRecordPreview(null); }}
-                onReviewProposal={proposal => { setContinuityProposal(proposal); setContinuityMode('mark'); setView('Manuscript'); }}
+                onReviewProposal={setContinuityProposal}
                 onDismissProposal={dismissContinuityProposal}
                 record={record} edit={recordEdit} preview={recordPreview} model={options.model}
                 busy={!!busy} canPrepare={!catalogLoading && chapter.word_count > 0} modelOffline={!!model?.offline}
                 proseWords={chapter.word_count} onModelChange={value => changeOption('model', value)}
                 onPrepare={previewChapterRecord} onApprove={() => recordPreview && generateChapterRecord(recordPreview)}
-                onBack={() => { setRecordPreview(null); setView('Manuscript'); }}
-                onEdit={value => { setRecordPreview(null); setRecordEdit(value); }}
+                onBack={() => { setRecordPreview(null); setContinuityProposal(null); setView('Manuscript'); }}
+                onEdit={value => { setRecordPreview(null); setContinuityProposal(null); setRecordEdit(value); }}
                 onSave={saveChapterRecord} onCancelEdit={() => setRecordEdit(null)} onUseSuggestion={useLoreSuggestion}
                 renderMarkdown={body => <MarkdownProse text={body} empty="No summary content." />}
                 renderPreview={value => <RequestPreview preview={value} bibleEntries={[]} />} />
             )}
-            {view === 'Record' && stream.current && <button className="stop" type="button" disabled={stopping.current}
-              onClick={() => void stop()}>Stop summary generation</button>}
-
-            {view === 'Manuscript' && (editor ? (
-              <form className={manualFinding ? 'chapter-editor manual-finding-layout' : 'chapter-editor'}
-                onSubmit={event => { event.preventDefault(); submitEdit(); }}>
-                {manualFinding && <ManualFindingPanel item={manualFinding.item} busy={!!busy} onBack={backToFinding} />}
-                <fieldset disabled={!!busy}>
-                  <label htmlFor="chapter-title">Chapter title</label>
-                  <input id="chapter-title" required maxLength={240} value={editor.title}
-                    onChange={event => setEditor({ ...editor, title: event.target.value })} />
-                  <label htmlFor="chapter-canon">Canon status</label>
-                  <select id="chapter-canon" value={editor.canon} onChange={event => setEditor({ ...editor, canon: event.target.value })}>
-                    <option value="canonical">Canonical</option><option value="noncanonical">Noncanonical</option>
-                  </select>
-                  <label htmlFor="manuscript-edit">Manuscript Markdown</label>
-                  <textarea ref={manuscriptInput} id="manuscript-edit" rows={15} value={editor.body}
-                    onChange={event => setEditor({ ...editor, body: event.target.value })} />
-                  <h3>Choose chapter context</h3>
-                  {bibleEntries.length > 0 && <>
-                    <label htmlFor="context-search">Search Story Bible context</label>
-                    <input id="context-search" type="search" value={contextSearch}
-                      onChange={event => setContextSearch(event.target.value)} />
-                    {contextSearch && !bibleEntries.some(entry => matchesBible(entry, contextSearch)) &&
-                      <p className="hint">No matching Story Bible entries.</p>}
-                  </>}
-                  <FileGroups entries={files.filter(entry => entry.bible
-                    ? matchesBible(entry.bible, contextSearch)
-                    : !entry.issue || editor.context.split('\n').includes(entry.path))}
-                    render={entry => {
-                      const selected = editor.context.split('\n').filter(Boolean);
-                      const checked = selected.includes(entry.path);
-                      return <>
-                        <label className="context-choice">
-                          <input type="checkbox" checked={checked} disabled={!!entry.issue && !checked}
-                            onChange={() => setEditor({ ...editor,
-                            context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
-                          })} />
-                          {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : contextTitle(entry, entry.path)}
-                        </label>
-                        {entry.summary?.estimated_tokens != null && <small className="hint">≈ {entry.summary.estimated_tokens.toLocaleString()} tokens</small>}
-                        {entry.issue && <small className="hint">{entry.issue}</small>}
-                        {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
-                      </>;
-                    }} />
-                  <details className="optional">
-                    <summary>Selected paths and order</summary>
-                    <label htmlFor="context-edit">One workspace-relative path per line</label>
-                    <textarea id="context-edit" rows={6} spellCheck={false} value={editor.context}
-                      onChange={event => setEditor({ ...editor, context: event.target.value })} />
-                  </details>
-                  <div className="actions">
-                    <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
-                    <button type="button" onClick={() => {
-                      if (hasEdits) {
-                        if (window.confirm('Save the chapter edits before marking an important detail?')) submitEdit('mark');
-                      } else { setEditor(null); setContinuityMode('mark'); }
-                    }}>Mark as important</button>
-                    <button type="button" disabled={!editor.body} aria-label="Copy all manuscript text" onClick={() => void copyAll(editor.body, 'Manuscript')}>
-                      Copy all
-                    </button>
-                    {!manualFinding && <button type="button" onClick={() => {
-                      if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
-                    }}>Review saved chapter</button>}
-                    {!manualFinding && hasEdits && <button type="button" onClick={() => submitEdit('review')}>Save edits and review chapter</button>}
-                    <button type="button" onClick={() => {
-                      setEditor(null);
-                      setError('');
-                      if (manualFinding) backToFinding();
-                    }}>
-                      {hasEdits ? 'Discard edits' : 'Cancel editing'}
-                    </button>
-                  </div>
-                </fieldset>
-              </form>
-            ) : (
-              <>
-                {chapter && <div className="actions manuscript-actions">
-                  {!locked && <button disabled={!!busy} onClick={() => {
-                    setContextSearch('');
-                    setEditor(editorValues(chapter));
-                    setPreview(null);
-                    setNotice('');
-                    setError('');
-                  }}>Edit chapter</button>}
-                  <button disabled={!!busy} onClick={toggleLock}>{locked ? 'Unlock chapter' : 'Lock chapter'}</button>
-                  <button type="button" disabled={!!busy || !chapter.word_count} onClick={() => openReview(null)}>Review chapter</button>
-                  {manualFinding && <button type="button" disabled={!!busy} onClick={backToFinding}>Back to finding</button>}
-                  <button type="button" disabled={!!busy} onClick={openChapterRecord}>Finish chapter</button>
-                  <button type="button" disabled={!!busy} onClick={() => {
-                    setContinuityProposal(null); setContinuityMode(mode => mode === 'mark' ? null : 'mark');
-                  }}>Mark as important</button>
-                  <button type="button" disabled={!!busy} onClick={() => {
-                    setContinuityProposal(null); setContinuityMode(mode => mode === 'browse' ? null : 'browse');
-                  }}>Continuity{continuityChoices.length ? ' (' + continuityChoices.length + ')' : ''}</button>
-                  <button disabled={!chapter.manuscript.body}
-                    aria-label="Copy all manuscript text"
-                    onClick={() => void copyAll(chapter.manuscript.body, 'Manuscript')}>Copy all</button>
-                  <button className="delete-chapter" type="button" disabled={!!busy || locked || project.chapters.length === 1}
-                    title={locked ? 'Unlock this chapter first' : project.chapters.length === 1 ? 'Add another chapter first' : undefined}
-                    onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter</button>
-                </div>}
-                {options.operation === 'revise' && chapter ? (
-                  <>
-                    <label htmlFor="passage">Select the passage to revise</label>
-                    <textarea id="passage" rows={15} readOnly value={chapter.manuscript.body.replace(/\r\n?/g, '\n')}
-                      onSelect={event => {
-                        const { value, selectionStart, selectionEnd } = event.currentTarget;
-                        if (selectionStart === selectionEnd) return;
-                        const next: [number, number] = [Array.from(value.slice(0, selectionStart)).length,
-                          Array.from(value.slice(0, selectionEnd)).length];
-                        if (next[0] === selection?.[0] && next[1] === selection?.[1]) return;
-                        setSelection(next);
-                        setPreview(null);
-                      }} />
-                    <p className="hint">{selection ? (selection[1] - selection[0]) + ' characters selected' : 'No passage selected'}</p>
-                  </>
-                ) : <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." />}
-              </>
-            ))}
-            {view === 'Manuscript' && chapter && !editor && continuityMode && <Continuity
-              key={chapterId + continuityMode + (continuityProposal?.index ?? '')} chapter={chapter} chapterId={chapterId}
+            {view === 'Record' && chapter && continuityProposal && <Continuity
+              key={continuityProposal.index} chapter={chapter} chapterId={chapterId}
               workspace={project.workspace_id} instruction={options.instruction}
               titles={project.chapters.map(item => [item.id, item.title])}
               summaries={selectedContext.filter(path => path.endsWith('/summary.md'))}
               choices={continuityChoices} onChoices={choices => { setContinuityChoices(choices); setPreview(null); }}
               onOpen={id => { if (id !== chapterId) void perform('Opening source chapter…', () => loadChapter(id, project.workspace_id)); }}
-              disabled={!!busy} marking={continuityMode === 'mark'} proposal={continuityProposal}
+              disabled={!!busy} proposal={continuityProposal}
+              onCancelProposal={() => setContinuityProposal(null)}
               onSavedProposal={() => {
-                if (continuityProposal) dismissContinuityProposal(continuityProposal);
+                dismissContinuityProposal(continuityProposal);
                 setContinuityProposal(null);
               }} />}
+            {view === 'Record' && stream.current && <button className="stop" type="button" disabled={stopping.current}
+              onClick={() => void stop()}>Stop summary generation</button>}
+
+            {view === 'Manuscript' && chapter && <>
+              <div className="actions manuscript-actions">
+                <button type="button" className="icon-button" aria-label={lockAction} title={lockAction}
+                  disabled={!!busy || !!editor} onClick={toggleLock}><LockIcon locked={locked} /></button>
+                <button type="button" disabled={!!busy || !chapter.word_count || (!!editor && !!manualFinding)}
+                  onClick={() => {
+                    if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
+                  }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
+                {manualFinding && !editor && <button type="button" disabled={!!busy} onClick={backToFinding}>Back to finding</button>}
+                <button type="button" disabled={!!busy || !!editor} onClick={openChapterRecord}>Finish chapter</button>
+                <button type="button" className="icon-button" disabled={!manuscriptToCopy} aria-label="Copy all manuscript text"
+                  title="Copy all manuscript text" onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}><CopyIcon /></button>
+                <button className="delete-chapter" type="button" disabled={!!busy || !!editor || locked || project.chapters.length === 1}
+                  title={locked ? 'Unlock this chapter first' : project.chapters.length === 1 ? 'Add another chapter first' : undefined}
+                  onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter</button>
+              </div>
+              {editor?.surface === 'manuscript' ? (
+                <form id="manuscript-form" className={manualFinding ? 'chapter-editor manual-finding-layout' : 'chapter-editor'}
+                  onSubmit={event => { event.preventDefault(); submitEdit(); }}>
+                  {manualFinding && <ManualFindingPanel item={manualFinding.item} busy={!!busy} onBack={backToFinding} />}
+                  <fieldset disabled={!!busy}>
+                    <textarea ref={manuscriptInput} className="manuscript-edit" aria-label="Manuscript Markdown" rows={15} value={editor.body}
+                      onChange={event => setEditor({ ...editor, body: event.target.value })} />
+                    <div className="actions">
+                      <button className="primary" type="submit" disabled={!hasEdits}>Save chapter</button>
+                      {!manualFinding && hasEdits && <button type="button" onClick={() => submitEdit('review')}>Save edits and review chapter</button>}
+                      <button type="button" onClick={cancelChapterEdit}>
+                        {hasEdits ? 'Discard edits' : 'Cancel editing'}
+                      </button>
+                    </div>
+                    <details className="optional manuscript-details">
+                      <summary>Chapter details</summary>
+                        <label htmlFor="chapter-canon">Canon status</label>
+                        <select id="chapter-canon" value={editor.canon} onChange={event => setEditor({ ...editor, canon: event.target.value })}>
+                          <option value="canonical">Canonical</option><option value="noncanonical">Noncanonical</option>
+                        </select>
+                        <h3>Choose chapter context</h3>
+                        {bibleEntries.length > 0 && <>
+                          <label htmlFor="context-search">Search Story Bible context</label>
+                          <input id="context-search" type="search" value={contextSearch}
+                            onChange={event => setContextSearch(event.target.value)} />
+                          {contextSearch && !bibleEntries.some(entry => matchesBible(entry, contextSearch)) &&
+                            <p className="hint">No matching Story Bible entries.</p>}
+                        </>}
+                        <FileGroups entries={files.filter(entry => entry.bible
+                          ? matchesBible(entry.bible, contextSearch)
+                          : !entry.issue || editor.context.split('\n').includes(entry.path))}
+                          render={entry => {
+                            const selected = editor.context.split('\n').filter(Boolean);
+                            const checked = selected.includes(entry.path);
+                            return <>
+                              <label className="context-choice">
+                                <input type="checkbox" checked={checked} disabled={!!entry.issue && !checked}
+                                  onChange={() => setEditor({ ...editor,
+                                  context: (checked ? selected.filter(path => path !== entry.path) : [...selected, entry.path]).join('\n'),
+                                })} />
+                                {entry.bible ? entry.bible.title + ' · ' + categoryLabel(entry.bible.category) : contextTitle(entry, entry.path)}
+                              </label>
+                              {entry.summary?.estimated_tokens != null && <small className="hint">≈ {entry.summary.estimated_tokens.toLocaleString()} tokens</small>}
+                              {entry.issue && <small className="hint">{entry.issue}</small>}
+                              {entry.warnings.map(warning => <small className="hint" key={warning}>{warning}</small>)}
+                            </>;
+                          }} />
+                        <details className="optional">
+                          <summary>Selected paths and order</summary>
+                          <label htmlFor="context-edit">One workspace-relative path per line</label>
+                          <textarea id="context-edit" rows={6} spellCheck={false} value={editor.context}
+                            onChange={event => setEditor({ ...editor, context: event.target.value })} />
+                        </details>
+                    </details>
+                  </fieldset>
+                </form>
+              ) : options.operation === 'revise' ? (
+                <>
+                  <label htmlFor="passage">Select the passage to revise</label>
+                  <textarea id="passage" rows={15} readOnly value={chapter.manuscript.body.replace(/\r\n?/g, '\n')}
+                    onClick={event => {
+                      const { selectionStart, selectionEnd } = event.currentTarget;
+                      if (selectionStart === selectionEnd) startChapterEdit('manuscript', selectionStart);
+                    }}
+                    onKeyDown={event => {
+                      const { selectionStart, selectionEnd } = event.currentTarget;
+                      if (event.key === 'Enter' && selectionStart === selectionEnd && !locked && !busy) {
+                        event.preventDefault();
+                        startChapterEdit('manuscript', selectionStart);
+                      }
+                    }}
+                    onSelect={event => {
+                      const { value, selectionStart, selectionEnd } = event.currentTarget;
+                      if (selectionStart === selectionEnd) return;
+                      const next: [number, number] = [Array.from(value.slice(0, selectionStart)).length,
+                        Array.from(value.slice(0, selectionEnd)).length];
+                      if (next[0] === selection?.[0] && next[1] === selection?.[1]) return;
+                      setSelection(next);
+                      setPreview(null);
+                    }} />
+                  <p className="hint">{selection ? (selection[1] - selection[0]) + ' characters selected' : 'No passage selected'}</p>
+                </>
+              ) : locked || busy ? (
+                <MarkdownProse text={chapter.manuscript.body} empty="The manuscript is empty." />
+              ) : (
+                <div className="manuscript-edit-surface" role="group" tabIndex={0}
+                  aria-label="Manuscript. Press Enter to edit."
+                  onClick={event => {
+                    if ((event.target instanceof Element && event.target.closest('a')) || window.getSelection()?.isCollapsed === false) return;
+                    const body = chapter.manuscript.body.replace(/\r\n?/g, '\n');
+                    startChapterEdit('manuscript', manuscriptClickOffset(body, event.clientX, event.clientY));
+                  }}
+                  onKeyDown={event => {
+                    if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+                    event.preventDefault();
+                    startChapterEdit('manuscript');
+                  }}>
+                  <MarkdownProse trackOffsets text={chapter.manuscript.body.replace(/\r\n?/g, '\n')} empty="Click to start writing." />
+                </div>
+              )}
+            </>}
             {view === 'Manuscript' && chapter && project.paragraph_rhythm.enabled && (
               <ParagraphCheck key={chapterId + JSON.stringify(project.paragraph_rhythm)}
                 body={editor?.body ?? chapter.manuscript.body} preference={project.paragraph_rhythm}
@@ -1472,8 +1586,9 @@ export default function App() {
             {view === 'Compare' && (
               <div className="comparison">
                 <section><h3>Manuscript</h3>
-                  <button disabled={!chapter?.manuscript.body} aria-label="Copy all manuscript text"
-                    onClick={() => { if (chapter) void copyAll(chapter.manuscript.body, 'Manuscript'); }}>Copy all</button>
+                  <button type="button" className="icon-button" disabled={!chapter?.manuscript.body}
+                    aria-label="Copy all manuscript text" title="Copy all manuscript text"
+                    onClick={() => { if (chapter) void copyAll(chapter.manuscript.body, 'Manuscript'); }}><CopyIcon /></button>
                   <MarkdownProse text={chapter?.manuscript.body} empty="The manuscript is empty." /></section>
                 <section><h3>Candidate</h3>{stream.current
                   ? <pre className="prose">{draft?.text || 'The candidate is empty.'}</pre>
@@ -1489,12 +1604,15 @@ export default function App() {
                   workspaceId={project.workspace_id} disabled={!!busy} candidate />}
                 <p className="hint">{wordCount.toLocaleString()} words{draft.targetWords ? ' · target ' + draft.targetWords.toLocaleString() : ''} · counted as whitespace-separated groups</p>
                 <div className="actions">
-                  <button disabled={!draft.text} aria-label="Copy all candidate text"
-                    onClick={() => void copyAll(draft.text, 'Candidate')}>Copy all</button>
+                  <button type="button" className="icon-button" disabled={!draft.text}
+                    aria-label="Copy all candidate text" title="Copy all candidate text"
+                    onClick={() => void copyAll(draft.text, 'Candidate')}><CopyIcon /></button>
                   <button disabled={!!busy} onClick={() => void perform('Reading saved candidate…',
                     () => readCandidate(draft.runId, draft.targetWords))}>Reload candidate</button>
                   {draft.result?.status === 'completed' && !draft.result.rejected_at &&
                     <button disabled={!!busy} onClick={() => openReview(draft.runId)}>Review chapter</button>}
+                  {hasCompletedCandidate && draft.result?.rejected_at &&
+                    <button disabled={!!busy} onClick={() => restoreCandidate(draft)}>Restore candidate</button>}
                   <button className="primary" disabled={!!busy || !canAccept}
                     onClick={() => accept(draft)}>{accepted ? 'Accepted' : 'Accept into manuscript'}</button>
                   {draft.result && !accepted && !draft.result.rejected_at && draft.result.status !== 'running' &&

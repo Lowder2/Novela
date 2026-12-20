@@ -173,6 +173,8 @@ def merge_candidate(body: str, candidate: str, request: dict) -> str:
     if operation == "draft":
         return candidate
     if operation == "continue":
+        if not body:
+            return candidate
         separator = "" if body.endswith(newline * 2) else newline if body.endswith(newline) else newline * 2
         return body + separator + candidate
     selection = request.get("selection")
@@ -577,8 +579,21 @@ class DraftGeneration:
                 _write_result(directory, result)
             return result
 
+    def restore(self, run_id: str) -> dict:
+        with _exclusive_generation():
+            directory = self._run_directory(run_id)
+            review = self.read_candidate(run_id)
+            result = review["result"]
+            backup = directory / "previous.md"
+            if (result["status"] != "completed" or not review["candidate"].strip()
+                    or result.get("accepted_at") or backup.exists() or backup.is_symlink()):
+                raise GenerationError("Only a completed, unaccepted candidate with draft text can be restored.")
+            if result.pop("rejected_at", None) is not None:
+                _write_result(directory, result)
+            return result
+
     def accept(self, run_id: str) -> dict:
-        """Replace the approved chapter body while preserving its exact front matter."""
+        """Apply the candidate to its target while preserving the current front matter."""
         with _exclusive_generation():
             directory = self._run_directory(run_id)
             review = self.read_candidate(run_id)
@@ -599,12 +614,17 @@ class DraftGeneration:
                         raise GenerationError("An editorial revision source changed. Preview a fresh replacement.")
             if workspace.project.sha256 != request["source_hashes"].get(workspace.project.path):
                 raise GenerationError("Project metadata changed since the preview. Generate a fresh candidate.")
+            if result.get("accepted_at"):
+                raise GenerationError("This candidate has already been accepted.")
             chapter = workspace.chapters.get(chapter_id)
             if chapter is None:
                 raise GenerationError("The target chapter is no longer in this workspace.")
             if chapter.metadata["status"].strip().casefold() == "locked":
                 raise GenerationError("The target chapter is locked.")
-            if chapter.sha256 != request["source_hashes"].get(chapter.path):
+            base_hash = request["source_hashes"].get(chapter.path)
+            if base_hash is None:
+                raise GenerationError("The draft run is missing its manuscript source.")
+            if operation != "continue" and chapter.sha256 != base_hash:
                 raise GenerationError("The manuscript changed since the preview. Generate a fresh candidate.")
             try:
                 selected_excerpts(workspace, chapter_id, [

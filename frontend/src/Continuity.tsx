@@ -26,18 +26,18 @@ function fields(row: Row): Detail {
 }
 
 export function Continuity({ chapter, chapterId, workspace, instruction, summaries, choices, onChoices, onOpen,
-  disabled, marking, proposal, onSavedProposal, titles }: {
+  disabled, proposal, onCancelProposal, onSavedProposal, titles }: {
   chapter: Chapter; chapterId: string; workspace: string; instruction: string; summaries: string[];
   choices: ContinuityChoice[]; onChoices: (value: ContinuityChoice[]) => void; onOpen: (id: string) => void;
-  titles: [string, string][]; disabled: boolean; marking: boolean; proposal: ContinuityProposal | null; onSavedProposal: () => void;
+  titles: [string, string][]; disabled: boolean; proposal: ContinuityProposal; onCancelProposal: () => void; onSavedProposal: () => void;
 }) {
   const [archive, setArchive] = useState<Archive | null>(null);
   const [query, setQuery] = useState('');
   const [browse, setBrowse] = useState(false);
   const [openOnly, setOpenOnly] = useState(false);
-  const [edit, setEdit] = useState<Detail | null>(proposal ? {
+  const [edit, setEdit] = useState<Detail | null>({
     ...empty, kind: proposal.kind, evidence: proposal.evidence, description: proposal.description, subjects: proposal.subjects,
-  } : null);
+  });
   const [editingId, setEditingId] = useState<string>();
   const [span, setSpan] = useState<[number, number]>();
   const [quote, setQuote] = useState('');
@@ -73,7 +73,6 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
   }
 
   useEffect(() => {
-    if (!proposal) return;
     const at = body.indexOf(proposal.evidence);
     if (at >= 0 && body.indexOf(proposal.evidence, at + 1) < 0) {
       selectOffsets(at, at + proposal.evidence.length);
@@ -108,26 +107,24 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
     (!openOnly || row.status === 'open') && [row.title, row.evidence, row.kind, row.description, ...row.subjects]
       .join(' ').normalize('NFKC').toLowerCase().includes(query.normalize('NFKC').toLowerCase())) : archive?.suggestions;
   return <section className="continuity-panel chapter-editor">
-    <h2>Continuity</h2>
+    <h3>Review continuity detail</h3>
     {error && <p role="alert">{error}</p>}
     {archive?.issues.map(issue => <p className="notice" key={issue}>{issue}</p>)}
-    {(marking || edit) && <fieldset disabled={active}>
+    {edit && <fieldset disabled={active}>
       <label htmlFor="continuity-source">Select the exact passage in the saved manuscript</label>
       <textarea id="continuity-source" ref={source} rows={7} readOnly value={normalized} onSelect={readSelection} />
-      {!edit ? <button disabled={!quote.trim() || !archive} onClick={() => setEdit({ ...empty, evidence: quote })}>
-        Mark as important
-      </button> : <form onSubmit={event => {
+      <form onSubmit={event => {
         event.preventDefault();
         if (!span) return;
         void update(async () => {
           await put(route, { id: editingId, sha256: archive?.file_hashes[chapterId] ?? null, source_body_sha256: chapter.source_body_sha256,
             selection: span, detail: { ...edit, evidence: quote } }, workspace);
-          if (proposal) onSavedProposal();
+          if (!editingId) onSavedProposal();
           setEdit(null); setEditingId(undefined);
         });
       }}>
         {quote && <blockquote>{quote}</blockquote>}
-        {proposal && !quote && <p>Select the correct occurrence of “{proposal.evidence}”.</p>}
+        {!editingId && !quote && <p>Select the correct occurrence of “{proposal.evidence}”.</p>}
         <label>Kind <select value={edit.kind} onChange={e => setEdit({ ...edit, kind: e.target.value })}>
           {kinds.map(kind => <option key={kind} value={kind}>{kind[0].toUpperCase() + kind.slice(1)}</option>)}</select></label>
         <label>Description <input maxLength={600} value={edit.description} onChange={e => setEdit({ ...edit, description: e.target.value })} /></label>
@@ -159,8 +156,8 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
           </select></label>
         </details>
         <div className="actions"><button type="submit" disabled={!quote.trim() || !archive}>Save detail</button>
-          <button type="button" onClick={() => { setEdit(null); setEditingId(undefined); }}>Cancel</button></div>
-      </form>}
+          <button type="button" onClick={onCancelProposal}>Cancel</button></div>
+      </form>
     </fieldset>}
     <div className="actions">
       <button disabled={active} onClick={() => setBrowse(!browse)}>{browse ? 'Show suggestions' : 'Browse archive'}</button>

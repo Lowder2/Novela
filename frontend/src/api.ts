@@ -230,6 +230,7 @@ export type ChapterRecord = {
   summary: { body: string; sha256: string; source_body_sha256: string } | null;
   stale: boolean;
   suggestions: LoreSuggestion[];
+  omitted_lore_suggestions?: number;
   suggestions_issue?: string;
 };
 export type BibleChanges = {

@@ -1222,6 +1222,16 @@ def create_app(
             except FileNotFoundError:
                 raise HTTPException(404, "Run not found.") from None
 
+    @app.post("/api/generations/{run_id}/restore")
+    def restore_generation(run_id: str, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            try:
+                return service.restore(run_id)
+            except FileNotFoundError:
+                raise HTTPException(404, "Run not found.") from None
+
     @app.get("/api/generations/{run_id}")
     def get_generation(run_id: str, request: Request):
         with guard:

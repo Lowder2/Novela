@@ -31,6 +31,7 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   renderPreview: (preview: Preview) => ReactNode;
 }) {
   const summary = record?.summary;
+  const omittedLore = record?.omitted_lore_suggestions ?? 0;
   return (
     <section className="chapter-editor chapter-record" aria-labelledby="chapter-record-title">
       <h2 id="chapter-record-title">Chapter record</h2>
@@ -63,6 +64,10 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
         </div>
         {summary && renderMarkdown(summary.body)}
         {record?.suggestions_issue && <p className="notice">{record.suggestions_issue}</p>}
+        {omittedLore > 0 && <p className="notice">
+          {omittedLore === 1 ? '1 lore suggestion was' : omittedLore + ' lore suggestions were'} skipped because the
+          evidence did not match the saved manuscript verbatim.
+        </p>}
         {!!record?.suggestions.length && (
           <section className="record-suggestions" aria-labelledby="lore-suggestions-title">
             <h3 id="lore-suggestions-title">Proposed lore</h3>
