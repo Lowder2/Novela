@@ -1,7 +1,7 @@
 import type { ContinuityProposal } from './Continuity';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { ChapterRecord, LoreSuggestion, Preview } from './api';
-import { categoryLabel } from './StoryBible';
+import type { BibleSummary, ChapterRecord, LoreFact, LoreSuggestion, Preview } from './api';
+import { categoryLabel, LoreEvidence } from './StoryBible';
 
 export type ChapterRecordActivity = 'preview' | 'starting' | 'generating' | 'stopping' | 'loading';
 
@@ -39,10 +39,63 @@ function ChapterRecordLoading({ activity, onStop }: { activity: ChapterRecordAct
   );
 }
 
+function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, onReviewDraft, onReviewEntry }: {
+  suggestion: LoreSuggestion;
+  excluded: number[];
+  busy: boolean;
+  stale: boolean;
+  onSelectFact: (index: number, selected: boolean) => void;
+  onReviewDraft: (suggestion: LoreSuggestion, selected: LoreFact[]) => void;
+  onReviewEntry: (entry: BibleSummary) => void;
+}) {
+  const { subject, category, facts, matches } = suggestion;
+  const selected = facts.filter((fact, index) => !fact.kind && !excluded.includes(index));
+  const selectableCount = facts.filter(fact => !fact.kind).length;
+  const status = suggestion.target_path ? 'Existing entry'
+    : facts.some(fact => fact.kind === 'ambiguous') ? 'Uncertain match'
+    : matches.length ? 'Possible update' : 'New entry';
+
+  return (
+    <details className="record-suggestion">
+      <summary>
+        <strong>{subject}</strong>
+        <span className="hint">{categoryLabel(category)} · {status}</span>
+        {facts.some(fact => fact.kind === 'conflict') && <span className="hint">Potential canon conflict</span>}
+      </summary>
+      <fieldset disabled={busy || stale || suggestion.review_stale} aria-label={'Facts about ' + subject}>
+        {facts.map(({ fact, kind }, index) => kind ? (
+          <p key={index}><strong>{kind === 'conflict' ? 'Potential canon conflict' : 'Uncertain identity'}</strong> · {fact}</p>
+        ) : (
+          <label className="context-choice" key={index}>
+            <input type="checkbox" checked={!excluded.includes(index)}
+              onChange={event => onSelectFact(index, event.target.checked)} />
+            <span>{fact}</span>
+          </label>
+        ))}
+      </fieldset>
+      <LoreEvidence facts={facts} />
+      {matches.length > 0 && <div className="actions">
+        {matches.map(match => <button type="button" key={match.path} disabled={busy}
+          title={match.path} onClick={() => onReviewEntry(match)}>
+          Review existing entry · {match.title} · {categoryLabel(match.category)}
+        </button>)}
+      </div>}
+      {suggestion.review_stale && <p className="notice">The Story Bible or timeline changed. Regenerate the record to review this suggestion.</p>}
+      {selectableCount > 0 && <div className="actions record-suggestion-actions">
+        <button type="button" disabled={busy || stale || suggestion.review_stale || selected.length === 0}
+          onClick={() => onReviewDraft(suggestion, selected)}>
+          {suggestion.target_path ? 'Review dated addition' : 'Review Story Bible draft'}
+        </button>
+        <span className="hint">{selected.length} of {selectableCount} selected</span>
+      </div>}
+    </details>
+  );
+}
+
 export function ChapterRecordView({ record, edit, preview, model, busy, canPrepare, modelOffline, proseWords,
-  savedBody, proposeContinuity, onProposeContinuity, onReviewProposal, onDismissProposal,
+  savedBody, proposeContinuity, onProposeContinuity, onReviewProposal, onDismissProposal, excludedLore, onSelectLoreFact,
   activity, error, notice, onStop, onModelChange, onPrepare, onApprove, onBack, onEdit, onSave,
-  onCancelEdit, onUseSuggestion, renderMarkdown, renderPreview }: {
+  onCancelEdit, onReviewDraft, onReviewEntry, renderMarkdown, renderPreview }: {
   savedBody: string;
   proposeContinuity: boolean;
   onProposeContinuity: (value: boolean) => void;
@@ -61,13 +114,16 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   proseWords: number;
   onStop: () => void;
   onModelChange: (value: string) => void;
-  onPrepare: () => void;
+  onPrepare: (excludedBiblePaths?: string[]) => void;
   onApprove: () => void;
   onBack: () => void;
   onEdit: (value: string) => void;
   onSave: () => void;
   onCancelEdit: () => void;
-  onUseSuggestion: (suggestion: LoreSuggestion) => void;
+  excludedLore: Record<string, number[]>;
+  onSelectLoreFact: (key: string, index: number, selected: boolean) => void;
+  onReviewDraft: (suggestion: LoreSuggestion, selected: LoreFact[]) => void;
+  onReviewEntry: (entry: BibleSummary) => void;
   renderMarkdown: (text: string) => ReactNode;
   renderPreview: (preview: Preview) => ReactNode;
 }) {
@@ -75,6 +131,13 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   const working = activity !== null;
   const summary = record?.summary;
   const omittedLore = record?.omitted_lore_suggestions ?? 0;
+  const knownLore = record?.known_lore_facts ?? 0;
+  const [bibleChoices, setBibleChoices] = useState<{ approvalId: string; excluded: string[] }>();
+  const comparisonSources = preview?.manifest.filter(source => source.can_compare) ?? [];
+  const previewExcluded = comparisonSources.filter(source => !source.comparison).map(source => source.path);
+  const excludedBiblePaths = bibleChoices?.approvalId === preview?.approval_id && bibleChoices
+    ? bibleChoices.excluded : previewExcluded;
+  const comparisonChanged = comparisonSources.some(source => !!source.comparison === excludedBiblePaths.includes(source.path));
 
   useEffect(() => {
     if (!working) heading.current?.focus();
@@ -115,35 +178,20 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
         {summary && renderMarkdown(summary.body)}
         {record?.suggestions_issue && <p className="notice">{record.suggestions_issue}</p>}
         {omittedLore > 0 && <p className="notice">
-          {omittedLore === 1 ? '1 lore suggestion was' : omittedLore + ' lore suggestions were'} skipped because the
-          evidence did not match the saved manuscript verbatim.
+          {omittedLore === 1 ? '1 suggested fact was' : omittedLore + ' suggested facts were'} omitted due to
+          invalid fields or quotations that did not match the saved manuscript verbatim.
         </p>}
-        {!!record?.suggestions.length && (
+        {record && summary && (
           <section className="record-suggestions" aria-labelledby="lore-suggestions-title">
-            <h3 id="lore-suggestions-title">Proposed lore</h3>
-            {record.suggestions.map((suggestion, index) => (
-              <details className="optional" key={index}>
-                <summary>{suggestion.subject} · {categoryLabel(suggestion.category)}</summary>
-                <p>{suggestion.fact}</p>
-                <blockquote>{suggestion.evidence}</blockquote>
-                {suggestion.matches.length > 0 && (
-                  <div className="notice">
-                    <p>Compare with existing entries</p>
-                    {suggestion.matches.map(match => (
-                      <details key={match.path}>
-                        <summary>{match.title} · {categoryLabel(match.category)} · {match.status ?? 'Untagged'}</summary>
-                        {match.contains_fact && <p className="hint">This entry already contains the proposed wording.</p>}
-                        <small>{match.path}</small>
-                        {match.body !== undefined ? renderMarkdown(match.body) : <p>Review this file in the Story Bible.</p>}
-                      </details>
-                    ))}
-                  </div>
-                )}
-                <button type="button" disabled={busy || record.stale} onClick={() => onUseSuggestion(suggestion)}>
-                  Use in new Story Bible draft
-                </button>
-              </details>
-            ))}
+            <h3 id="lore-suggestions-title">Story Bible suggestions</h3>
+            {knownLore > 0 && <p className="hint">{knownLore} already-known {knownLore === 1 ? 'fact omitted' : 'facts omitted'}.</p>}
+            {!record.suggestions.length && <p className="hint">No Story Bible suggestions for this record.</p>}
+            {record.suggestions.map(suggestion => {
+              const key = JSON.stringify([summary.sha256, suggestion.id]);
+              return <LoreSuggestionCard key={key} suggestion={suggestion} excluded={excludedLore[key] ?? []}
+                busy={busy} stale={record.stale} onSelectFact={(index, selected) => onSelectLoreFact(key, index, selected)}
+                onReviewDraft={onReviewDraft} onReviewEntry={onReviewEntry} />;
+            })}
           </section>
         )}
         {!!record?.continuity_proposals?.length && <section>
@@ -173,14 +221,26 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
                 </small>
               </span>
             </label>
-            <button type="button" disabled={busy || !canPrepare || !model.trim() || modelOffline} onClick={onPrepare}>
-              {summary ? 'Preview regeneration' : 'Generate summary and suggest lore'}
+            <button type="button" disabled={busy || !canPrepare || !model.trim() || modelOffline}
+              onClick={() => onPrepare(excludedBiblePaths)}>
+              {preview ? 'Update request preview' : summary ? 'Preview regeneration' : 'Generate chapter summary'}
             </button>
             {preview && <>
-              {renderPreview(preview)}
+              {comparisonSources.length > 0 && <details className="optional" open={preview.budget.status === 'exceeded' || undefined}>
+                <summary>Story Bible contents ({comparisonSources.length - excludedBiblePaths.length} selected)</summary>
+                <p className="hint">All entry identities stay in the request. Choose which eligible entries to compare in full.</p>
+                {comparisonSources.map(source => <label className="context-choice" key={source.path} title={source.path}>
+                  <input type="checkbox" checked={!excludedBiblePaths.includes(source.path)} disabled={busy}
+                    onChange={event => setBibleChoices({ approvalId: preview.approval_id,
+                      excluded: event.target.checked ? excludedBiblePaths.filter(path => path !== source.path)
+                        : [...excludedBiblePaths, source.path] })} />
+                  <span>{source.title ?? source.path}</span>
+                </label>)}
+              </details>}
+              {comparisonChanged ? <p className="notice">Update the request preview to apply your Story Bible choices.</p> : renderPreview(preview)}
               {preview.budget.estimated_cost_usd == null && <p className="hint">Estimated cost is unavailable for this model.</p>}
               <p className="hint">Approval sends this request to the provider and may incur a charge.</p>
-              <button type="button" className="primary" disabled={busy || modelOffline || preview.budget.status === 'exceeded'}
+              <button type="button" className="primary" disabled={busy || modelOffline || comparisonChanged || preview.budget.status === 'exceeded'}
                 onClick={onApprove}>Approve summary generation</button>
             </>}
           </div>

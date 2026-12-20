@@ -407,9 +407,26 @@ dd { margin: 0; font-weight: 600; }
 @keyframes record-spin { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) { .record-spinner { animation: none; } }
 .record-generation, .record-suggestions { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); }
-.record-generation > button, .record-suggestions details > button { margin-top: 0.65rem; }
-.record-suggestions details { overflow-wrap: anywhere; }
-.record-suggestions blockquote { margin: 0.6rem 0; padding-left: 0.75rem; border-left: 2px solid var(--line); }
+.record-generation > button { margin-top: 0.65rem; }
+.record-suggestion {
+  margin-top: 0.55rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.record-suggestion > summary .hint { margin-inline-start: 0.6rem; }
+.record-suggestion fieldset { margin-top: 0.65rem; }
+.record-suggestion .context-choice { margin: 0.4rem 0; }
+.record-suggestion-actions { align-items: center; }
+.lore-evidence { margin-block: 0.65rem; overflow-wrap: anywhere; }
+.lore-evidence dd { margin: 0; }
+.lore-evidence blockquote {
+  margin: 0.35rem 0 0.75rem;
+  padding-inline-start: 0.75rem;
+  border-inline-start: 2px solid var(--line);
+  white-space: pre-wrap;
+}
 .file-group { margin-block: 0.75rem; }
 .file-group ul { list-style: none; padding-inline-start: 0.75rem; }
 .file-group li { margin-block: 0.4rem; overflow-wrap: anywhere; }

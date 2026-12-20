@@ -20,7 +20,7 @@ import {
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type CompletionSettings, type LibraryDocument, type LibraryEntry,
   type BibleEntry, type BibleSummary, type BibleChanges, type BibleSeed, type NewBibleEntry, type CreateBibleResult,
-  type ChapterRecord, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary, type ParagraphRhythm,
+  type ChapterRecord, type LoreFact, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary, type ParagraphRhythm,
 } from './api';
 
 const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
@@ -344,7 +344,9 @@ function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntr
             return (
               <li key={source.path + ':' + index}>
                 {title ? <><span>{title}</span><small>{source.path}</small></> : <span>{source.path}</span>}
-                <small>{source.eligible && "Eligible · "}≈ {source.estimated_tokens.toLocaleString()} tokens</small>
+                <small>{source.comparison === true ? 'Identity and comparison text · '
+                  : source.comparison === false ? 'Identity only · ' : source.eligible ? 'Eligible · ' : ''}
+                ≈ {source.estimated_tokens.toLocaleString()} tokens</small>
               </li>
             );
           })}
@@ -411,6 +413,7 @@ export default function App() {
   const [bibleEntry, setBibleEntry] = useState<BibleEntry | null>(null);
   const [bibleSeed, setBibleSeed] = useState<BibleSeed>();
   const [record, setRecord] = useState<ChapterRecord | null>(null);
+  const [excludedLore, setExcludedLore] = useState<Record<string, number[]>>({});
   const [reviewMode, setReviewMode] = useState(false);
   const [reviewEditing, setReviewEditing] = useState(false);
   const reviewOrigin = useRef<{ position: number; focus: HTMLElement | null } | null>(null);
@@ -513,6 +516,7 @@ export default function App() {
     setBibleEntry(null);
     setBibleSeed(undefined);
     setRecord(null);
+    setExcludedLore({});
     setRecordEdit(null);
     setRecordPreview(null);
     setEditingBible(false);
@@ -1104,7 +1108,7 @@ export default function App() {
     });
   }
 
-  function previewChapterRecord() {
+  function previewChapterRecord(excludedBiblePaths: string[] = []) {
     if (!project || !chapter) return;
     void perform('Preparing summary preview…', async () => {
       setRecordActivity('preview');
@@ -1116,6 +1120,7 @@ export default function App() {
           model: options.model.trim(), source_body_sha256: chapter.source_body_sha256,
           regenerate: !!record?.summary && !record.stale,
           propose_continuity: proposeContinuity,
+          excluded_bible_paths: excludedBiblePaths,
         }, project.workspace_id));
       } finally {
         setRecordActivity(null);
@@ -1184,9 +1189,25 @@ export default function App() {
     });
   }
 
-  function useLoreSuggestion(suggestion: LoreSuggestion) {
+  function reviewLoreDraft(suggestion: LoreSuggestion, selected: LoreFact[]) {
+    if (!project || !record?.summary) return;
+    const updateTitle = suggestion.target_path ? suggestion.subject : undefined;
+    const chapterNumber = project.chapters.findIndex(item => item.id === chapterId) + 1;
     startBibleEntry({
-      category: suggestion.category, title: suggestion.subject, body: suggestion.fact, available_after: chapterId,
+      category: updateTitle ? 'lore' : suggestion.category,
+      title: updateTitle ? updateTitle.slice(0, 200) + ' — additions in chapter ' + chapterNumber : suggestion.subject,
+      available_after: chapterId,
+      body: selected.map(({ fact }) => '- ' + fact.replace(/\r?\n/g, '\n  ')).join('\n'),
+      sourceFacts: selected,
+      recordSuggestion: { chapter_id: chapterId, summary_sha256: record.summary.sha256, suggestion_id: suggestion.id },
+      updateTitle,
+    });
+  }
+
+  function selectLoreFact(key: string, index: number, selected: boolean) {
+    setExcludedLore(previous => {
+      const excluded = previous[key] ?? [];
+      return { ...previous, [key]: selected ? excluded.filter(item => item !== index) : [...excluded, index] };
     });
   }
 
@@ -1338,6 +1359,7 @@ export default function App() {
     ? [...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
     : [];
   const bibleAvailability = project?.chapters.find(item => item.id === bibleEntry?.available_after)?.title;
+  const bibleUpdateTarget = files.find(item => item.path === bibleEntry?.updates_entry)?.bible;
 
   const manuscriptForm = editor?.surface === 'manuscript' && project && (
     <form id="manuscript-form" className="chapter-editor"
@@ -1550,6 +1572,7 @@ export default function App() {
                   {bibleEntry.available_after ? ' · Available after ' + (bibleAvailability ?? bibleEntry.available_after) : ''}
                 </p>
                 {bibleEntry.aliases.length > 0 && <p className="hint">Aliases: {bibleEntry.aliases.join(', ')}</p>}
+                {bibleUpdateTarget && <p className="hint">Dated addition to {bibleUpdateTarget.title}</p>}
                 <div className="actions manuscript-actions">
                   <button disabled={!!busy} type="button" onClick={view === 'Record' ? openChapterRecord : () => setBibleEntry(null)}>
                     {view === 'Record' ? 'Back to chapter record' : 'Back to chapter'}
@@ -1681,7 +1704,9 @@ export default function App() {
                 onPrepare={previewChapterRecord} onApprove={() => recordPreview && generateChapterRecord(recordPreview)}
                 onBack={() => { setRecordPreview(null); setContinuityProposal(null); setView('Manuscript'); }}
                 onEdit={value => { setRecordPreview(null); setContinuityProposal(null); setRecordEdit(value); }}
-                onSave={saveChapterRecord} onCancelEdit={() => setRecordEdit(null)} onUseSuggestion={useLoreSuggestion}
+                onSave={saveChapterRecord} onCancelEdit={() => setRecordEdit(null)}
+                excludedLore={excludedLore} onSelectLoreFact={selectLoreFact}
+                onReviewDraft={reviewLoreDraft} onReviewEntry={openBible}
                 renderMarkdown={body => <MarkdownProse text={body} empty="No summary content." />}
                 renderPreview={value => <RequestPreview preview={value} bibleEntries={[]} />} />
             )}

@@ -75,7 +75,8 @@ export type Preview = {
   approval_id: string;
   provider_url: string;
   request_preview: Record<string, unknown>;
-  manifest: { path: string; estimated_tokens: number; title?: string; eligible?: boolean }[];
+  manifest: { path: string; estimated_tokens: number; title?: string; eligible?: boolean;
+    comparison?: boolean; can_compare?: boolean }[];
   warnings: string[];
   budget: {
     estimated_input_tokens: number;
@@ -212,18 +213,26 @@ export type BibleSummary = {
   status: string | null;
   available_after: string | null;
   structured: boolean;
+  updates_entry?: string;
 };
 export type BibleEntry = BibleSummary & {
   body: string;
   sha256: string;
   source?: import('./BibleImport').ImportOrigin | null;
 };
-export type LoreSuggestion = {
-  category: BibleCategory;
-  subject: string;
+export type LoreFact = {
   fact: string;
   evidence: string;
-  matches: (BibleSummary & { body?: string; contains_fact?: boolean })[];
+  kind?: 'ambiguous' | 'conflict';
+};
+export type LoreSuggestion = {
+  id: string;
+  category: BibleCategory;
+  subject: string;
+  facts: LoreFact[];
+  matches: BibleSummary[];
+  target_path?: string;
+  review_stale?: boolean;
 };
 export type ChapterRecord = {
   continuity_proposals?: import('./Continuity').ContinuityProposal[];
@@ -231,6 +240,7 @@ export type ChapterRecord = {
   stale: boolean;
   suggestions: LoreSuggestion[];
   omitted_lore_suggestions?: number;
+  known_lore_facts?: number;
   suggestions_issue?: string;
 };
 export type BibleChanges = {
@@ -243,11 +253,17 @@ export type BibleChanges = {
 export type NewBibleEntry = BibleChanges & {
   category: BibleCategory;
   title: string;
+  record_suggestion?: { chapter_id: string; summary_sha256: string; suggestion_id: string };
   body: string;
   confirmed_duplicates: string[];
 };
 export type CreateBibleResult = { entry: BibleEntry } | { matches: BibleSummary[] };
-export type BibleSeed = Required<Pick<NewBibleEntry, 'category' | 'title' | 'body' | 'available_after'>>;
+export type BibleSeed = Pick<NewBibleEntry, 'category' | 'title' | 'body'> & {
+  available_after: string;
+  sourceFacts: LoreFact[];
+  recordSuggestion: NonNullable<NewBibleEntry['record_suggestion']>;
+  updateTitle?: string;
+};
 
 export type ProfileChoice = { path: string; fields: string[]; outfit: string | null };
 export type ProfileContext = { fields: Record<string, string>; outfits: Record<string, string>; text: string; estimated_tokens: number };

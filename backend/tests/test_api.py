@@ -410,10 +410,11 @@ ANALYSIS = {
 }
 
 
-def _record_preview(port, workspace, *, regenerate=False):
+def _record_preview(port, workspace, *, regenerate=False, **options):
     chapter = Workspace(workspace).chapters[CHAPTER]
     return request(port, f"/api/chapters/{CHAPTER}/record/preview", {
         "model": MODEL, "source_body_sha256": sha256(chapter.body.encode()).hexdigest(), "regenerate": regenerate,
+        **options,
     }, headers={"X-Novela-Workspace": "1"})
 
 
@@ -434,7 +435,8 @@ def test_finish_saved_chapter_and_reuse_record_without_provider_call(api, worksp
     status, preview, _ = _record_preview(port, workspace)
     assert status == 200 and provider.requests == []
     assert preview["request_preview"]["messages"][1] == {"role": "user", "content": SAVED_PROSE}
-    assert len(preview["manifest"]) == 1
+    assert preview["manifest"][0]["path"] == f"chapters/{CHAPTER}/manuscript.md"
+    assert any(source.get("comparison") for source in preview["manifest"][1:])
     assert preview["request_preview"]["venice_parameters"]["include_venice_system_prompt"] is False
     provider.events = [TextDelta(json.dumps(ANALYSIS)), provider.events[-1]]
 
@@ -465,7 +467,7 @@ def test_finish_saved_chapter_and_reuse_record_without_provider_call(api, worksp
     assert record["stale"] is False
     assert "Mira believes Ivo escaped." in record["summary"]["body"]
     assert record["suggestions"][0]["matches"][0]["path"] == "bible/characters/mira.md"
-    assert record["suggestions"][0]["evidence"] == ANALYSIS["lore_suggestions"][0]["evidence"]
+    assert record["suggestions"][0]["facts"][0]["evidence"] == ANALYSIS["lore_suggestions"][0]["evidence"]
     assert "Proposed lore" not in record["summary"]["body"]
     assert _record_preview(port, workspace)[0] == 409
     assert len(provider.requests) == 1
@@ -495,7 +497,7 @@ def test_finish_saved_chapter_and_reuse_record_without_provider_call(api, worksp
 
 
 @pytest.mark.parametrize("include_valid", [True, False])
-def test_chapter_record_omits_lore_without_verbatim_evidence(api, workspace, include_valid):
+def test_chapter_record_omits_invalid_lore_facts(api, workspace, include_valid):
     port, provider = api
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
     chapter_url = f"/api/chapters/{CHAPTER}"
@@ -506,8 +508,9 @@ def test_chapter_record_omits_lore_without_verbatim_evidence(api, workspace, inc
     status, preview, _ = _record_preview(port, workspace)
     assert status == 200
     valid = ANALYSIS["lore_suggestions"][0]
-    invalid = [{"evidence": "Mira took the ledger."}, {"evidence": " "}]
-    suggestions = [valid | item for item in invalid]
+    invalid = [{"evidence": "Mira took the ledger."}, {"evidence": " "}, {"category": "equipment"},
+               {"subject": "Mira\nIvo"}, {"fact": 123}, {"evidence": ""}]
+    suggestions = [None, *(valid | item for item in invalid)]
     if include_valid:
         suggestions.insert(1, valid)
     response = json.dumps(ANALYSIS | {"lore_suggestions": suggestions})
@@ -522,14 +525,105 @@ def test_chapter_record_omits_lore_without_verbatim_evidence(api, workspace, inc
     status, record, _ = request(port, chapter_url + "/record", headers=headers)
     assert status == 200
     assert "Mira believes Ivo escaped." in record["summary"]["body"]
-    assert record["omitted_lore_suggestions"] == 2
-    assert [item["evidence"] for item in record["suggestions"]] == ([valid["evidence"]] if include_valid else [])
+    omitted = len(invalid) + 1
+    assert record["omitted_lore_suggestions"] == omitted
+    facts = [fact for group in record["suggestions"] for fact in group["facts"]]
+    assert [item["evidence"] for item in facts] == ([valid["evidence"]] if include_valid else [])
     stored = json.loads((workspace / "runs" / result["run_id"] / "lore.json").read_bytes())
-    assert stored["suggestions"] == ([valid] if include_valid else [])
-    assert stored["omitted_suggestions"] == 2
+    assert [{key: item[key] for key in valid} for item in stored["suggestions"]] == ([valid] if include_valid else [])
+    assert stored["omitted_suggestions"] == omitted
 
 
-@pytest.mark.parametrize("failure", ["schema", "source", "summary", "cancel"])
+def test_chapter_record_consolidates_subject_facts_and_matches_alias_once(api, workspace, monkeypatch):
+    from app import chapter_records
+
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    facts = [
+        ("Saya", "Saya has silver hair.", "A braid of silver hair fell across Saya’s shoulder."),
+        (" saya ", "Saya grew up on an island.", "Saya had grown up on an island."),
+        ("ＳＡＹＡ", "Saya carries a brass compass.", "Saya carried her brass compass."),
+        ("Saya", "Saya trained as a navigator.", "She had trained as a navigator."),
+        ("SAYA", "Saya can read the stars.", "She could chart a course by the stars alone."),
+    ]
+    prose = " ".join(evidence for _, _, evidence in facts) + "\n"
+    saved = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": saved["sha256"], "body": prose},
+                   method="PUT", headers=headers)[0] == 200
+    story_bible_path = "bible/characters/navigator.md"
+    write_document(workspace, story_bible_path, {"title": "Saya", "aliases": ["The Navigator"], "status": "canon"},
+                   "The Navigator lives near the harbor.")
+    existing = (workspace / story_bible_path).read_bytes()
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    manuscript_before = manuscript.read_bytes()
+    suggestions = [
+        {"category": "character", "subject": subject, "fact": fact, "evidence": evidence}
+        for subject, fact, evidence in facts
+    ]
+    provider.events = [TextDelta(json.dumps({
+        "events": ["Saya checked her compass."], "ending_state": "Saya is ready to navigate.",
+        "unresolved": [], "lore_suggestions": suggestions,
+    })), provider.events[-1]]
+    status, preview, _ = _record_preview(port, workspace)
+    assert status == 200
+    status, stream, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    result = stream_events(stream)[-1][1]
+    assert status == 200 and result["status"] == "completed"
+
+    lookup = Mock(wraps=chapter_records.duplicate_entries)
+    monkeypatch.setattr(chapter_records, "duplicate_entries", lookup)
+    status, record, _ = request(port, chapter_url + "/record", headers=headers)
+    assert status == 200 and lookup.call_count == 1
+    group, = record["suggestions"]
+    assert group["subject"] == "Saya" and group["category"] == "character"
+    assert group["facts"] == [{"fact": fact, "evidence": evidence} for _, fact, evidence in facts]
+    assert [match["path"] for match in group["matches"]] == [story_bible_path]
+    assert len(provider.requests) == 1
+    assert manuscript.read_bytes() == manuscript_before
+    assert (workspace / story_bible_path).read_bytes() == existing
+    stored = json.loads((workspace / "runs" / result["run_id"] / "lore.json").read_bytes())
+    assert [{key: item[key] for key in suggestions[0]} for item in stored["suggestions"]] == [
+        item | {"subject": item["subject"].strip()} for item in suggestions
+    ]
+
+
+@pytest.mark.parametrize("lore", ["empty", "missing", "malformed", "over_ceiling"])
+def test_chapter_record_keeps_recap_and_all_valid_optional_lore(workspace, lore):
+    from app.chapter_records import body_digest, chapter_record, save_analysis
+
+    chapter_path = f"chapters/{CHAPTER}/manuscript.md"
+    facts = [f"Harbor guild charter {number} permits night travel." for number in range(1, 14)]
+    prose = "\n".join(facts) if lore == "over_ceiling" else "Mira waited for the drizzle to stop."
+    ending = "The guild's night travel rules are established." if lore == "over_ceiling" else "Mira is still waiting."
+    write_document(workspace, chapter_path, Workspace(workspace).chapters[CHAPTER].metadata, prose)
+    digest = body_digest(Workspace(workspace).chapters[CHAPTER].body)
+    run = workspace / "runs" / ("1" * 32)
+    run.mkdir(parents=True)
+    analysis = {"events": [ending], "ending_state": ending, "unresolved": []}
+    if lore != "missing":
+        analysis["lore_suggestions"] = {
+            "empty": [],
+            "malformed": {"category": "lore"},
+            "over_ceiling": [
+                {"category": "lore", "subject": "Harbor guild", "fact": fact, "evidence": fact}
+                for fact in facts
+            ],
+        }[lore]
+    assert save_analysis(workspace, CHAPTER, digest, None, run, json.dumps(analysis), None)
+    record = chapter_record(Workspace(workspace), CHAPTER)
+    assert ending in record["summary"]["body"]
+    assert "omitted_lore_suggestions" not in record
+    if lore == "over_ceiling":
+        group, = record["suggestions"]
+        assert [item["evidence"] for item in group["facts"]] == facts
+    else:
+        assert record["suggestions"] == []
+    assert ("did not return a list" in record.get("suggestions_issue", "")) == (lore == "malformed")
+
+
+@pytest.mark.parametrize("failure", ["schema", "source", "summary", "bible", "cancel"])
 def test_failed_regeneration_preserves_existing_record(api, workspace, failure):
     port, provider = api
     assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
@@ -552,6 +646,8 @@ def test_failed_regeneration_preserves_existing_record(api, workspace, failure):
             manuscript.write_bytes(manuscript.read_bytes() + b"An external edit.")
         elif failure == "summary":
             summary.write_bytes(original + b"An external recap correction.")
+        elif failure == "bible":
+            update_metadata(workspace, "bible/characters/mira.md", aliases=["The Courier"])
         elif failure == "cancel":
             enter.set()
             assert release.wait(5)
@@ -586,6 +682,133 @@ def test_failed_regeneration_preserves_existing_record(api, workspace, failure):
         assert events[-1][1]["error"]["message"]
     expected = original + b"An external recap correction." if failure == "summary" else original
     assert summary.read_bytes() == expected
+
+
+def test_finish_chapter_compares_canon_and_reviews_a_dated_addition(api, workspace):
+    from app.bible import entry_id
+    from app.context import chapter_bible_context, select_chapter_context
+
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    path = "bible/characters/saya.md"
+    metadata = {"title": "Saya", "aliases": ["The Navigator"], "status": "canon"}
+    canon = "Saya has silver hair.\nSaya cannot swim."
+    write_document(workspace, path, metadata, canon)
+    original = (workspace / path).read_bytes()
+    write_document(workspace, "bible/lore/draft.md", {"title": "Pending", "status": "draft"}, "Unsaved canon idea.")
+    write_document(workspace, "bible/lore/future.md",
+                   {"title": "Future", "status": "canon", "available_after": CHAPTER}, "Secret of the next tide.")
+    write_document(workspace, "bible/lore/untagged.md", {"title": "Loose ideas"}, "Untagged prose.")
+    bible_paths = [source for source in Workspace(workspace).document_paths() if source.startswith("bible/")]
+    proficiency = "The Navigator could read the constellations."
+    skill = "Saya could plot a course by currents."
+    conflict = "Saya swam across the channel."
+    manuscript = " ".join(["Saya has silver hair.", proficiency, skill, conflict])
+    saved = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": saved["sha256"], "body": manuscript}, method="PUT", headers=headers)[0] == 200
+    status, preview, _ = _record_preview(port, workspace)
+    assert status == 200 and provider.requests == []
+    msgs = preview["request_preview"]["messages"]
+    rows = {row["title"]: row for row in json.loads(msgs[2]["content"])["story_bible"]}
+    assert rows["Saya"] == {"entry_id": entry_id(path), "title": "Saya", "aliases": ["The Navigator"],
+                            "category": "character", "status": "canon",
+                            "established_content": Workspace(workspace).read(path).body}
+    for name in ("Pending", "Future", "Loose ideas"):
+        assert "established_content" not in rows[name]
+    assert "Secret of the next tide" not in msgs[2]["content"]
+
+    fields = {"category": "character", "subject": "The Navigator", "entry_id": entry_id(path)}
+    analysis = ANALYSIS | {"lore_suggestions": [
+        fields | {"kind": "known", "fact": "She has silver hair.", "evidence": "Saya has silver hair."},
+        fields | {"kind": "addition", "fact": "Saya has silver hair.", "evidence": "Saya has silver hair."},
+        fields | {"kind": "addition", "fact": proficiency, "evidence": proficiency},
+        fields | {"kind": "new", "entry_id": "", "subject": "Saya", "fact": skill, "evidence": skill},
+        fields | {"kind": "conflict", "fact": conflict, "evidence": conflict},
+        fields | {"kind": "addition", "entry_id": "f" * 24, "fact": skill, "evidence": skill},
+        fields | {"kind": "ambiguous", "subject": "The Sailor", "fact": proficiency, "evidence": proficiency},
+    ]}
+    provider.events = [TextDelta(json.dumps(analysis)), provider.events[-1]]
+    status, stream, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200 and stream_events(stream)[-1][1]["status"] == "completed"
+    assert len(provider.requests) == 1
+    record_url = chapter_url + "/record"
+    record = request(port, record_url, headers=headers)[1]
+    group, uncertain = record["suggestions"]
+    assert record["known_lore_facts"] == 2 and record["omitted_lore_suggestions"] == 1
+    assert uncertain["facts"][0]["kind"] == "ambiguous" and "target_path" not in uncertain
+    assert group["subject"] == "Saya" and group["target_path"] == path
+    assert group["facts"] == [
+        {"fact": proficiency, "evidence": proficiency}, {"fact": skill, "evidence": skill},
+        {"kind": "conflict", "fact": conflict, "evidence": conflict},
+    ]
+    assert (workspace / path).read_bytes() == original
+    assert [source for source in Workspace(workspace).document_paths() if source.startswith("bible/")] == bible_paths
+
+    options = {"category": "lore", "title": "Saya’s new abilities", "body": proficiency, "available_after": CHAPTER,
+               "record_suggestion": {"chapter_id": CHAPTER, "summary_sha256": record["summary"]["sha256"],
+                                     "suggestion_id": group["id"]}}
+    assert request(port, "/api/bible", options | {"available_after": "arrival"}, headers=headers)[0] == 422
+    assert request(port, "/api/bible", options | {"category": "character"}, headers=headers)[0] == 422
+    update_metadata(workspace, path, aliases=["The Navigator", "Saya of the Harbor"])
+    assert request(port, record_url, headers=headers)[1]["suggestions"][0]["review_stale"]
+    assert request(port, "/api/bible", options, headers=headers)[0] == 422
+    (workspace / path).write_bytes(original)
+    write_document(workspace, "bible/characters/other.md",
+                   {"title": "Other", "aliases": ["The Navigator"], "status": "draft"}, "A distinct subject.")
+    assert request(port, "/api/bible", options, headers=headers)[0] == 422
+    update_metadata(workspace, "bible/characters/other.md", aliases=["Other name"])
+    status, saved_entry, _ = request(port, "/api/bible", options, headers=headers)
+    assert status == 201
+    addition = saved_entry["entry"]
+    assert addition["updates_entry"] == path
+    assert addition["status"] == "draft" and addition["available_after"] == CHAPTER
+    assert (workspace / path).read_bytes() == original
+    assert request(port, "/api/bible", options, headers=headers)[0] == 422
+    updated = request(port, "/api/bible/" + addition["path"], {"sha256": addition["sha256"], "status": "canon"},
+                      method="PUT", headers=headers)
+    assert updated[0] == 200
+    with pytest.raises(ValueError, match="not eligible at the target timeline"):
+        select_chapter_context(Workspace(workspace), CHAPTER, [addition["path"]])
+    later = chapter_bible_context(Workspace(workspace), "crossing")
+    linked = next(row for row in later.rows if row["entry_id"] == entry_id(addition["path"]))
+    assert linked["updates_entry_id"] == entry_id(path)
+    assert linked["established_content"] == proficiency
+    update_metadata(workspace, "chapters/crossing/manuscript.md", timeline_after="arrival")
+    flashback = chapter_bible_context(Workspace(workspace), "crossing")
+    linked = next(row for row in flashback.rows if row["entry_id"] == entry_id(addition["path"]))
+    assert "established_content" not in linked
+    assert len(provider.requests) == 1
+
+
+def test_finish_chapter_context_reduction_keeps_identity_and_invalidates_changed_preview(api, workspace):
+    from app.providers import ModelInfo
+
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    chapter_url = f"/api/chapters/{CHAPTER}"
+    manuscript = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": manuscript["sha256"], "body": SAVED_PROSE},
+                   method="PUT", headers=headers)[0] == 200
+    path = "bible/lore/long-source.md"
+    write_document(workspace, path, {"title": "Long source", "status": "canon"}, "Harbor records.\n" * 1000)
+    provider.catalog = [ModelInfo(MODEL, context_capacity=3200)]
+    assert request(port, "/api/models/refresh", {}, headers=headers)[0] == 200
+    status, large, _ = _record_preview(port, workspace)
+    assert status == 200 and large["budget"]["status"] == "exceeded"
+    assert request(port, "/api/generations", {"approval_id": large["approval_id"]}, headers=headers)[1].startswith("event: error")
+    status, reduced, _ = _record_preview(port, workspace, excluded_bible_paths=[path])
+    assert status == 200 and reduced["budget"]["status"] == "within"
+    assert large["budget"]["estimated_input_tokens"] > reduced["budget"]["estimated_input_tokens"]
+    source = next(item for item in reduced["manifest"] if item["path"] == path)
+    assert source["can_compare"] and not source["comparison"]
+    text = reduced["request_preview"]["messages"][2]["content"]
+    assert "Long source" in text and "Harbor records." not in text
+    update_metadata(workspace, path, aliases=["Historical records"])
+    assert request(port, "/api/generations", {"approval_id": reduced["approval_id"]}, headers=headers)[1].startswith("event: error")
+    assert provider.requests == []
 
 
 def _seed_summary(workspace, chapter_id, recap):
