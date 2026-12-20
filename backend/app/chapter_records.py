@@ -17,7 +17,10 @@ from .character_history import (
     CharacterHistory, NoteKind, Phase, ReferenceNote, StateChange, boundary_for, read_history,
     resolve_state, state_key, validate_history,
 )
-from .character_profiles import Outfit, PERSONALITY_GROUPS, PROFILE_GROUPS, Profile, ProfileField, read_profile, review_digest
+from .character_profiles import (
+    Outfit, PERSONALITY_GROUPS, PROFILE_GROUPS, Profile, ProfileField, ProfileSection, profile_values_at,
+    read_profile, review_digest,
+)
 from .continuity import Proposal, occurrences, read_records
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown
 from .workspace import Workspace, replace_file
@@ -48,8 +51,8 @@ INSTRUCTION = (
 
 BIBLE_INSTRUCTION = (
     " The first user message is the saved manuscript. The second contains Story Bible data for comparison, "
-    "including opaque entry_id values, aliases and categories. Only established_content is approved prior "
-    "canon at this chapter's timeline. Identities without contents can resolve names, including drafts "
+    "including opaque entry_id values, aliases and categories. established_content and profile_fields contain "
+    "approved prior canon at this chapter's timeline. Identities without contents can resolve names, including drafts "
     "and later entries, but provide no established facts. An updates_entry_id links a dated addition "
     "to its existing subject. Form the recap and quote evidence from the manuscript alone. "
     "For each suggested fact include kind and entry_id. Use new with an empty entry_id string for a new subject. "
@@ -63,10 +66,23 @@ BIBLE_INSTRUCTION = (
 
 CHARACTER_INSTRUCTION = (
     " For character facts use category character and destination profile, discrepancy, outfit, presentation, "
-    "condition, relationship, reference, or incidental. For a new character's profile give label such as Species, "
-    "Hair color, Eye color, Ears, Visual continuity, Core disposition, Values, Under pressure or Speech. "
-    "Put the field value in fact. Use discrepancy and conflict for a possible permanent inconsistency in an existing "
-    "character. Distinguish natural features and enduring traits from emotions, injuries, disguises and clothing. "
+    "condition, relationship, reference, or incidental. Each profile or discrepancy must have section (appearance "
+    "or personality), group (existing or custom), label (descriptive attribute name), value (manuscript-supported "
+    "content, in place of fact), and exact manuscript evidence. For a semantically equivalent attribute, "
+    "reuse the section, group and label from profile_fields and copy its id into field_id. Compare against "
+    "the supplied value at the chapter's timeline boundary. Classify each character fact with classification: "
+    "known (same information even when paraphrased), new (genuinely new), refinement (adds compatible detail "
+    "to an existing value without contradicting it), conflict (contradicts the established value), or "
+    "chapter_state (temporary or chapter-dependent). Omit known facts. Set match_ambiguous to true when "
+    "the attribute match is uncertain and omit field_id when no unique match can be made. "
+    "Use profile with kind new for a new character or addition for a new attribute on an existing character. "
+    "Use discrepancy with kind conflict for a contradiction, or kind addition and classification refinement "
+    "for compatible additional detail. Provide field_id only for a supplied field. "
+    "Use a custom label when existing labels are insufficient, and propose only one value per attribute "
+    "(Eye Color, Eyes and Eye Colour are one attribute when they describe eye color). "
+    "Leave unspecified physical characteristics and personality traits out. Require explicit description "
+    "or clear manuscript evidence for a durable trait. A temporary reaction alone does not establish a trait. "
+    "Distinguish natural features and enduring traits from emotions, injuries, disguises and clothing. "
     "For outfit give a short name in label and the description in fact. For outfit, presentation, condition and "
     "relationship use phase opening only when established at the start of the chapter, otherwise use ending for "
     "a meaningful change that persists through the last line. Use consistent labels across chapters. "
@@ -90,10 +106,14 @@ LoreKind = Literal["new", "addition", "known", "ambiguous", "conflict"]
 CharacterDestination = Literal[
     "profile", "discrepancy", "outfit", "presentation", "condition", "relationship", "reference", "incidental",
 ]
-PROFILE_LABELS = {label: group for group, labels in PROFILE_GROUPS.items()
-                  if group not in {"Adult anatomy", "Body and measurements"}
-                  for label in labels if label not in {"Clothing", "Accessories", "Makeup", "Hairstyle", "Expressions"}}
+PROFILE_DESTINATIONS = {"profile", "discrepancy"}
+STATE_DESTINATIONS = {"outfit", "presentation", "condition", "relationship"}
+PROFILE_KEYS = {name_key(label): (group, label) for group, labels in PROFILE_GROUPS.items() for label in labels}
+PROFILE_ALIASES = {"eyes": "eye color", "eye colour": "eye color", "hair colour": "hair color"}
+OUTFIT_LABELS = {"clothing", "clothes", "current outfit", "outfit", "wardrobe"}
 RELATIONSHIP_LABELS = {"trust", "friendship", "loyalty", "romance", "rivalry", "hostility", "family", "professional"}
+AttributeName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+FactClassification = Literal["known", "new", "refinement", "conflict", "chapter_state"]
 
 
 class LoreSuggestion(BaseModel):
@@ -107,6 +127,11 @@ class LoreSuggestion(BaseModel):
 
     destination: CharacterDestination | None = None
     label: str | None = Field(default=None, max_length=120)
+    section: ProfileSection | None = None
+    group: AttributeName | None = None
+    field_id: str | None = Field(default=None, min_length=1, max_length=100)
+    classification: FactClassification | None = None
+    match_ambiguous: bool = False
     phase: Phase | None = None
     related_entry_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{24}$")
     note_category: NoteKind | None = None
@@ -123,6 +148,8 @@ class AnalysisLoreSuggestion(LoreSuggestion):
     # Use concrete JSON types for the provider schema. Empty IDs become absent in storage.
     kind: LoreKind
     entry_id: str
+    fact: RecapText | None = None
+    value: RecapText | None = None
 
 
 class ChapterAnalysis(BaseModel):
@@ -146,8 +173,11 @@ class SavedLore(BaseModel):
     invalid_suggestions_format: bool = False
     omitted_continuity: int = Field(default=0, ge=0)
     known_facts: int = Field(default=0, ge=0)
+    dismissed: list[int] = Field(default_factory=list)
     bible_sources: dict[str, str | None] = Field(default_factory=dict)
     bible_links: dict[str, str] = Field(default_factory=dict)
+    bible_excluded: list[str] = Field(default_factory=list)
+    comparison_hashes: dict[str, str] = Field(default_factory=dict)
     timeline_sha256: str | None = None
     character_timeline_sha256: str | None = None
 
@@ -175,6 +205,10 @@ def body_digest(body: str) -> str:
     return sha256(body.encode("utf-8")).hexdigest()
 
 
+def _comparison_hash(row: dict) -> str:
+    return body_digest(json.dumps(row, sort_keys=True, ensure_ascii=False))
+
+
 def prose_word_count(body: str) -> int:
     return len(re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL).split())
 
@@ -195,12 +229,12 @@ def read_summary(workspace: Workspace, chapter_id: str) -> Document | None:
     return summary
 
 
-def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) -> dict:
+def _read_saved_lore(workspace: Workspace, chapter_id: str, summary: Document) -> tuple[Path, SavedLore] | None:
     if summary.metadata.get("manually_confirmed"):
-        return {}
+        return None
     run_id = summary.metadata.get("run_id")
     if run_id is None:
-        return {}
+        return None
     if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
         raise WorkspaceError("The summary has an invalid analysis run ID.")
     path = workspace.root / "runs" / run_id / "lore.json"
@@ -212,13 +246,24 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
             raise ValueError
     except (OSError, RuntimeError, ValueError):
         raise WorkspaceError("The lore suggestions for this summary could not be read.") from None
+    return path, data
+
+
+def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) -> dict:
+    stored = _read_saved_lore(workspace, chapter_id, summary)
+    if stored is None:
+        return {}
+    _, data = stored
     groups = {}
     matches_by_name = {}
     current_bible = None
     if data.timeline_sha256:
         from .context import chapter_bible_context
 
-        current_bible = chapter_bible_context(workspace, chapter_id)
+        available_paths = set(workspace.document_paths()) if data.bible_excluded else set()
+        current_bible = chapter_bible_context(workspace, chapter_id, tuple(
+            path for path in data.bible_excluded if path in available_paths
+        ))
     paths_by_id = {entry_id(path): path for path in data.bible_sources}
     current_rows = {row["entry_id"]: row for row in current_bible.rows} if current_bible else {}
     current_links: dict[str, set[str]] = {}
@@ -232,6 +277,8 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
          current_bible.character_timeline_sha256 != data.character_timeline_sha256)
     )
     for index, suggestion in enumerate(data.suggestions):
+        if index in data.dismissed:
+            continue
         name = name_key(suggestion.subject)
         target_id = suggestion.entry_id
         path = paths_by_id.get(target_id)
@@ -252,7 +299,10 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
                     target_path=path,
                     review_stale=timeline_changed or bool(current_links.get(target_id, set()) - relevant)
                     or any(source not in current_bible.source_hashes
-                           or current_bible.source_hashes[source] != data.bible_sources[source] for source in relevant),
+                           or current_bible.source_hashes[source] != data.bible_sources[source]
+                           or (source in data.comparison_hashes and
+                               _comparison_hash(current_rows[entry_id(source)]) != data.comparison_hashes[source])
+                           for source in relevant),
                 )
         group = groups[key]
         if suggestion.related_entry_id and current_bible is not None:
@@ -270,20 +320,31 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
             candidates = [path] if path and target_id in current_rows else [
                 match["path"] for match in matches_by_name[name] if match["category"] == "character"
             ]
-            if suggestion.kind in ("new", "addition") and len(candidates) == 1:
+            if (suggestion.kind in ("new", "addition", "conflict") and len(candidates) == 1
+                    and (suggestion.kind != "conflict" or suggestion.destination in PROFILE_DESTINATIONS)):
                 try:
                     if _already_recorded(workspace, chapter_id, workspace.read(candidates[0]), suggestion):
                         continue
                 except WorkspaceError:
                     pass
             fact.update(index=index, **suggestion.model_dump(include={
-                "destination", "label", "phase", "note_category",
-            }, exclude_none=True))
+                "destination", "label", "section", "group", "field_id", "phase", "note_category", "match_ambiguous",
+            }, exclude_none=True, exclude_defaults=True))
             if other := current_rows.get(suggestion.related_entry_id):
                 fact["related_title"] = other["title"]
                 fact["related_path"] = paths_by_id[suggestion.related_entry_id]
         if suggestion.kind in ("ambiguous", "conflict"):
             fact["kind"] = suggestion.kind
+        if suggestion.destination is not None or suggestion.classification is not None:
+            fact["classification"] = suggestion.classification or (
+                "chapter_state" if suggestion.destination in STATE_DESTINATIONS else
+                "conflict" if suggestion.kind == "conflict" else "new"
+            )
+        if suggestion.destination in PROFILE_DESTINATIONS:
+            compared_field = next((field for field in current_rows.get(target_id, {}).get("profile_fields", [])
+                                   if field["id"] == suggestion.field_id), None)
+            if compared_field:
+                fact["existing_value"] = compared_field["value"]
         group["facts"].append(fact)
         # Merge alias matches from every displayed spelling without repeating a lookup per fact.
         group["matches"].extend(match for match in matches_by_name[name]
@@ -343,14 +404,17 @@ def approve_character_facts(workspace: Workspace, approval: CharacterFactApprova
     if (not summary or summary["sha256"] != approval.summary_sha256 or record["stale"]
             or not group or group["category"] != "character" or group.get("review_stale")):
         raise WorkspaceError("The source or Story Bible changed. Review current character suggestions.")
-    selectable = {item["index"]: item for item in group["facts"] if "destination" in item and "kind" not in item}
+    path = group.get("target_path")
+    selectable = {item["index"]: item for item in group["facts"] if "destination" in item and "kind" not in item
+                  and not item.get("match_ambiguous")
+                  and item.get("classification") not in ("known", "refinement", "conflict")
+                  and not (path and item["destination"] in PROFILE_DESTINATIONS)}
     if set(approval.facts) - selectable.keys():
         raise WorkspaceError("Choose current, non-conflicting character facts.")
     edited = {item.index: item.value for item in approval.reference_edits}
     if (len(edited) != len(approval.reference_edits) or set(edited) - set(approval.facts)
             or any(selectable[index]["destination"] != "reference" for index in edited)):
         raise WorkspaceError("Edits must belong to selected reference notes.")
-    path = group.get("target_path")
     subject = group["subject"]
     current = workspace.read(path) if path else None
     entry = describe_entry(path, current) if current else None
@@ -369,14 +433,15 @@ def approve_character_facts(workspace: Workspace, approval: CharacterFactApprova
         identifier = uuid4().hex
         label = fact.get("label", "")
         if destination == "profile":
-            if current:
-                raise WorkspaceError("Open the Story Bible profile to change an existing character.")
-            group_name = PROFILE_LABELS[label]
-            if any(field.label == label for field in profile.fields):
+            group_name = fact.get("group") or PROFILE_KEYS[_profile_key(label)][0]
+            section = fact.get("section") or _profile_section(group_name)
+            if any(field.section == section and _profile_key(field.label) == _profile_key(label)
+                   for field in profile.fields):
                 raise WorkspaceError("Select one proposed value for each profile field.")
             profile.fields.append(ProfileField(
-                id=identifier, label=label, group=group_name, value=value, visibility="eligible",
-                section="personality" if group_name in PERSONALITY_GROUPS else "appearance", provenance=source,
+                id=identifier, label=label, group=group_name, value=value, section=section, provenance=source,
+                visibility="selected" if name_key(group_name) == "adult anatomy" or name_key(label) == "measurements"
+                else "eligible",
             ))
         elif destination == "reference":
             accepted = edited.get(index, value)
@@ -477,6 +542,39 @@ def chapter_record(workspace: Workspace, chapter_id: str) -> dict:
     return result
 
 
+def chapter_profile_review(workspace: Workspace, chapter_id: str, path: str) -> dict | None:
+    if chapter_id not in workspace.chapters:
+        return None
+    record = chapter_record(workspace, chapter_id)
+    for group in record["suggestions"]:
+        if group.get("target_path") != path:
+            continue
+        facts = [fact for fact in group["facts"] if fact.get("destination") in PROFILE_DESTINATIONS]
+        if facts:
+            return {
+                "summary_sha256": record["summary"]["sha256"],
+                "source_body_sha256": record["summary"]["source_body_sha256"],
+                "stale": record["stale"] or group.get("review_stale", False),
+                "facts": facts,
+            }
+    return None
+
+
+def dismiss_profile_proposal(workspace: Workspace, chapter_id: str, expected: str, index: int) -> None:
+    summary = read_summary(workspace, chapter_id)
+    if summary is None or summary.sha256 != expected:
+        raise WorkspaceError("The chapter record changed. Reopen it before dismissing a proposal.")
+    stored = _read_saved_lore(workspace, chapter_id, summary)
+    if stored is None:
+        raise WorkspaceError("The profile proposal is no longer available.")
+    path, data = stored
+    if not 0 <= index < len(data.suggestions) or data.suggestions[index].destination not in PROFILE_DESTINATIONS:
+        raise WorkspaceError("The profile proposal is no longer available.")
+    if index not in data.dismissed:
+        data.dismissed.append(index)
+        replace_file(path, (data.model_dump_json(indent=2, exclude_defaults=True) + "\n").encode("utf-8"))
+
+
 def dismiss_proposal(workspace: Workspace, chapter_id: str, expected: str, index: int) -> None:
     summary = read_summary(workspace, chapter_id)
     run_id = summary.metadata.get("run_id") if summary else None
@@ -535,12 +633,27 @@ def _same(first: str | None, second: str) -> bool:
     return first is not None and name_key(first) == name_key(second)
 
 
+def _profile_key(label: str) -> str:
+    key = name_key(re.sub(r"[_\-‐‑]+", " ", label))
+    return PROFILE_ALIASES.get(key, key)
+
+
+def _profile_section(group: str) -> ProfileSection:
+    return "personality" if group in PERSONALITY_GROUPS else "appearance"
+
+
 def _already_recorded(workspace: Workspace, chapter_id: str, doc: Document, item: LoreSuggestion) -> bool:
     profile = read_profile(doc)
+    if item.destination in PROFILE_DESTINATIONS:
+        if not profile or item.match_ambiguous:
+            return False
+        values = profile_values_at(workspace, profile, boundary_for(workspace, chapter_id))
+        return any((field.id == item.field_id if item.field_id else
+                    _profile_key(field.label) == _profile_key(item.label or ""))
+                   and _same(values[field.id], item.fact)
+                   for field in profile.fields)
     history = read_history(doc)
     boundary = boundary_for(workspace, chapter_id)
-    if item.destination == "profile" and profile:
-        return any(field.label == item.label and _same(field.value, item.fact) for field in profile.fields)
     if item.destination == "reference":
         proposed = body_digest(name_key(item.fact))
         return any((_same(note.value, item.fact) or note.proposal_sha256 == proposed) and (
@@ -565,19 +678,65 @@ def _already_recorded(workspace: Workspace, chapter_id: str, doc: Document, item
     return False
 
 
+def _classify_profile(item: LoreSuggestion, row: dict, profile: Profile | None) -> LoreSuggestion | None:
+    label = (item.label or "").strip()
+    if not label or any(not value.isprintable() for value in (label, item.group or " ")):
+        return None
+    fields = profile.fields if profile else []
+    key = _profile_key(label)
+    matched = [field for field in fields if _profile_key(field.label) == key]
+    ambiguous = item.match_ambiguous or len(matched) > 1
+    if item.field_id:
+        if not any(field["id"] == item.field_id for field in row.get("profile_fields", [])):
+            return None
+        field = next((field for field in fields if field.id == item.field_id), None)
+        if field is None:
+            return None
+        ambiguous |= any(other.id != field.id and _profile_key(other.label) == _profile_key(field.label)
+                         for other in fields) or any(other.id != field.id for other in matched)
+        matched = [field]
+    updates = {"match_ambiguous": ambiguous, "field_id": None}
+    if len(matched) == 1 and not ambiguous:
+        field = matched[0]
+        updates.update(label=field.label, group=field.group, section=field.section, field_id=field.id)
+    elif item.group and item.section:
+        default = PROFILE_KEYS.get(key)
+        if default and item.section == _profile_section(default[0]):
+            label = default[1]
+        updates.update(label=label)
+    elif item.group is None and item.section is None and key in PROFILE_KEYS:
+        group, label = PROFILE_KEYS[key]  # Older responses supplied the preset label alone.
+        updates.update(label=label, group=group, section=_profile_section(group))
+    else:
+        return None
+    classification = item.classification
+    if classification == "known" or item.kind == "known":
+        return item.model_copy(update=updates | {"classification": "known"})
+    correction = (bool(matched) or ambiguous or item.destination == "discrepancy" or item.kind == "conflict"
+                  or classification in ("refinement", "conflict"))
+    if correction and not item.entry_id and not ambiguous:
+        return None
+    if classification == "refinement" and not matched and not ambiguous:
+        return None
+    if correction:
+        classification = "refinement" if classification == "refinement" else "conflict"
+        updates.update(destination="discrepancy", classification=classification)
+        if item.kind != "ambiguous":
+            updates.update(kind="conflict" if classification == "conflict" else "addition")
+    else:
+        updates.update(classification="new")
+        if item.kind != "ambiguous":
+            updates.update(destination="profile", kind="addition" if item.entry_id else "new")
+    return item.model_copy(update=updates)
+
+
 def _classify(item: LoreSuggestion, by_id: dict) -> LoreSuggestion | None:
     destination = item.destination
     if destination is None:
         return item
     if item.category != "character" or destination == "incidental":
         return None
-    if destination == "profile" and not item.entry_id and item.kind != "ambiguous" and item.label not in PROFILE_LABELS:
-        return None
-    if (destination == "profile" and item.entry_id or destination == "discrepancy") and item.kind != "ambiguous":
-        if not item.entry_id:
-            return None
-        return item.model_copy(update={"destination": "discrepancy", "kind": "conflict"})
-    if destination in ("outfit", "presentation", "condition", "relationship") and not (item.label or "").strip():
+    if destination in STATE_DESTINATIONS and not (item.label or "").strip():
         return None
     if destination == "relationship" and (
         by_id.get(item.related_entry_id, {}).get("category") != "character" or
@@ -586,6 +745,8 @@ def _classify(item: LoreSuggestion, by_id: dict) -> LoreSuggestion | None:
         return None
     if destination == "reference" and not item.note_category:
         return None
+    if destination in STATE_DESTINATIONS:
+        return item.model_copy(update={"classification": "chapter_state"})
     return item
 
 
@@ -597,7 +758,8 @@ def _validate_lore(
     by_id = {row["entry_id"]: row for row in rows}
     by_name: dict[tuple[str, str], set[str]] = {}
     compared: dict[str, list[str]] = {}
-    paths_by_id = {entry_id(path): path for path in bible_context.source_hashes} if bible_context else {}
+    paths_by_id = {entry_id(path): path for path, digest in bible_context.source_hashes.items()
+                   if digest is not None} if bible_context else {}
     for row in rows:
         for name in [row["title"], *row["aliases"]]:
             by_name.setdefault((row["category"], name_key(name)), set()).add(row["entry_id"])
@@ -605,27 +767,54 @@ def _validate_lore(
             compared.setdefault(row.get("updates_entry_id", row["entry_id"]), []).append(row["established_content"])
     suggestions = []
     fingerprints = set()
+    profile_slots = {}
     known = 0
     for raw_item in items:
         if isinstance(raw_item, dict):
-            raw_item = {key: (None if key in {"entry_id", "related_entry_id"} and value == "" else value)
+            raw_item = {key: (None if key in {"entry_id", "related_entry_id", "field_id"} and value == "" else value)
                         for key, value in raw_item.items()}
+            value = raw_item.pop("value", None)
+            if value is not None:
+                if (raw_item.get("destination") not in ("profile", "discrepancy")
+                        or raw_item.get("fact") not in (None, value)):
+                    continue
+                raw_item["fact"] = value
         try:
             item = LoreSuggestion.model_validate(raw_item)
         except ValidationError:
             continue
         if not item.evidence.strip() or item.evidence not in body:
             continue
-        if item.entry_id is not None and by_id.get(item.entry_id, {}).get("category") != item.category:
+        if item.entry_id is not None and (item.entry_id not in paths_by_id
+                                          or by_id[item.entry_id]["category"] != item.category):
             continue
+        if item.related_entry_id is not None and (
+            item.destination != "relationship" or by_id.get(item.related_entry_id, {}).get("category") != "character"
+            or item.related_entry_id not in paths_by_id
+        ):
+            continue
+        if item.field_id and item.destination not in PROFILE_DESTINATIONS:
+            continue
+        if item.destination in PROFILE_DESTINATIONS:
+            if item.category != "character":
+                continue
+            if _profile_key(item.label or "") in OUTFIT_LABELS and not item.field_id:
+                if item.kind not in ("known", "conflict", "ambiguous"):
+                    item = item.model_copy(update={"destination": "outfit"})
+            elif item.classification == "chapter_state":
+                continue
         if item.kind in ("addition", "conflict", "known") and item.entry_id is None:
             continue
         matches = by_name.get((item.category, name_key(item.subject)), set())
         target = item.entry_id
+        if item.classification == "known" and not (target or matches):
+            continue
+        if target and matches and target not in matches and item.destination:
+            continue
         if (item.kind in ("known", "conflict") and not compared.get(target)
                 and item.destination not in ("profile", "discrepancy")):
             continue
-        if item.kind == "known":
+        if (item.kind == "known" or item.classification == "known") and item.destination not in PROFILE_DESTINATIONS:
             known += 1
             continue
         if item.kind == "new" and target is not None:
@@ -637,14 +826,26 @@ def _validate_lore(
             target and (matches - {target} or (item.destination and target not in matches))
         ):
             item = item.model_copy(update={"kind": "ambiguous"})
-        if target and item.destination and item.kind == "addition" and target in paths_by_id:
+        if item.destination in PROFILE_DESTINATIONS:
+            try:
+                doc = workspace.read(paths_by_id[target]) if target in paths_by_id else None
+                item = _classify_profile(item, by_id.get(target, {}), read_profile(doc) if doc else None)
+                if item and (item.classification == "known" or (
+                    doc and item.kind != "ambiguous" and _already_recorded(workspace, chapter_id, doc, item)
+                )):
+                    known += 1
+                    continue
+            except WorkspaceError:
+                continue
+        elif target and item.destination and item.kind == "addition" and target in paths_by_id:
             try:
                 if _already_recorded(workspace, chapter_id, workspace.read(paths_by_id[target]), item):
                     known += 1
                     continue
             except WorkspaceError:
                 continue
-        item = _classify(item, by_id)
+        if item is not None:
+            item = _classify(item, by_id)
         if item is None:
             continue
         if item.kind == "addition" and any(
@@ -653,7 +854,19 @@ def _validate_lore(
         ):
             known += 1
             continue
-        if item.destination:
+        if item.destination in PROFILE_DESTINATIONS:
+            slot = (item.entry_id or name_key(item.subject), item.field_id or _profile_key(item.label or ""))
+            value = name_key(item.fact)
+            alternatives = profile_slots.setdefault(slot, {})
+            if value in alternatives:
+                known += 1
+                continue
+            if alternatives:
+                for position in alternatives.values():
+                    suggestions[position] = suggestions[position].model_copy(update={"match_ambiguous": True})
+                item = item.model_copy(update={"match_ambiguous": True})
+            alternatives[value] = len(suggestions)
+        elif item.destination:
             key = (item.entry_id or name_key(item.subject), item.destination, name_key(item.label or ""),
                    item.phase, item.related_entry_id, name_key(item.fact))
             if key in fingerprints:
@@ -716,6 +929,9 @@ def save_analysis(
         bible_sources=bible_context.source_hashes if bible_context and suggestions else {},
         bible_links={path: row["updates_entry_id"] for path, row in zip(bible_context.source_hashes, bible_context.rows)
                      if "updates_entry_id" in row} if bible_context and suggestions else {},
+        bible_excluded=list(bible_context.excluded_paths) if bible_context and suggestions else [],
+        comparison_hashes={path: _comparison_hash(row) for path, row in zip(bible_context.source_hashes, bible_context.rows)}
+        if bible_context and suggestions else {},
         timeline_sha256=bible_context.timeline_sha256 if bible_context and suggestions else None,
         character_timeline_sha256=(bible_context.character_timeline_sha256 if bible_context and
                                    any(item.destination for item in suggestions) else None),

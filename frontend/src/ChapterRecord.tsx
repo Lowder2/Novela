@@ -41,8 +41,9 @@ function ChapterRecordLoading({ activity, onStop }: { activity: ChapterRecordAct
 
 function factDestination(fact: LoreFact) {
   switch (fact.destination) {
-    case 'profile': return ['Profile', fact.label].filter(Boolean).join(' · ');
-    case 'discrepancy': return 'Profile · Review discrepancy';
+    case 'profile':
+    case 'discrepancy': return [fact.destination === 'discrepancy' ? 'Profile correction' : 'New attribute',
+      fact.section, fact.group, fact.label].filter(Boolean).join(' · ');
     case 'reference': return 'Reference notes · ' + fact.note_category;
     case 'relationship': return ['Chapter state', fact.phase ?? 'ending', fact.label, fact.related_title].filter(Boolean).join(' · ');
     case 'outfit':
@@ -52,19 +53,80 @@ function factDestination(fact: LoreFact) {
   }
 }
 
-function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, onReviewDraft, onReviewEntry }: {
+function isProfileFact(fact: LoreFact) {
+  return fact.destination === 'profile' || fact.destination === 'discrepancy';
+}
+
+export function ProfileProposal({ fact, savedValue, renderMarkdown, children }: {
+  fact: LoreFact; savedValue?: string; renderMarkdown: (text: string) => ReactNode; children: ReactNode;
+}) {
+  const classification = fact.classification ?? (fact.destination === 'discrepancy' ? 'conflict' : 'new');
+  const correction = classification === 'refinement' || classification === 'conflict';
+  const section = fact.section === 'appearance' ? 'Appearance' : fact.section === 'personality' ? 'Personality' : '';
+  const title = [section, fact.group, fact.label].filter(Boolean).join(' · ');
+  return <article className="profile-proposal" data-classification={classification}>
+    <header>
+      <h4>{title || 'Profile attribute'}</h4>
+      <span>{fact.match_ambiguous ? 'Ambiguous match' :
+        classification === 'refinement' ? 'Refinement' : classification === 'conflict' ? 'Canon conflict' : 'New attribute'}</span>
+    </header>
+    {fact.match_ambiguous && <p className="notice">This proposal has an ambiguous attribute match. Review the saved attributes before making an edit.</p>}
+    <dl className="profile-proposal-values">
+      {correction && <div>
+        <dt>{fact.existing_value === undefined && savedValue !== undefined ? 'Saved profile value' : 'Established value'}</dt>
+        <dd>{fact.existing_value !== undefined ? renderMarkdown(fact.existing_value) :
+          savedValue !== undefined ? renderMarkdown(savedValue) : 'No eligible comparison value'}</dd>
+      </div>}
+      <div><dt>Proposed value</dt><dd>{renderMarkdown(fact.fact)}</dd></div>
+    </dl>
+    <p className="hint">Manuscript evidence</p>
+    <blockquote>{fact.evidence}</blockquote>
+    {children}
+  </article>;
+}
+
+type ManuscriptRenderer = (text: string, highlight?: [number, number]) => ReactNode;
+
+function ProposalManuscript({ body, quote, renderManuscript, onClose }: {
+  body: string; quote: string; renderManuscript: ManuscriptRenderer; onClose: () => void;
+}) {
+  const content = useRef<HTMLElement>(null);
+  const start = body.indexOf(quote);
+  const unique = start !== -1 && body.indexOf(quote, start + 1) === -1;
+  const offset = Array.from(body.slice(0, start)).length;
+  useEffect(() => {
+    content.current?.focus({ preventScroll: true });
+    (content.current?.querySelector('mark') ?? content.current)?.scrollIntoView({ block: 'center' });
+  }, [quote]);
+  return <section className="proposal-manuscript" ref={content} tabIndex={-1} aria-label="Saved manuscript">
+    <div className="actions"><strong>Saved manuscript</strong><button type="button" onClick={onClose}>Close manuscript</button></div>
+    {!unique && <p className="hint">{start === -1 ? 'The quotation is unavailable in the current manuscript.' : 'This quotation occurs more than once.'}</p>}
+    {renderManuscript(body, unique ? [offset, offset + Array.from(quote).length] : undefined)}
+  </section>;
+}
+
+function LoreSuggestionCard({ suggestion, excluded, busy, stale, savedBody, renderMarkdown, renderManuscript,
+  onSelectFact, onReviewDraft, onReviewEntry, onDismissProfile }: {
   suggestion: LoreSuggestion;
   excluded: number[];
   busy: boolean;
   stale: boolean;
+  savedBody: string;
+  renderMarkdown: (text: string) => ReactNode;
+  renderManuscript: ManuscriptRenderer;
   onSelectFact: (index: number, selected: boolean) => void;
   onReviewDraft: (suggestion: LoreSuggestion, selected: LoreFact[]) => void;
   onReviewEntry: (entry: BibleSummary) => void;
+  onDismissProfile: (index: number) => void;
 }) {
   const { subject, category, facts, matches } = suggestion;
   const [referenceEdits, setReferenceEdits] = useState<Record<number, string>>({});
+  const [inspectedFact, setInspectedFact] = useState<number>();
   const classified = facts.some(fact => !!fact.destination);
-  const eligible = (fact: LoreFact) => !fact.kind && (!classified || !!fact.destination);
+  const target = matches.find(match => match.path === suggestion.target_path);
+  const profileReview = target && facts.some(isProfileFact);
+  const eligible = (fact: LoreFact) => !fact.kind && !fact.match_ambiguous && (!classified || !!fact.destination)
+    && !(isProfileFact(fact) && (suggestion.target_path || fact.destination === 'discrepancy'));
   const selectableCount = facts.filter(eligible).length;
   const selected = facts.filter((fact, index) => eligible(fact) && !excluded.includes(fact.index ?? index))
     .map(fact => fact.destination === 'reference' && fact.index !== undefined && referenceEdits[fact.index] !== undefined
@@ -83,6 +145,7 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, o
       </summary>
       <fieldset disabled={busy || stale || suggestion.review_stale} aria-label={'Facts about ' + subject}>
         {facts.map((item, position) => {
+          if (isProfileFact(item) && !eligible(item)) return null;
           const index = item.index ?? position;
           const destination = factDestination(item);
           const key = item.index === undefined ? 'legacy-' + position : 'fact-' + item.index;
@@ -108,9 +171,21 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, o
           );
         })}
       </fieldset>
-      <LoreEvidence facts={facts} />
+      {facts.filter(item => isProfileFact(item) && !eligible(item)).map(item =>
+        <ProfileProposal key={item.index} fact={item} renderMarkdown={renderMarkdown}>
+          <div className="actions">
+            <button type="button" disabled={busy} onClick={() => setInspectedFact(item.index)}>Review manuscript</button>
+            {target && <button type="button" disabled={busy} onClick={() => onReviewEntry(target)}>Edit Story Bible</button>}
+            <button type="button" disabled={busy || item.index === undefined}
+              onClick={() => { if (item.index !== undefined) onDismissProfile(item.index); }}>Dismiss proposal</button>
+          </div>
+          {item.index !== undefined && inspectedFact === item.index && <ProposalManuscript body={savedBody} quote={item.evidence}
+            renderManuscript={renderManuscript} onClose={() => setInspectedFact(undefined)} />}
+        </ProfileProposal>)}
+      {facts.some(item => !isProfileFact(item) || eligible(item)) &&
+        <LoreEvidence facts={facts.filter(item => !isProfileFact(item) || eligible(item))} />}
       {matches.length > 0 && <div className="actions">
-        {matches.map(match => <button type="button" key={match.path} disabled={busy}
+        {matches.filter(match => !profileReview || match.path !== target.path).map(match => <button type="button" key={match.path} disabled={busy}
           title={match.path} onClick={() => onReviewEntry(match)}>
           Review existing entry · {match.title} · {categoryLabel(match.category)}
         </button>)}
@@ -131,7 +206,7 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, onSelectFact, o
 export function ChapterRecordView({ record, edit, preview, model, busy, canPrepare, modelOffline, proseWords,
   savedBody, proposeContinuity, onProposeContinuity, onReviewProposal, onDismissProposal, excludedLore, onSelectLoreFact,
   activity, error, notice, onStop, onModelChange, onPrepare, onApprove, onBack, onEdit, onSave,
-  onCancelEdit, onReviewDraft, onReviewEntry, renderMarkdown, renderPreview }: {
+  onCancelEdit, onReviewDraft, onReviewEntry, onDismissProfile, renderManuscript, renderMarkdown, renderPreview }: {
   savedBody: string;
   proposeContinuity: boolean;
   onProposeContinuity: (value: boolean) => void;
@@ -160,6 +235,8 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   onSelectLoreFact: (key: string, index: number, selected: boolean) => void;
   onReviewDraft: (suggestion: LoreSuggestion, selected: LoreFact[]) => void;
   onReviewEntry: (entry: BibleSummary) => void;
+  onDismissProfile: (index: number) => void;
+  renderManuscript: ManuscriptRenderer;
   renderMarkdown: (text: string) => ReactNode;
   renderPreview: (preview: Preview) => ReactNode;
 }) {
@@ -225,8 +302,9 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
             {record.suggestions.map(suggestion => {
               const key = JSON.stringify([summary.sha256, suggestion.id]);
               return <LoreSuggestionCard key={key} suggestion={suggestion} excluded={excludedLore[key] ?? []}
-                busy={busy} stale={record.stale} onSelectFact={(index, selected) => onSelectLoreFact(key, index, selected)}
-                onReviewDraft={onReviewDraft} onReviewEntry={onReviewEntry} />;
+                busy={busy} stale={record.stale} savedBody={savedBody} renderMarkdown={renderMarkdown}
+                renderManuscript={renderManuscript} onSelectFact={(index, selected) => onSelectLoreFact(key, index, selected)}
+                onReviewDraft={onReviewDraft} onReviewEntry={onReviewEntry} onDismissProfile={onDismissProfile} />;
             })}
           </section>
         )}

@@ -12,7 +12,7 @@ from .bible import describe_entry, entry_id
 from .bible_import import assert_reviewed
 from .chapter_records import body_digest, read_summary
 from .character_history import render_history
-from .character_profiles import ProfileChoice, is_character, read_profile, render_profile
+from .character_profiles import ProfileChoice, is_character, profile_values_at, read_profile, render_profile
 from .continuity import ExcerptChoice, editor_span, selected_excerpts
 from .metadata import Document, WorkspaceError, path_list, required_text
 from .workspace import DraftMode, Workspace
@@ -148,6 +148,13 @@ def chapter_bible_context(
                 comparable = True
                 if path not in excluded:
                     row["established_content"] = text
+                    profile = read_profile(document) if is_character(path) else None
+                    if profile:
+                        values = profile_values_at(workspace, profile, boundary)
+                        row["profile_fields"] = [
+                            field.model_dump(include={"id", "section", "group", "label"}) | {"value": values[field.id]}
+                            for field in profile.fields if field.visibility == "eligible"
+                        ]
             except WorkspaceError as error:
                 comparable = False
                 warnings.append(str(error))

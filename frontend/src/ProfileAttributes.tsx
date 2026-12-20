@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Attribute } from './CharacterProfile';
 
 type AttributeInput = Pick<Attribute, 'group' | 'label' | 'value' | 'visibility'>;
@@ -33,12 +33,13 @@ function AttributeSettings({ attribute, onChange }: {
 }
 
 export function ProfileAttributes({ title, attributes, allAttributes, suggestions, historicalFields,
-  renderMarkdown, onAdd, onUpdate, onRemove, onMove }: {
+  requestedField, renderMarkdown, onAdd, onUpdate, onRemove, onMove }: {
   title: 'Appearance' | 'Personality';
   attributes: Attribute[];
   allAttributes: Attribute[];
   suggestions: Record<string, string[]>;
   historicalFields: ReadonlySet<string>;
+  requestedField?: { id: string };
   renderMarkdown: (value: string) => ReactNode;
   onAdd: (attribute: AttributeInput) => void;
   onUpdate: (attribute: Attribute) => void;
@@ -51,6 +52,15 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
   const [draft, setDraft] = useState<AttributeInput>(newAttribute);
   const nameInput = useRef<HTMLInputElement>(null);
   const valueInput = useRef<HTMLTextAreaElement>(null);
+  const requestedValue = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!requestedField) return;
+    setEditing(true);
+    setOpenField(requestedField.id);
+  }, [requestedField]);
+  useEffect(() => {
+    if (requestedField?.id === openField) requestedValue.current?.focus();
+  }, [requestedField, openField]);
   const present = (item: Attribute) => !!item.label.trim() && !!item.value.trim();
   const displayed = editing ? attributes : attributes.filter(present);
   const suggested = Object.entries(suggestions).map(([group, labels]) => [
@@ -92,7 +102,8 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
           {editing && openField === field.id && <dd className="profile-attribute-editor">
             <label>Attribute name <input value={field.label} maxLength={120}
               onChange={event => onUpdate({ ...field, label: event.target.value })} /></label>
-            <label>Value <textarea rows={3} value={field.value} maxLength={12000}
+            <label>Value <textarea ref={requestedField?.id === field.id ? requestedValue : undefined}
+              rows={3} value={field.value} maxLength={12000}
               onChange={event => onUpdate({ ...field, value: event.target.value })} /></label>
             <AttributeSettings attribute={field} onChange={changes => onUpdate({ ...field, ...changes })} />
           </dd>}

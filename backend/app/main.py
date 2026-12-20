@@ -30,7 +30,8 @@ from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_i
 from .providers import vision_image_limit
 from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, save_profile
 from .chapter_records import (
-    CharacterFactApproval, RecordLoreDraft, approve_character_facts, body_digest, chapter_record, dismiss_proposal, edit_summary,
+    CharacterFactApproval, RecordLoreDraft, approve_character_facts, body_digest, chapter_profile_review, chapter_record,
+    dismiss_profile_proposal, dismiss_proposal, edit_summary,
     lore_draft_source, prose_word_count, summary_path,
 )
 from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
@@ -782,6 +783,15 @@ def create_app(
             dismiss_proposal(workspace, chapter_id, edit.sha256, index)
             return chapter_record(workspace, chapter_id)
 
+    @app.post("/api/chapters/{chapter_id}/record/profile-proposals/{index}/dismiss")
+    def post_profile_proposal_dismiss(chapter_id: str, index: int, edit: DismissContinuity, request: Request):
+        with guard:
+            workspace = writable_workspace(request)
+            if chapter_id not in workspace.chapters:
+                raise HTTPException(404, "Chapter not found.")
+            dismiss_profile_proposal(workspace, chapter_id, edit.sha256, index)
+            return chapter_record(workspace, chapter_id)
+
     @app.put("/api/chapters/{chapter_id}/outline", deprecated=True)
     def save_outline(chapter_id: str, edit: EditOutline, request: Request):
         with guard:
@@ -883,12 +893,20 @@ def create_app(
             if chapter_id is not None and chapter_id not in workspace.chapters:
                 raise HTTPException(404, "Chapter not found.")
             result = profile_details(workspace, path, chapter_id)
+            review = chapter_profile_review(workspace, chapter_id, path) if chapter_id else None
+            if review:
+                result["chapter_profile_review"] = review
             return result | {"suggestions": mapping_suggestions(result["original"])}
 
     @app.put("/api/character-profile")
     def save_character_profile(options: EditProfile, request: Request):
         with guard:
-            return save_profile(writable_workspace(request), options)
+            workspace = writable_workspace(request)
+            if options.chapter_review_sha256:
+                review = chapter_profile_review(workspace, options.chapter_id, options.path) if options.chapter_id else None
+                if not review or review["stale"] or review["summary_sha256"] != options.chapter_review_sha256:
+                    raise HTTPException(409, "The chapter or Story Bible changed. Reopen the profile to review current proposals.")
+            return save_profile(workspace, options)
 
     @app.get("/api/character-images")
     def get_character_images(path: str, request: Request):
