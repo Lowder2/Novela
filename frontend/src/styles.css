@@ -374,6 +374,38 @@ dd { margin: 0; font-weight: 600; }
 .bible-entry .actions { margin-top: 0.7rem; }
 .bible-advanced { margin-top: 1.5rem; overflow-wrap: anywhere; }
 .chapter-record > .hint { margin-block: 0.5rem; }
+.record-feedback {
+  margin-block: 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+}
+.record-loading {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 0.65rem;
+  min-height: 15rem;
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.record-loading h3 { font: 1.35rem/1.3 var(--serif); }
+.record-loading p, .record-loading h3:only-child { margin: 0; }
+.record-loading > .hint { font-variant-numeric: tabular-nums; }
+.record-spinner {
+  width: 2rem;
+  height: 2rem;
+  border: 3px solid var(--line);
+  border-top-color: var(--green);
+  border-radius: 50%;
+  animation: record-spin 0.9s linear infinite;
+}
+@keyframes record-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .record-spinner { animation: none; } }
 .record-generation, .record-suggestions { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .record-generation > button, .record-suggestions details > button { margin-top: 0.65rem; }
 .record-suggestions details { overflow-wrap: anywhere; }
