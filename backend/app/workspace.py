@@ -1,6 +1,7 @@
 """Workspace validation, portable path boundaries, and atomic file replacement."""
 
 from contextlib import ExitStack
+from functools import cached_property
 from os import walk
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -163,6 +164,12 @@ class Workspace:
             safe_paths.append(path)
         return safe_paths
 
+    @cached_property
+    def character_connections(self) -> tuple[dict, dict]:
+        from .character_history import index_connections
+
+        return index_connections(self)
+
     def author_document(self, path: str, *, missing_ok: bool = False) -> Path:
         parts = path.split("/")
         if (len(parts) >= 2 and parts[0] in {"bible", "directives", "memory"}
@@ -173,6 +180,7 @@ class Workspace:
 
 
     def remove_chapter(self, chapter_id: str) -> str:
+        from .character_history import read_history
         from .character_profiles import read_profile
         from .context import previous_chapter_id
         from .continuity import read_records
@@ -205,6 +213,13 @@ class Workspace:
             doc = self.read(path)
             if doc.metadata.get("available_after") == chapter_id:
                 raise WorkspaceError(f"{path}: change available_after before deleting this chapter.")
+            if "source_summary_sha256" in doc.metadata and doc.metadata.get("source_chapter") == chapter_id:
+                raise WorkspaceError(f"{path}: resolve this entry's chapter source before deleting the chapter.")
+            if path.startswith("bible/characters/") and "character_history" in doc.metadata:
+                history = read_history(doc)
+                if (any(item.chapter_id == chapter_id for item in [*history.changes, *history.notes])
+                        or any(note.available_after == chapter_id for note in history.notes)):
+                    raise WorkspaceError(f"{path}: update the character history before deleting this chapter.")
             if path.startswith("bible/characters/") and "character_profile" in doc.metadata:
                 profile = read_profile(doc)
                 if profile and (any(item.after_chapter == chapter_id for item in profile.changes)

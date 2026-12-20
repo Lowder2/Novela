@@ -7,7 +7,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .bible import describe_entry
 from .bible_import import canonical_json, original_text, provenance, source_file
+from .character_history import CharacterHistory, StateChange, read_history, related_history, resolve_state, validate_history
 from .metadata import Document, WorkspaceError, edit_markdown, parse_markdown
 from .workspace import Workspace, replace_file, validate_id
 
@@ -84,7 +86,9 @@ class EditProfile(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     path: str
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    profile: Profile
+    profile: Profile | None
+    history: CharacterHistory | None = None
+    chapter_id: str | None = None
     writing_reference: str = Field(default="", max_length=MAX_VALUE)
     approve_reference: bool = False
 
@@ -170,12 +174,46 @@ def original_profile_text(workspace: Workspace, doc: Document) -> str:
     return doc.body
 
 
-def profile_details(workspace: Workspace, path: str) -> dict:
+def profile_details(workspace: Workspace, path: str, chapter_id: str | None = None) -> dict:
     if not is_character(path):
         raise WorkspaceError("Select a character Story Bible entry.")
     doc = workspace.read(path)
     profile = read_profile(doc)
-    return {"sha256": doc.sha256, "profile_version": 1 if profile else None,
+    history = read_history(doc)
+    incoming, linked, _ = related_history(workspace, doc, chapter_id, editor=True) if chapter_id else ([], [], {})
+    chapter_state, incoming_state = {}, {}
+    if chapter_id:
+        incoming_by_path = {}
+        for row in incoming:
+            incoming_by_path.setdefault(row["path"], []).append(row)
+        for phase in ("opening", "ending"):
+            ending = phase == "ending"
+            own = resolve_state(workspace, chapter_id, history, ending=ending)
+            chapter_state[phase] = [item.model_dump() for item in own.values()]
+            incoming_state[phase] = []
+            for rows in incoming_by_path.values():
+                directional = CharacterHistory(changes=[
+                    StateChange.model_validate({key: value for key, value in row.items() if key not in {"path", "character"}})
+                    for row in rows
+                ])
+                effective = resolve_state(workspace, chapter_id, directional, ending=ending)
+                incoming_state[phase].extend(
+                    item.model_dump() | {"path": rows[0]["path"], "character": rows[0]["character"]}
+                    for item in effective.values() if item.value
+                )
+    characters = []
+    if chapter_id:
+        for other_path in workspace.document_paths():
+            if is_character(other_path) and other_path != path:
+                try:
+                    characters.append(describe_entry(other_path, workspace.read(other_path)))
+                except WorkspaceError:
+                    continue
+    return {"history": history.model_dump(), "chapter_state": chapter_state, "incoming": incoming,
+            "characters": characters, "incoming_state": incoming_state,
+            "linked_notes": [describe_entry(item.path, item) | {"body": item.body,
+                              "source_chapter": item.metadata.get("source_chapter")} for item in linked],
+            "sha256": doc.sha256, "profile_version": 1 if profile else None,
             "profile": profile.model_dump(mode="json") if profile else None,
             "writing_reference": doc.body if profile else "",
             "reference_approved": profile is not None and reference_is_approved(doc, profile),
@@ -190,8 +228,20 @@ def save_profile(workspace: Workspace, options: EditProfile) -> dict:
     data = target.read_bytes()
     if doc.sha256 != options.sha256 or sha256(data).hexdigest() != options.sha256:
         raise WorkspaceError("The character entry changed. Reopen it before saving.")
+    if options.chapter_id is not None and options.chapter_id not in workspace.chapters:
+        raise WorkspaceError("Choose an existing chapter.")
     old = read_profile(doc)
     profile = options.profile
+    history = options.history if options.history is not None else read_history(doc)
+    validate_history(workspace, doc.path, history, profile or old)
+    fields = {"character_history": history.model_dump(exclude_none=True)} if options.history is not None else {}
+    if profile is None:
+        updated = edit_markdown(data, doc, doc.body, fields)
+        if target.read_bytes() != data:
+            raise WorkspaceError("The character entry changed during saving.")
+        if updated != data:
+            replace_file(target, updated)
+        return profile_details(Workspace(workspace.root), options.path, options.chapter_id)
     validate_profile(profile)
     dates = [change.after_chapter for change in profile.changes] + [
         outfit.available_after for outfit in profile.outfits if outfit.available_after is not None]
@@ -201,8 +251,8 @@ def save_profile(workspace: Workspace, options: EditProfile) -> dict:
     review = review_digest(profile, options.writing_reference)
     if options.approve_reference:
         ensure_free_text(options.writing_reference, blocked_values(profile))
-    fields = {"profile_version": 1, "character_profile": profile.model_dump(mode="json"),
-              "profile_review": review if options.approve_reference or doc.metadata.get("profile_review") == review else None}
+    fields.update(profile_version=1, character_profile=profile.model_dump(mode="json"),
+                  profile_review=review if options.approve_reference or doc.metadata.get("profile_review") == review else None)
     if old is None:
         body = doc.body.encode("utf-8")
         version = sha256(body).hexdigest()
@@ -219,7 +269,7 @@ def save_profile(workspace: Workspace, options: EditProfile) -> dict:
         raise WorkspaceError("The character entry changed during saving.")
     if updated != data:
         replace_file(target, updated)
-    return profile_details(Workspace(workspace.root), options.path)
+    return profile_details(Workspace(workspace.root), options.path, options.chapter_id)
 
 
 def mapping_suggestions(text: str) -> list[dict]:

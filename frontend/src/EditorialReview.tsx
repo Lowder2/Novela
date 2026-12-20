@@ -41,7 +41,8 @@ type Batch = {
 };
 type BatchPreview = {
   approval_id: string; estimated_cost_usd: number | null; max_cost_usd: number | null; unpriced_passes: Pass[];
-  passes: { kind: Pass; model: string; provider_url: string; sources: string[]; request_preview: object; estimated_input_tokens: number;
+  passes: { kind: Pass; model: string; provider_url: string; sources: string[]; source_tokens?: { source: string; estimated_tokens: number }[];
+    request_preview: object; estimated_input_tokens: number;
     estimated_total_tokens: number; max_completion_tokens: number | null; context_capacity: number | null;
     budget_status: string; estimated_cost_usd: number | null; max_cost_usd: number | null }[];
 };
@@ -203,7 +204,9 @@ function PreviewDetails({ preview }: { preview: BatchPreview }) {
         {pass.context_capacity ? ' / ' + pass.context_capacity.toLocaleString() + ' capacity' : ' · capacity unknown'}</p>
       <p className="hint">{reviewScope(pass.sources.length)}</p>
       {pass.sources.length > 0 && <ul className="sources">{pass.sources.map((path, index) =>
-        <li key={path + ':' + index}>{path}</li>)}</ul>}
+        <li key={path + ':' + index}>{path}
+          {pass.source_tokens?.[index] && <small className="hint"> · about {pass.source_tokens[index].estimated_tokens.toLocaleString()} tokens</small>}
+        </li>)}</ul>}
       <details>
         <summary>Exact outgoing payload<span className="visually-hidden"> for {labelFor(pass.kind)}</span></summary>
         <p className="hint">{pass.provider_url}</p>

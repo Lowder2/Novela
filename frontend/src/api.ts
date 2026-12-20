@@ -220,7 +220,15 @@ export type BibleEntry = BibleSummary & {
   sha256: string;
   source?: import('./BibleImport').ImportOrigin | null;
 };
+export type CharacterDestination = 'profile' | 'discrepancy' | 'outfit' | 'presentation' | 'condition' | 'relationship' | 'reference';
 export type LoreFact = {
+  index?: number;
+  destination?: CharacterDestination;
+  label?: string;
+  phase?: 'opening' | 'ending';
+  note_category?: string;
+  edited_value?: string;
+  related_title?: string;
   fact: string;
   evidence: string;
   kind?: 'ambiguous' | 'conflict';
@@ -240,6 +248,7 @@ export type ChapterRecord = {
   stale: boolean;
   suggestions: LoreSuggestion[];
   omitted_lore_suggestions?: number;
+  omitted_continuity_proposals?: number;
   known_lore_facts?: number;
   suggestions_issue?: string;
 };

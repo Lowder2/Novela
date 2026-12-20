@@ -1191,6 +1191,23 @@ export default function App() {
 
   function reviewLoreDraft(suggestion: LoreSuggestion, selected: LoreFact[]) {
     if (!project || !record?.summary) return;
+    if (selected.some(fact => fact.destination)) {
+      const approval = { chapter_id: chapterId, summary_sha256: record.summary.sha256, suggestion_id: suggestion.id,
+        facts: selected.map(fact => fact.index),
+        reference_edits: selected.flatMap(fact => fact.edited_value === undefined
+          ? [] : [{ index: fact.index, value: fact.edited_value }]) };
+      void perform('Saving character facts…', async () => {
+        const result = await api<{ entry: BibleEntry; record: ChapterRecord }>(recordRoute + '/characters', approval, project.workspace_id);
+        setRecord(result.record);
+        setBibleEntry(result.entry);
+        await loadFiles(chapterId, project.workspace_id);
+        setProfileChoices({});
+        setPreview(null);
+        setRecordPreview(null);
+        setNotice(suggestion.target_path ? 'Selected character changes saved.' : 'Character draft saved.');
+      });
+      return;
+    }
     const updateTitle = suggestion.target_path ? suggestion.subject : undefined;
     const chapterNumber = project.chapters.findIndex(item => item.id === chapterId) + 1;
     startBibleEntry({
@@ -1580,10 +1597,12 @@ export default function App() {
                   <button disabled={!!busy} type="button" onClick={() => { setError(''); setEditingBible(true); }}>Edit entry</button>
                 </div>
                 {bibleEntry.source && <ViewOriginal origin={bibleEntry.source} workspaceId={project.workspace_id} />}
-                <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />
+                {(bibleEntry.category !== 'character' || bibleEntry.body.trim()) &&
+                  <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />}
                 {bibleEntry.category === 'character' && <CharacterProfile key={bibleEntry.path} entry={bibleEntry}
                   completionSettingsKey={completionSettingsKey}
-                  workspaceId={project.workspace_id} chapters={project.chapters} onSave={async () => {
+                  workspaceId={project.workspace_id} chapters={project.chapters} chapterId={chapterId}
+                  renderMarkdown={text => <MarkdownProse text={text} empty="" />} onOpenEntry={openBible} onSave={async () => {
                     setBibleEntry(await api<BibleEntry>(documentRoute(bibleEntry.path, 'bible'), undefined, project.workspace_id));
                     await loadFiles(chapterId, project.workspace_id);
                     setProfileChoices({});

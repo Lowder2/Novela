@@ -126,3 +126,62 @@ def test_local_mapping_and_approved_selected_text_analysis(workspace, monkeypatc
     assert len(calls) == 1 and events[-1][1]["proposals"][0]["scope"] == "stable"
     assert not service.list_candidates("crossing")
     assert sha256(path.read_bytes()).hexdigest() == Workspace(workspace).read(MIRA).sha256
+
+
+def test_author_defined_attributes_reopen_and_keep_order_and_stable_references(workspace):
+    options = profile_options(workspace)
+    profile = options["profile"]
+    markings = {
+        "id": "tail-pattern", "group": "尾の特徴", "label": "尾紋 · Łuski", "visibility": "eligible",
+        "value": "**Two silver rings**\n\n- Visible in moonlight\n- Faint indoors",
+    }
+    trait = {
+        "id": "boundary", "group": "Przyjaźń", "label": "Granice osobiste", "visibility": "eligible",
+        "value": "Asks before sharing a secret.\n\n*Stops when asked.*", "section": "personality",
+    }
+    profile["fields"].extend([markings, trait])
+    profile["changes"].append({"field_id": markings["id"], "after_chapter": "lantern",
+                               "value": "**One silver ring**\n\n- Upper ring faded"})
+    first = save_profile(Workspace(workspace), EditProfile.model_validate(options))
+    reopened = profile_details(Workspace(workspace), MIRA)
+    assert reopened == first
+    options["sha256"] = reopened["sha256"]
+    profile = reopened["profile"]
+    fields = profile["fields"]
+    old_guild_field = fields[4].copy()
+    fields[-2]["label"] = "月光の尾紋"
+    fields.insert(0, fields.pop(-2))
+    options["profile"] = profile
+
+    for blank in ("label", "value"):
+        original = fields[0][blank]
+        fields[0][blank] = "  "
+        with pytest.raises(WorkspaceError, match="group, label and value"):
+            save_profile(Workspace(workspace), EditProfile.model_validate(options))
+        fields[0][blank] = original
+
+    save_profile(Workspace(workspace), EditProfile.model_validate(options))
+    actual = profile_details(Workspace(workspace), MIRA)["profile"]
+    assert actual["fields"][0] == markings | {"label": "月光の尾紋", "section": "appearance"}
+    assert actual["fields"][-1] == trait
+    assert next(field for field in actual["fields"] if field["id"] == "guild") == old_guild_field
+    assert actual["changes"][-1]["field_id"] == markings["id"]
+
+    for chapter, expected in (("lantern", markings["value"]), ("crossing", profile["changes"][-1]["value"])):
+        doc = Workspace(workspace)
+        draft = generate_preview(workspace, chapter)["request_preview"]
+        provider = MockVenice()
+        review = DraftGeneration(workspace, provider).editorial.prepare(ReviewOptions(
+            chapter_id=chapter, manuscript_sha256=doc.chapters[chapter].sha256, project_sha256=doc.project.sha256,
+            passes=[PassSettings(kind=kind, model=MODEL, context_paths=[MIRA]) for kind in ("appearance", "dialogue")],
+        ))
+        assert provider.requests == []
+        for item in review["passes"]:
+            text = json.loads(item["request_preview"]["messages"][1]["content"])["evidence"][0]["text"]
+            assert f"月光の尾紋: {expected}" in text and trait["value"] in text
+            assert text.index("月光の尾紋") < text.index("Hairstyle")
+            assert "Family secret" not in text and "A brass swallow" not in text
+        payload = draft["messages"][-1]["content"]
+        assert json.dumps(expected, ensure_ascii=False)[1:-1] in payload
+        assert json.dumps(trait["value"], ensure_ascii=False)[1:-1] in payload
+        assert "Family secret" not in payload and "A brass swallow" not in payload

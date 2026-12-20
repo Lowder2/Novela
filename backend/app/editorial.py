@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 
 PassKind = Literal["dialogue", "continuity", "sequencing", "prose", "appearance"]
 JOBS = {
-    "appearance": "Check visual and appearance continuity. Cite contradictions separately from opportunities to reintroduce a character through action, viewpoint or clothing fit. Flag repetitive reliance on a single feature. Allow deliberate changes and omissions.",
-    "dialogue": "Check dialogue and personality for unsupported shifts in voice, behavior or knowledge. Allow growth, humor, stress and deliberate formality.",
+    "appearance": "Check visual and appearance continuity. Cite contradictions separately from opportunities to reintroduce a character through action, viewpoint or clothing fit. Distinguish permanent features from opening outfit and temporary presentation. Allow changes shown in the chapter, disguises and omissions.",
+    "dialogue": "Check dialogue and personality for unsupported shifts in voice, behavior or knowledge. Distinguish established traits from temporary reactions justified by events, stress, relationships or deliberate choices.",
     "continuity": "Check lore and continuity, including chronology, promises, terminology and premature knowledge. Preserve uncertainty.",
     "sequencing": "Trace entrances, exits, movements and object transfers. Cite both sides of apparent physical or sequencing conflicts.",
     "prose": "Check repeated formulas, redundant explanation and flattened voice. Preserve intended rhythm, humor and unusual choices.",
@@ -124,6 +124,7 @@ class Member:
     kind: str
     request: PreparedCompletion
     evidence: tuple[str, ...]
+    context_paths: tuple[str, ...]
     evidence_hashes: tuple[tuple[str, str], ...]
     continuity: tuple[ExcerptChoice, ...]
     estimated_total: int
@@ -157,9 +158,13 @@ def review_capabilities(model: ModelInfo) -> dict:
 
 
 def _evidence(workspace: Workspace, chapter_id: str, options: Evidence):
-    references, chapters, _ = select_chapter_context(workspace, chapter_id, options.context_paths, options.profiles)
+    dependencies: dict[str, str] = {}
+    references, chapters, _ = select_chapter_context(
+        workspace, chapter_id, options.context_paths, options.profiles, dependencies=dependencies,
+    )
     documents = references + chapters
     snippets, hashes = selected_excerpts(workspace, chapter_id, options.continuity)
+    hashes.update(dependencies)
     hashes.update({doc.path: doc.sha256 for doc in documents})
     return documents, snippets, hashes
 
@@ -297,12 +302,14 @@ class EditorialReview:
                 input_tokens = estimate_tokens(request.body.decode("utf-8"))
                 budget = _completion_budget(input_tokens, limit, model, margin=MARGIN)
                 members.append(Member(settings.kind, request, tuple(item["text"] for item in sources),
-                                      tuple(hashes.items()), tuple(settings.continuity), budget["estimated_total_tokens"],
+                                      tuple(settings.context_paths), tuple(hashes.items()), tuple(settings.continuity), budget["estimated_total_tokens"],
                                       limit, settings.max_completion_tokens, structured, settings.structured))
                 previews.append({
                     "kind": settings.kind, "model": settings.model, "provider_url": request.url,
                     "request_preview": request.payload(),
                     "sources": [doc.path for doc in documents] + [excerpt["path"] for excerpt in snippets],
+                    "source_tokens": [{"source": item["source"], "estimated_tokens": estimate_tokens(item["text"])}
+                                      for item in sources],
                     "estimated_input_tokens": input_tokens, "max_completion_tokens": limit,
                     "estimated_total_tokens": budget["estimated_total_tokens"], "context_capacity": budget["context_capacity"],
                     "budget_status": budget["status"], "estimated_cost_usd": budget["estimated_cost_usd"],
@@ -363,8 +370,7 @@ class EditorialReview:
         records = [{"kind": member.kind, "requested_model": member.request.requested_model,
                     "status": "queued", "findings": [], "settings": {
                         "kind": member.kind, "model": member.request.requested_model,
-                        "context_paths": [path for path, _ in member.evidence_hashes
-                                          if not path.endswith("/continuity.md")],
+                        "context_paths": list(member.context_paths),
                         "continuity": [choice.model_dump() for choice in member.continuity],
                         "max_completion_tokens": member.completion_override,
                         "structured": member.prefer_structured,
