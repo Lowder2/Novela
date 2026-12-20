@@ -26,7 +26,7 @@ def describe_entry(path: str, document: Document | None = None) -> dict:
     raw_title = metadata.get("title")
     title = raw_title.strip() if isinstance(raw_title, str) else ""
     aliases = metadata.get("aliases")
-    return {
+    entry = {
         "path": path,
         "category": category,
         "title": title or fallback or PurePosixPath(path).stem,
@@ -37,6 +37,9 @@ def describe_entry(path: str, document: Document | None = None) -> dict:
         "available_after": metadata.get("available_after") if isinstance(metadata.get("available_after"), str) else None,
         "structured": document is not None,
     }
+    if isinstance(metadata.get("updates_entry"), str):
+        entry["updates_entry"] = metadata["updates_entry"]
+    return entry
 
 
 def read_entry(workspace: Workspace, path: str) -> dict:
@@ -57,6 +60,11 @@ def read_entry(workspace: Workspace, path: str) -> dict:
 
 def name_key(value: str) -> str:
     return " ".join(normalize("NFKC", value).casefold().split())
+
+
+def entry_id(path: str) -> str:
+    """Expose a stable identity without asking the model to return a file path."""
+    return sha256(path.encode("utf-8")).hexdigest()[:24]
 
 
 def duplicate_entries(workspace: Workspace, title: str, aliases: list[str]) -> list[dict]:
@@ -88,6 +96,7 @@ def check_availability(workspace: Workspace, after: str | None) -> None:
 
 def create_entry(
     workspace: Workspace, category: Category, title: str, body: str, aliases: list[str], after: str | None,
+    *, chapter_source: dict | None = None,
 ) -> dict:
     path = f"bible/{FOLDERS[category]}/{uuid4().hex}.md"
     target = workspace.resolve(path, missing_ok=True)
@@ -100,6 +109,8 @@ def create_entry(
         fields["aliases"] = aliases
     if after is not None:
         fields["available_after"] = after
+    if chapter_source:
+        fields.update(chapter_source)
     data = new_markdown(fields, body)
     document = parse_markdown(data.decode("utf-8"), path)
     replace_file(target, data)
@@ -121,6 +132,10 @@ def update_entry(
         changes["title"] = check_title(changes["title"])
     if "available_after" in changes:
         check_availability(workspace, changes["available_after"])
+        source = current.metadata.get("source_chapter") if "source_summary_sha256" in current.metadata else None
+        if source in workspace.order and (changes["available_after"] is None
+                or workspace.order.index(changes["available_after"]) < workspace.order.index(source)):
+            raise WorkspaceError("Choose the source chapter or a later chapter for availability.")
     if "available_after" in changes and changes["available_after"] is None:
         changes.pop("available_after")
         if "available_after" in current.metadata:

@@ -13,11 +13,11 @@ from threading import Event, Lock
 from uuid import uuid4
 
 from .chapter_records import (
-    INSTRUCTION, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
+    BIBLE_INSTRUCTION, INSTRUCTION, PROPOSAL_INSTRUCTION, ChapterAnalysis, ExtendedAnalysis,
     body_digest, prose_word_count, read_summary, save_analysis,
 )
 from .continuity import ExcerptChoice, selected_excerpts
-from .context import build_context, estimate_tokens
+from .context import ChapterBibleContext, build_context, chapter_bible_context, estimate_tokens
 from .character_profiles import ProfileChoice
 from .metadata import WorkspaceError, manuscript_bytes
 from .providers import (
@@ -50,6 +50,7 @@ class _PendingDraft:
     propose_continuity: bool = False
     editorial: bool = False
     structured_analysis: bool = False
+    chapter_bible: ChapterBibleContext | None = None
 
 
 _generation_lock = Lock()
@@ -275,7 +276,7 @@ class DraftGeneration:
 
     def prepare_chapter_record(
         self, chapter_id: str, model: str, source_body_sha256: str, regenerate: bool = False,
-        propose_continuity: bool = False,
+        propose_continuity: bool = False, excluded_bible_paths: list[str] | None = None,
     ) -> dict:
         with _exclusive_generation():
             _require_direct_path(self._root)
@@ -295,9 +296,12 @@ class DraftGeneration:
             structured = supports_response_schema(model_info)
             analysis_model = ExtendedAnalysis if propose_continuity else ChapterAnalysis
             limit = self.completion_limits.effective(None)
+            bible = chapter_bible_context(workspace, chapter_id, tuple(excluded_bible_paths or ()))
             request = self._provider.prepare_completion(model, [
-                {"role": "system", "content": INSTRUCTION + (PROPOSAL_INSTRUCTION if propose_continuity else "")},
+                {"role": "system", "content": INSTRUCTION + BIBLE_INSTRUCTION
+                    + (PROPOSAL_INSTRUCTION if propose_continuity else "")},
                 {"role": "user", "content": chapter.body},
+                {"role": "user", "content": json.dumps({"story_bible": bible.rows}, ensure_ascii=False, separators=(",", ":"))},
             ], limit, response_schema=analysis_model.model_json_schema() if structured else None)
             input_tokens = estimate_tokens(request.body.decode("utf-8"))
             budget = _completion_budget(input_tokens, limit, model_info)
@@ -305,13 +309,18 @@ class DraftGeneration:
                 uuid4().hex, request, chapter_id, ((chapter.path, digest),),
                 budget["estimated_total_tokens"], budget["context_capacity"],
                 False, "chapter_record", "quick", None, 0, summary.sha256 if summary else None,
-                propose_continuity=propose_continuity, structured_analysis=structured,
+                propose_continuity=propose_continuity, structured_analysis=structured, chapter_bible=bible,
             )
+            warnings = list(bible.warnings)
+            if budget["status"] == "unknown":
+                warnings.append("Model context capacity is unknown.")
+            elif budget["status"] == "exceeded":
+                warnings.append("The request exceeds model capacity. Deselect Story Bible contents or choose a model with more capacity, then preview again.")
             return {
                 "approval_id": self._pending.approval_id, "provider_url": request.url,
                 "request_preview": request.payload(),
-                "manifest": [{"path": chapter.path, "estimated_tokens": estimate_tokens(chapter.body)}],
-                "warnings": ["Model context capacity is unknown."] if budget["status"] == "unknown" else [],
+                "manifest": [{"path": chapter.path, "estimated_tokens": estimate_tokens(chapter.body)}, *bible.manifest],
+                "warnings": warnings,
                 "budget": budget,
             }
 
@@ -349,6 +358,10 @@ class DraftGeneration:
                 summary = read_summary(workspace, draft.chapter_id)
                 if (summary.sha256 if summary else None) != draft.summary_sha256:
                     raise WorkspaceError("The summary changed.")
+                if draft.chapter_bible is not None:
+                    current = chapter_bible_context(workspace, draft.chapter_id, draft.chapter_bible.excluded_paths)
+                    if current.sha256 != draft.chapter_bible.sha256:
+                        raise WorkspaceError("The Story Bible changed.")
             else:
                 selected_excerpts(workspace, draft.chapter_id, list(draft.continuity))
                 for path, expected in draft.source_hashes:
@@ -401,6 +414,9 @@ class DraftGeneration:
         if record_run:
             request["source_body_sha256"] = draft.source_hashes[0][1]
             del request["source_hashes"], request["draft_mode"], request["selection"]
+            if draft.chapter_bible is not None:
+                request["story_bible_sha256"] = draft.chapter_bible.sha256
+                request["story_bible_sources"] = draft.chapter_bible.source_hashes
         if draft.editorial:
             request["editorial_revision"] = True
         if draft.continuity:
@@ -483,7 +499,7 @@ class DraftGeneration:
                 if record_run and result["status"] == "completed":
                     saved = save_analysis(
                         self._root, draft.chapter_id, draft.source_hashes[0][1], draft.summary_sha256,
-                        directory, candidate.getvalue(), cancelled, draft.propose_continuity,
+                        directory, candidate.getvalue(), cancelled, draft.propose_continuity, draft.chapter_bible,
                     )
                     if not saved:
                         result.update(status="cancelled")

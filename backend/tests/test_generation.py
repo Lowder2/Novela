@@ -477,6 +477,10 @@ def test_chapter_analysis_format_is_previewed_and_validated(workspace, generatio
             schema = payload["response_format"]["json_schema"]["schema"]
             assert "continuity_proposals" in schema["required"]
             assert schema["$defs"]["Proposal"]["required"] == ["kind", "subjects", "description", "evidence"]
+            lore = schema["$defs"]["AnalysisLoreSuggestion"]
+            assert {"kind", "entry_id"} <= set(lore["required"])
+            assert lore["properties"]["entry_id"] == {"type": "string"}
+            assert set(lore["properties"]["kind"]["enum"]) == {"new", "addition", "known", "ambiguous", "conflict"}
         else:
             assert "response_format" not in payload
         result = service.run(preview["approval_id"])

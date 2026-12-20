@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { BibleCategory, BibleChanges, BibleEntry, BibleSeed, BibleSummary, ChapterSummary, NewBibleEntry } from './api';
+import type { BibleCategory, BibleChanges, BibleEntry, BibleSeed, BibleSummary, ChapterSummary, LoreFact, NewBibleEntry } from './api';
 
 const categories: Record<BibleCategory, string> = {
   character: 'Character',
@@ -16,6 +16,22 @@ export function matchesBible(entry: BibleSummary, search: string) {
   const normalize = (text: string) => text.normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ');
   const query = normalize(search);
   return !query || [entry.title, ...entry.aliases].some(name => normalize(name).includes(query));
+}
+
+export function LoreEvidence({ facts }: { facts: LoreFact[] }) {
+  return (
+    <details className="lore-evidence">
+      <summary>View manuscript evidence</summary>
+      <dl>
+        {facts.map(({ fact, evidence }, index) => (
+          <div key={index}>
+            <dt>{fact}</dt>
+            <dd><blockquote>{evidence}</blockquote></dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
 }
 
 export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches, onCreate, onSave, onCancel }: {
@@ -38,6 +54,7 @@ export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches
   const [status, setStatus] = useState(entry?.status ?? '');
   const [after, setAfter] = useState(entry?.available_after ?? seed?.available_after ?? '');
   const unknownChapter = after && !chapters.some(chapter => chapter.id === after);
+  const earliestChapter = seed ? chapters.findIndex(chapter => chapter.id === seed.available_after) : 0;
 
   function submit(confirm: boolean) {
     const names = aliases.split('\n').map(name => name.trim()).filter(Boolean);
@@ -45,6 +62,7 @@ export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches
       onCreate({
         category, title: title.trim(), body, aliases: names, available_after: after || null,
         confirmed_duplicates: confirm ? matches.map(match => match.path) : [],
+        record_suggestion: seed?.recordSuggestion,
       });
       return;
     }
@@ -62,9 +80,10 @@ export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches
 
   return (
     <form className="chapter-editor bible-editor" onSubmit={event => { event.preventDefault(); submit(false); }}>
-      <h1>{entry ? 'Edit entry' : 'New Story Bible entry'}</h1>
+      <h1>{entry ? 'Edit entry' : seed?.updateTitle ? 'Review dated Story Bible addition' : 'New Story Bible entry'}</h1>
       <fieldset disabled={busy}>
-        {entry ? <p className="hint">{categoryLabel(entry.category)}</p> : <>
+        {seed?.updateTitle ? <p className="hint">Dated lore linked to {seed.updateTitle}.</p>
+          : entry ? <p className="hint">{categoryLabel(entry.category)}</p> : <>
           <label htmlFor="bible-category">Category</label>
           <select id="bible-category" value={category} onChange={event => {
             setCategory(event.target.value as BibleCategory);
@@ -80,6 +99,7 @@ export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches
         <label htmlFor="bible-body">Content (Markdown)</label>
         <textarea id="bible-body" rows={12} required={!entry}
           value={body} onChange={event => { setBody(event.target.value); clearMatches(); }} />
+        {seed && <LoreEvidence facts={seed.sourceFacts} />}
         {entry && <>
           <label htmlFor="bible-status">Status</label>
           <select id="bible-status" value={status} onChange={event => setStatus(event.target.value)}>
@@ -92,10 +112,12 @@ export function BibleEditor({ entry, seed, chapters, busy, matches, clearMatches
         <div className="bible-fields">
           <label htmlFor="bible-after">Available after</label>
           <select id="bible-after" value={after} onChange={event => setAfter(event.target.value)}>
-            <option value="">From the beginning</option>
+            {!seed && <option value="">From the beginning</option>}
             {unknownChapter && <option value={after}>{after} (missing chapter)</option>}
             {chapters.map((chapter, index) => (
-              <option key={chapter.id} value={chapter.id}>{index + 1}. {chapter.title}</option>
+              <option key={chapter.id} value={chapter.id} disabled={index < earliestChapter}>
+                {index + 1}. {chapter.title}
+              </option>
             ))}
           </select>
           <label htmlFor="bible-aliases">Aliases (one per line)</label>

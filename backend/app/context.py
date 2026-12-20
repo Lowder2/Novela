@@ -2,12 +2,13 @@
 
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from math import ceil
 from pathlib import Path
 from unicodedata import normalize
 
-from .bible import describe_entry
+from .bible import describe_entry, entry_id
 from .bible_import import assert_reviewed
 from .chapter_records import body_digest, read_summary
 from .character_profiles import ProfileChoice, is_character, read_profile, render_profile
@@ -53,10 +54,15 @@ def _check_earlier_chapter(path: str, chapter_id: str, boundary: int, order: lis
 
 
 def _check_timeline(document: Document, boundary: int, order: list[str]) -> None:
-    if "available_after" in document.metadata:
-        after = required_text(document, "available_after")
+    fields = ["available_after"]
+    if "source_summary_sha256" in document.metadata and document.path.startswith("bible/"):
+        fields.append("source_chapter")
+    for field in fields:
+        if field not in document.metadata:
+            continue
+        after = required_text(document, field)
         if after not in order:
-            raise WorkspaceError(f"{document.path}: unknown available_after chapter")
+            raise WorkspaceError(f"{document.path}: unknown {field} chapter")
         if order.index(after) > boundary:
             raise WorkspaceError(f"{document.path}: not eligible at the target timeline")
 
@@ -70,6 +76,71 @@ def _check_canon(document: Document, warnings: list[str]) -> None:
         warnings.append(f"{document.path}: untagged reference requires author review")
     elif status != "canon":
         raise WorkspaceError(f"{document.path}: reference status must be canon")
+
+
+@dataclass(frozen=True)
+class ChapterBibleContext:
+    rows: list[dict]
+    manifest: list[dict]
+    warnings: list[str]
+    source_hashes: dict[str, str | None]
+    timeline_sha256: str
+    excluded_paths: tuple[str, ...]
+
+    @property
+    def sha256(self) -> str:
+        return sha256(json.dumps(
+            [self.rows, self.source_hashes, self.timeline_sha256], ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+
+
+def chapter_bible_context(
+    workspace: Workspace, chapter_id: str, excluded_paths: tuple[str, ...] = (),
+) -> ChapterBibleContext:
+    """Send the identity index and eligible comparison text independently."""
+    boundary = _timeline_boundary(workspace.chapters[chapter_id], chapter_id, workspace.order)
+    timeline = [workspace.order, boundary, workspace.chapters[chapter_id].metadata["canon_status"]]
+    timeline_sha256 = sha256(json.dumps(timeline).encode("utf-8")).hexdigest()
+    rows, manifest, warnings, hashes = [], [], [], {}
+    paths = [path for path in workspace.document_paths() if path.startswith("bible/")]
+    path_set = set(paths)
+    excluded = set(excluded_paths)
+    if excluded - path_set:
+        raise WorkspaceError("A Story Bible context choice is no longer available. Reopen the chapter record.")
+    for path in paths:
+        document = None
+        try:
+            document = workspace.read(path)
+        except WorkspaceError as error:
+            warnings.append(str(error))
+        entry = describe_entry(path, document)
+        identity = {key: entry[key] for key in ("title", "aliases", "category", "status")}
+        row = {"entry_id": entry_id(path), **identity}
+        hashes[path] = document.sha256 if document is not None else None
+        if document is not None:
+            target = document.metadata.get("updates_entry")
+            if isinstance(target, str) and target in path_set:
+                row["updates_entry_id"] = entry_id(target)
+        comparable = False
+        if document is not None and entry["status"] == "canon":
+            try:
+                _check_canon(document, [])
+                _check_timeline(document, boundary, workspace.order)
+                assert_reviewed(workspace, document)
+                profile = read_profile(document)
+                text = render_profile(workspace, document, profile, boundary, None)[0] if profile else document.body
+                comparable = True
+                if path not in excluded:
+                    row["established_content"] = text
+            except WorkspaceError as error:
+                comparable = False
+                warnings.append(str(error))
+        rows.append(row)
+        manifest.append({
+            "path": path, "title": entry["title"], "estimated_tokens": estimate_tokens(json.dumps(row, ensure_ascii=False)),
+            "comparison": "established_content" in row, "can_compare": comparable,
+        })
+    return ChapterBibleContext(rows, manifest, warnings, hashes, timeline_sha256, excluded_paths)
 
 
 def select_chapter_context(

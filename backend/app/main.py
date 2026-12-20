@@ -29,7 +29,10 @@ from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis,
 from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_images, remove_image
 from .providers import vision_image_limit
 from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, render_profile, save_profile
-from .chapter_records import body_digest, chapter_record, dismiss_proposal, edit_summary, prose_word_count, summary_path
+from .chapter_records import (
+    RecordLoreDraft, body_digest, chapter_record, dismiss_proposal, edit_summary,
+    lore_draft_source, prose_word_count, summary_path,
+)
 from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
 from .context import _timeline_boundary, estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
 from .generation import DraftGeneration, GenerationError
@@ -173,6 +176,7 @@ class CreateBibleEntry(WorkspaceTitle):
     aliases: list[str] = Field(default_factory=list)
     available_after: str | None = None
     confirmed_duplicates: list[str] = Field(default_factory=list)
+    record_suggestion: RecordLoreDraft | None = None
 
 
 class EditBibleEntry(BaseModel):
@@ -205,6 +209,7 @@ class PreviewChapterRecord(BaseModel):
     model: str
     regenerate: bool = False
     propose_continuity: bool = False
+    excluded_bible_paths: list[str] = Field(default_factory=list)
 
 
 class EditChapterRecord(BaseModel):
@@ -1025,12 +1030,16 @@ def create_app(
             if not options.body.strip():
                 raise WorkspaceError("Provide some Markdown content for the entry.")
             check_availability(workspace, options.available_after)
+            source, existing_matches = lore_draft_source(
+                workspace, options.record_suggestion, options.category, options.available_after,
+            ) if options.record_suggestion else ({}, [])
             aliases = [name.strip() for name in options.aliases if name.strip()]
-            matches = duplicate_entries(workspace, title, aliases)
+            matches = list({item["path"]: item for item in
+                            duplicate_entries(workspace, title, aliases) + existing_matches}.values())
             if {match["path"] for match in matches} - set(options.confirmed_duplicates):
                 return JSONResponse({"matches": matches}, status_code=200)
             return {"entry": create_entry(workspace, options.category, title, options.body, aliases,
-                                          options.available_after)}
+                                          options.available_after, chapter_source=source)}
 
     @app.get("/api/bible/{path:path}")
     def get_bible_entry(path: str, request: Request):
