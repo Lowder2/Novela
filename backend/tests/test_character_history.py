@@ -154,6 +154,202 @@ def seed_helena(workspace):
     return profile
 
 
+def attribute(subject, section, group, label, value, evidence, **fields):
+    return {"category": "character", "subject": subject, "destination": "profile", "kind": "new",
+            "entry_id": "", "section": section, "group": group, "label": label, "value": value,
+            "evidence": evidence} | fields
+
+
+def test_finish_chapter_prepopulates_only_selected_custom_attributes(api, workspace):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    chapter = "lantern"
+    source = Workspace(workspace).chapters[chapter]
+    markings = "Neri had two silver rings on the tip of her tail."
+    eyes = "Neri's eyes were gold."
+    trait = "Neri never named a source, even when offered a pardon."
+    write_document(workspace, source.path, source.metadata, "\n".join((markings, eyes, trait)) + "\n")
+    facts = [
+        attribute("Neri", "appearance", "Tail details", "Tail bands", "Two silver rings at the tip", markings),
+        attribute("Neri", "appearance", "Face and hair", "Eyes", "Gold", eyes),
+        attribute("Neri", "appearance", "Face", "Eye Colour", "Gold", eyes),
+        attribute("Neri", "personality", "Professional ethics", "Source protection", "Never names a source", trait),
+        attribute("Neri", "appearance", "Build", "Stature", "Tall", "Neri stood tall."),
+        attribute("Neri", "appearance", " ", "Unspecified detail", "Tall", markings),
+    ]
+    record = analyze(port, provider, workspace, chapter, facts)
+    group, = record["suggestions"]
+    assert record["known_lore_facts"] == 1
+    assert record["omitted_lore_suggestions"] == 2
+    assert [item["label"] for item in group["facts"]] == ["Tail bands", "Eye color", "Source protection"]
+    selected = [item["index"] for item in group["facts"] if item["label"] != "Eye color"]
+    result = save_facts(port, chapter, record, group, selected)
+    entry = result["entry"]
+    assert entry["status"] == "draft"
+    profile = read_profile(Workspace(workspace).read(entry["path"]))
+    assert [(field.section, field.group, field.label, field.value) for field in profile.fields] == [
+        ("appearance", "Tail details", "Tail bands", "Two silver rings at the tip"),
+        ("personality", "Professional ethics", "Source protection", "Never names a source"),
+    ]
+    assert [field.model_extra["provenance"]["evidence"] for field in profile.fields] == [markings, trait]
+
+
+def test_finish_chapter_profile_additions_and_corrections_require_editor_save(api, workspace):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    before = seed_helena(workspace)
+    chapter = "lantern"
+    source = Workspace(workspace).chapters[chapter]
+    eyes = "Helena's natural eyes were blue."
+    speaking = "Helena always spoke in measured phrases, pausing between clauses."
+    custom = "Helena had a silver crescent embedded in her left thumbnail."
+    lashes = "Helena's lashes were grey."
+    prose = "\n".join((eyes, speaking, custom, lashes)) + "\n"
+    write_document(workspace, source.path, source.metadata, prose)
+    identity = {"entry_id": entry_id(HELENA), "kind": "addition"}
+    facts = [
+        attribute("Helena", "appearance", "Face", "Eye Colour", "Blue", eyes, **identity),
+        attribute("Helena", "appearance", "Face", "Eyes", "Blue", eyes, **identity),
+        attribute("Helena", "personality", "Dialogue", "Phrasing", "Measured, with pauses between clauses", speaking,
+                  field_id="voice", classification="refinement", **identity),
+        attribute("Helena", "appearance", "Hands", "Thumbnail inlay", "Silver crescent in left thumbnail", custom, **identity),
+        attribute("Helena", "appearance", "Face", "Lashes", "Grey", lashes, field_id="optional", **identity),
+        attribute("Helena", "appearance", "Face", "Lashes", "Grey", lashes, **identity),
+    ]
+    record = analyze(port, provider, workspace, chapter, facts)
+    comparison = json.loads(provider.requests[-1].payload()["messages"][2]["content"])["story_bible"]
+    row = next(item for item in comparison if item["entry_id"] == identity["entry_id"])
+    assert {field["id"]: field["value"] for field in row["profile_fields"]} == {"eyes": "Amber", "voice": "Measured"}
+    assert "Selection-only lashes" not in row["established_content"]
+    assert "Private lantern vow" not in row["established_content"]
+    assert record["known_lore_facts"] == 1 and record["omitted_lore_suggestions"] == 1
+    group, = record["suggestions"]
+    correction, voice, addition, lashes_correction = group["facts"]
+    assert (correction["destination"], correction["label"], correction["field_id"]) == ("discrepancy", "Eye color", "eyes")
+    assert (voice["destination"], voice["label"], voice["field_id"]) == ("discrepancy", "Speech", "voice")
+    assert (correction["classification"], correction["existing_value"]) == ("conflict", "Amber")
+    assert (voice["classification"], voice["existing_value"]) == ("refinement", "Measured")
+    assert addition["destination"] == "profile" and addition["group"] == "Hands"
+    assert addition["classification"] == "new"
+    assert lashes_correction["field_id"] == "optional" and lashes_correction["destination"] == "discrepancy"
+    original = (workspace / HELENA).read_bytes()
+    for item in group["facts"]:
+        save_facts(port, chapter, record, group, [item["index"]], status=422)
+    status, details, _ = request(port, f"/api/character-profile/{HELENA}?chapter_id={chapter}", headers=HEADERS)
+    assert status == 200
+    review = details["chapter_profile_review"]
+    assert review["stale"] is False and review["facts"] == group["facts"]
+    assert [item["evidence"] for item in review["facts"]] == [eyes, speaking, custom, lashes]
+    assert (workspace / HELENA).read_bytes() == original
+
+    proposed = details["profile"]
+    proposed["fields"][0]["value"] = correction["fact"]
+    proposed["fields"][3]["value"] = lashes_correction["fact"]
+    proposed["fields"].append({"id": "thumbnail-inlay", "group": addition["group"], "label": addition["label"],
+                               "section": addition["section"], "value": addition["fact"], "visibility": "selected"})
+    editor_save = {"path": HELENA, "sha256": details["sha256"], "chapter_id": chapter, "profile": proposed,
+                   "chapter_review_sha256": review["summary_sha256"]}
+    write_document(workspace, source.path, source.metadata, prose + "A bell rang.\n")
+    status, _, _ = request(port, "/api/character-profile", editor_save, method="PUT", headers=HEADERS)
+    assert status == 409
+    assert (workspace / HELENA).read_bytes() == original
+    write_document(workspace, source.path, source.metadata, prose)
+    status, _, _ = request(port, "/api/character-profile", editor_save, method="PUT", headers=HEADERS)
+    assert status == 200
+    profile = read_profile(Workspace(workspace).read(HELENA))
+    assert profile.fields[0] == before.fields[0].model_copy(update={"value": "Blue"})
+    assert profile.fields[1:3] == before.fields[1:3]
+    assert profile.fields[3] == before.fields[3].model_copy(update={"value": "Grey"})
+    assert profile.fields[-1].visibility == "selected"
+    assert profile.changes == before.changes
+
+
+def test_finish_chapter_flags_duplicate_matches_and_keeps_outfits_out_of_profile(api, workspace):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    profile = seed_helena(workspace)
+    profile.fields.append(profile.fields[0].model_copy(update={"id": "eye-copy", "label": "Eye-Colour"}))
+    update_metadata(workspace, HELENA, character_profile=profile.model_dump(), profile_review=review_digest(profile, ""))
+    chapter = "lantern"
+    source = Workspace(workspace).chapters[chapter]
+    eyes = "Helena's natural eyes were blue."
+    outfit = "Helena pulled on a traveling cloak before she left the archive."
+    write_document(workspace, source.path, source.metadata, f"{eyes}\n{outfit}\n")
+    target = {"entry_id": entry_id(HELENA), "kind": "addition"}
+    facts = [
+        attribute("Helena", "appearance", "Face", "Eyes", "Blue", eyes, field_id="eyes", **target),
+        attribute("Helena", "appearance", "Face", "Eyes", "Blue", eyes, field_id="nonexistent", **target),
+        attribute("Helena", "appearance", "Face", "Eyes", "Blue", eyes, field_id="eyes",
+                  entry_id=entry_id(MIRA), kind="addition"),
+        attribute("Helena", "appearance", "Face", "Eyes", "Blue", eyes, entry_id="f" * 24, kind="addition"),
+        attribute("Helena", "appearance", "Presentation", "Clothing", "Traveling cloak", outfit,
+                  classification="chapter_state", **target),
+    ]
+    record = analyze(port, provider, workspace, chapter, facts)
+    group, = record["suggestions"]
+    ambiguity, chapter_state = group["facts"]
+    assert record["omitted_lore_suggestions"] == 3
+    assert ambiguity["match_ambiguous"] is True and "field_id" not in ambiguity
+    assert (chapter_state["destination"], chapter_state["classification"]) == ("outfit", "chapter_state")
+    save_facts(port, chapter, record, group, [ambiguity["index"]], status=422)
+
+    dismissal = f"/api/chapters/{chapter}/record/profile-proposals/{ambiguity['index']}/dismiss"
+    before = (workspace / HELENA).read_bytes()
+    assert request(port, dismissal, {"sha256": "f" * 64}, headers=HEADERS)[0] == 422
+    assert request(port, dismissal, {"sha256": record["summary"]["sha256"]}, headers=HEADERS)[0] == 200
+    assert (workspace / HELENA).read_bytes() == before
+    record = request(port, f"/api/chapters/{chapter}/record", headers=HEADERS)[1]
+    group, = record["suggestions"]
+    assert group["facts"] == [chapter_state]
+    save_facts(port, chapter, record, group, [chapter_state["index"]])
+    saved = Workspace(workspace).read(HELENA)
+    assert read_profile(saved) == profile
+    assert read_history(saved).changes[-1].value == "Traveling cloak"
+    repeated = analyze(port, provider, workspace, chapter, facts, regenerate=True)
+    assert repeated["known_lore_facts"] == 1
+    assert repeated["suggestions"][0]["facts"][0]["match_ambiguous"] is True
+
+
+def test_finish_chapter_uses_timeline_profile_values_and_invalidates_changed_refs(api, workspace):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    seed_helena(workspace)
+    chapter = "crossing"
+    source = Workspace(workspace).chapters[chapter]
+    speech = "As before, Helena spoke in measured, plain words."
+    conflicting_speech = "Helena corrected the record: she had always spoken in measured phrases without using plain words."
+    eyes = "Helena's natural eyes were blue."
+    write_document(workspace, source.path, source.metadata | {"timeline_after": "lantern"},
+                   f"{speech}\n{conflicting_speech}\n{eyes}\n")
+    target = {"entry_id": entry_id(HELENA), "kind": "addition"}
+    facts = [
+        attribute("Helena", "personality", "Personality and voice", "Speech", "Measured, now with plain words", speech,
+                  field_id="voice", **target),
+        attribute("Helena", "personality", "Personality and voice", "Speech", "Measured", conflicting_speech,
+                  field_id="voice", **target),
+        attribute("Helena", "appearance", "Face and hair", "Eye color", "Blue", eyes, **target),
+    ]
+    record = analyze(port, provider, workspace, chapter, facts)
+    assert record["known_lore_facts"] == 1
+    group, = record["suggestions"]
+    voice_conflict, eye_conflict = group["facts"]
+    assert voice_conflict["classification"] == eye_conflict["classification"] == "conflict"
+    assert voice_conflict["existing_value"] == "Measured, now with plain words"
+    comparison = json.loads(provider.requests[-1].payload()["messages"][2]["content"])["story_bible"]
+    row = next(item for item in comparison if item["entry_id"] == target["entry_id"])
+    assert next(field for field in row["profile_fields"] if field["id"] == "voice")["value"] == "Measured, now with plain words"
+
+    detail_route = f"/api/character-profile/{HELENA}?chapter_id={chapter}"
+    details = request(port, detail_route, headers=HEADERS)[1]
+    assert details["chapter_profile_review"]["stale"] is False
+    update_metadata(workspace, HELENA, aliases=["High Priestess", "Archivist"])
+    assert request(port, detail_route, headers=HEADERS)[1]["chapter_profile_review"]["stale"] is True
+    old_edit = {"path": HELENA, "sha256": details["sha256"], "chapter_id": chapter, "profile": details["profile"]}
+    assert request(port, "/api/character-profile", old_edit, method="PUT", headers=HEADERS)[0] == 422
+    old_edit["chapter_review_sha256"] = record["summary"]["sha256"]
+    assert request(port, "/api/character-profile", old_edit, method="PUT", headers=HEADERS)[0] == 409
+
+
 def test_existing_changes_use_chapter_phases_and_shared_draft_review_context(api, workspace):
     port, provider = api
     request(port, "/api/workspaces", {"workspace_id": "1"})

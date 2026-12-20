@@ -419,6 +419,28 @@ dd { margin: 0; font-weight: 600; }
 .record-suggestion fieldset { margin-top: 0.65rem; }
 .record-suggestion .context-choice { margin: 0.4rem 0; }
 .record-suggestion-actions { align-items: center; }
+.profile-proposal {
+  margin-block: 0.8rem;
+  padding: 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper);
+}
+.profile-proposal > header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.35rem 1rem; margin-bottom: 0.75rem; }
+.profile-proposal h4 { margin: 0; }
+.profile-proposal > header span { font-size: 0.85rem; font-weight: 600; color: var(--green); }
+.profile-proposal[data-classification='conflict'] > header span { color: #883522; }
+.profile-proposal-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 0.5rem; margin: 0 0 0.75rem; }
+.profile-proposal-values > div { min-width: 0; overflow-wrap: anywhere; padding: 0.7rem; border-radius: 4px; background: #ecefe6; }
+.profile-proposal-values > div:last-child { background: #eeeae0; }
+.profile-proposal[data-classification='conflict'] .profile-proposal-values > div:last-child { background: #f2e4df; }
+.profile-proposal-values dt { font-weight: 600; font-size: 0.85rem; margin-bottom: 0.4rem; }
+.profile-proposal-values dd { margin: 0; }
+.profile-proposal-values dd p:last-child { margin-bottom: 0; }
+.profile-proposal blockquote { margin: 0.4rem 0 0.8rem; border-inline-start: 2px solid var(--line); padding-inline-start: 0.7rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal-manuscript { max-height: 27rem; overflow: auto; padding: 0.9rem; background: #fffcf5; border: 1px solid var(--line); margin-top: 0.7rem; }
+.proposal-manuscript > .actions { position: sticky; top: 0; background: #fffcf5; justify-content: space-between; padding-block: 0.25rem; }
+.proposal-manuscript mark { scroll-margin-block: 3.5rem; }
 .lore-evidence { margin-block: 0.65rem; overflow-wrap: anywhere; }
 .lore-evidence dd { margin: 0; }
 .lore-evidence blockquote {

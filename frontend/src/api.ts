@@ -221,10 +221,17 @@ export type BibleEntry = BibleSummary & {
   source?: import('./BibleImport').ImportOrigin | null;
 };
 export type CharacterDestination = 'profile' | 'discrepancy' | 'outfit' | 'presentation' | 'condition' | 'relationship' | 'reference';
+export type ProfileSection = 'appearance' | 'personality';
 export type LoreFact = {
   index?: number;
   destination?: CharacterDestination;
   label?: string;
+  section?: ProfileSection;
+  group?: string;
+  field_id?: string;
+  classification?: 'known' | 'new' | 'refinement' | 'conflict' | 'chapter_state';
+  match_ambiguous?: boolean;
+  existing_value?: string;
   phase?: 'opening' | 'ending';
   note_category?: string;
   edited_value?: string;

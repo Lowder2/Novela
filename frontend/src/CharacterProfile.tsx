@@ -1,18 +1,24 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, errorMessage, put, type BibleEntry, type BibleSummary, type ChapterSummary, type LibraryEntry, type ProfileChoice } from './api';
+import {
+  api, errorMessage, put, type BibleEntry, type BibleSummary, type ChapterSummary, type LibraryEntry,
+  type LoreFact, type ProfileChoice, type ProfileSection,
+} from './api';
 import { CharacterHistoryEditor, type CharacterHistory, type HistoryDetails } from './CharacterHistory';
+import { ProfileProposal } from './ChapterRecord';
 import { ProfileAttributes } from './ProfileAttributes';
 import { TextProfileAnalysis } from './ProfileAnalysis';
 import { VisualReferences } from './VisualReferences';
 
 type Visibility = 'private' | 'selected' | 'eligible';
-type Section = 'appearance' | 'personality';
-export type Attribute = { id: string; group: string; label: string; value: string; visibility: Visibility; section: Section };
+type Section = ProfileSection;
+export type Attribute = { id: string; group: string; label: string; value: string; visibility: Visibility; section: Section;
+  provenance?: object };
 type Outfit = { id: string; name: string; description: string; visibility: 'private' | 'selected'; available_after: string | null };
 type Change = { field_id: string; after_chapter: string; value: string };
 export type Profile = { fields: Attribute[]; outfits: Outfit[]; changes: Change[] };
 export type ProfileDetails = HistoryDetails & { sha256: string; profile_version: number | null; profile: Profile | null; writing_reference: string;
-  reference_approved: boolean; original: string; groups: Record<string, string[]>; suggestions?: Suggestion[] };
+  reference_approved: boolean; original: string; groups: Record<string, string[]>; suggestions?: Suggestion[];
+  chapter_profile_review?: { summary_sha256: string; source_body_sha256: string; stale: boolean; facts: LoreFact[] } };
 type Suggestion = Pick<Attribute, 'group' | 'label' | 'section' | 'value'> & { start: number; end: number; excerpt: string };
 const profileEndpoint = (path: string) => '/character-profile/' + path.split('/').map(encodeURIComponent).join('/');
 const isPersonality = (group: string) => group.startsWith('Personality');
@@ -58,6 +64,8 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [notice, setNotice] = useState('');
+  const [stagedFacts, setStagedFacts] = useState<number[]>([]);
+  const [requestedField, setRequestedField] = useState<{ id: string }>();
   const profileDirty = details && (JSON.stringify(details.profile ?? empty) !== JSON.stringify(profile) ||
     details.writing_reference !== reference);
   const historyDirty = !!details && JSON.stringify(details.history) !== JSON.stringify(history);
@@ -74,6 +82,8 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
     if (result.history) setHistory(result.history);
     setReference(result.writing_reference);
     setApprove(false);
+    setStagedFacts([]);
+    setRequestedField(undefined);
   }
   useEffect(() => {
     let current = true;
@@ -92,6 +102,18 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
   function update(item: Attribute) {
     setProfile(previous => ({ ...previous, fields: previous.fields.map(field => field.id === item.id ? item : field) }));
     setApprove(false);
+  }
+  const chapterReview = details?.chapter_profile_review;
+  function useChapterAttribute(fact: LoreFact) {
+    const { index, section, group, label } = fact;
+    if (!chapterReview || chapterReview.stale || index === undefined || !section || !group || !label ||
+        fact.destination !== 'profile' || fact.field_id || fact.match_ambiguous) return;
+    const provenance = {
+      chapter_id: chapterId, evidence: fact.evidence, source_body_sha256: chapterReview.source_body_sha256,
+    };
+    add(group, label, fact.fact, section, provenance);
+    setStagedFacts(previous => [...previous, index]);
+    setProfileView(section === 'appearance' ? 'Appearance' : 'Personality');
   }
   function removeAttribute(id: string) {
     setProfile(previous => ({ ...previous, fields: previous.fields.filter(item => item.id !== id),
@@ -116,6 +138,7 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
         path: entry.path, sha256: details.sha256, chapter_id: chapterId,
         profile: profileDirty || approve ? profile : null,
         ...(historyDirty ? { history } : {}),
+        ...(stagedFacts.length ? { chapter_review_sha256: chapterReview?.summary_sha256 } : {}),
         writing_reference: reference, approve_reference: approve,
       }, workspaceId);
       receive(stored);
@@ -142,6 +165,26 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
         <p className="hint">{details.profile ? (details.reference_approved && !profileDirty
           ? 'Compact writing reference approved.' : 'Review the compact writing reference before selecting this character for generation.')
           : 'Legacy Markdown entry. Converting the profile preserves its original text.'}</p>
+        {chapterReview && <details className="optional" open>
+          <summary>Finish Chapter profile proposals</summary>
+          {chapterReview.stale && <p className="notice">The chapter or Story Bible changed. Regenerate the chapter record to use these proposals.</p>}
+          {chapterReview.facts.map(fact => {
+            const field = profile.fields.find(item => item.id === fact.field_id);
+            const savedField = details.profile?.fields.find(item => item.id === fact.field_id);
+            const staged = fact.index !== undefined && stagedFacts.includes(fact.index);
+            const canAdd = fact.destination === 'profile' && !fact.field_id && !fact.match_ambiguous
+              && !!fact.section && !!fact.group && !!fact.label;
+            return <ProfileProposal key={fact.index} fact={fact} savedValue={savedField?.value} renderMarkdown={renderMarkdown}>
+              {staged && <p className="hint">Added to your edits. Save the character to keep this change.</p>}
+              {!staged && canAdd && <button type="button" disabled={chapterReview.stale}
+                onClick={() => useChapterAttribute(fact)}>Add proposed attribute</button>}
+              {field && !fact.match_ambiguous && <button type="button" onClick={() => {
+                setProfileView(field.section === 'appearance' ? 'Appearance' : 'Personality');
+                setRequestedField({ id: field.id });
+              }}>Edit {field.label} manually</button>}
+            </ProfileProposal>;
+          })}
+        </details>}
         <div className="actions" aria-label="Profile views">
           {(['Appearance', 'Personality', 'Writing reference', 'Original'] as const).map(name =>
             <button key={name} type="button" aria-pressed={profileView === name} onClick={() => setProfileView(name)}>{name}</button>)}
@@ -150,6 +193,7 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
       {tab === 'Profile' && (profileView === 'Appearance' || profileView === 'Personality') &&
         <ProfileAttributes key={section} title={profileView} attributes={profile.fields.filter(field => field.section === section)}
           allAttributes={profile.fields} suggestions={suggestions} renderMarkdown={renderMarkdown}
+          requestedField={requestedField}
           historicalFields={new Set(profile.changes.map(change => change.field_id))}
           onAdd={attribute => {
             setProfile(previous => ({ ...previous, fields: [...previous.fields, { ...attribute, id: id(), section }] }));

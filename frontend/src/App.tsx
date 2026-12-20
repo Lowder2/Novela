@@ -1149,6 +1149,15 @@ export default function App() {
     });
   }
 
+  function dismissProfileProposal(index: number) {
+    if (!project || !record?.summary) return;
+    const sha256 = record.summary.sha256;
+    void perform('Dismissing profile proposal…', async () => {
+      setRecord(await api<ChapterRecord>(recordRoute + '/profile-proposals/' + index + '/dismiss',
+        { sha256 }, project.workspace_id));
+    });
+  }
+
   function generateChapterRecord(approval: Preview) {
     if (!project) return;
     void perform('Waiting for the chapter record…', async () => {
@@ -1725,7 +1734,8 @@ export default function App() {
                 onEdit={value => { setRecordPreview(null); setContinuityProposal(null); setRecordEdit(value); }}
                 onSave={saveChapterRecord} onCancelEdit={() => setRecordEdit(null)}
                 excludedLore={excludedLore} onSelectLoreFact={selectLoreFact}
-                onReviewDraft={reviewLoreDraft} onReviewEntry={openBible}
+                onReviewDraft={reviewLoreDraft} onReviewEntry={openBible} onDismissProfile={dismissProfileProposal}
+                renderManuscript={(body, highlight) => <MarkdownProse text={body} highlight={highlight} empty="The manuscript is empty." />}
                 renderMarkdown={body => <MarkdownProse text={body} empty="No summary content." />}
                 renderPreview={value => <RequestPreview preview={value} bibleEntries={[]} />} />
             )}

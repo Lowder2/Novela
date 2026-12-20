@@ -14,6 +14,7 @@ from .metadata import Document, WorkspaceError, edit_markdown, parse_markdown
 from .workspace import Workspace, replace_file, validate_id
 
 Visibility = Literal["private", "selected", "eligible"]
+ProfileSection = Literal["appearance", "personality"]
 MAX_VALUE = 12000
 PROFILE_GROUPS = {
     "Identity and silhouette": ("Names", "Aliases", "Species", "Age", "Height", "Proportions", "Frame", "Musculature", "Conditioning"),
@@ -52,7 +53,7 @@ class ProfileField(ProfileModel):
     label: str = Field(min_length=1, max_length=120)
     value: str = Field(min_length=1, max_length=MAX_VALUE)
     visibility: Visibility = "selected"
-    section: Literal["appearance", "personality"] = "appearance"
+    section: ProfileSection = "appearance"
 
 
 class Outfit(ProfileModel):
@@ -89,6 +90,7 @@ class EditProfile(BaseModel):
     profile: Profile | None
     history: CharacterHistory | None = None
     chapter_id: str | None = None
+    chapter_review_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     writing_reference: str = Field(default="", max_length=MAX_VALUE)
     approve_reference: bool = False
 
@@ -299,15 +301,21 @@ def _available(workspace: Workspace, boundary: int, chapter: str | None) -> bool
                                and workspace.chapters[chapter].metadata["canon_status"] == "canonical")
 
 
+def profile_values_at(workspace: Workspace, profile: Profile, boundary: int) -> dict[str, str]:
+    values = {field.id: field.value for field in profile.fields}
+    recent = sorted((change for change in profile.changes if _available(workspace, boundary, change.after_chapter)),
+                    key=lambda change: workspace.order.index(change.after_chapter))
+    values.update((change.field_id, change.value) for change in recent)
+    return values
+
+
 def render_profile(
     workspace: Workspace, doc: Document, profile: Profile, boundary: int, choice: ProfileChoice | None,
 ) -> tuple[str, dict]:
     if not reference_is_approved(doc, profile):
         raise WorkspaceError(f"{doc.path}: review the changed compact writing reference before using this character.")
     ensure_free_text(doc.body, blocked_values(profile))
-    recent = sorted((change for change in profile.changes if _available(workspace, boundary, change.after_chapter)),
-                    key=lambda change: workspace.order.index(change.after_chapter))
-    values = {change.field_id: change.value for change in recent}
+    values = profile_values_at(workspace, profile, boundary)
     options = {field.id: field.label for field in profile.fields if field.visibility == "selected"}
     outfits = {item.id: item for item in profile.outfits if item.visibility == "selected"
                and _available(workspace, boundary, item.available_after)}
@@ -319,7 +327,7 @@ def render_profile(
     for item in profile.fields:
         if item.visibility == "eligible" or item.id in fields:
             group = "Appearance" if item.section == "appearance" else "Personality"
-            sections.setdefault(group, []).append(f"{item.label}: {values.get(item.id, item.value)}")
+            sections.setdefault(group, []).append(f"{item.label}: {values[item.id]}")
     lines = ["\n".join([name, *items]) for name, items in sections.items()]
     if doc.body.strip():
         lines.append(doc.body)
