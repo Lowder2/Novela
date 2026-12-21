@@ -1709,7 +1709,11 @@ export default function App() {
           </aside>
 
           <main className="writing" hidden={reviewMode}>
-            {showBibleImport ? <BibleImport project={project} onClose={() => setShowBibleImport(false)} onChange={async () => {
+            {showBibleImport ? <BibleImport project={project} models={models} initialModel={options.model}
+              catalogLoading={catalogLoading} catalogError={catalogError} completionSettingsKey={completionSettingsKey}
+              completionLimitsEnabled={limitsEnabled} renderMarkdown={value => <MarkdownProse text={value} empty="" />}
+              onRefreshModels={() => refreshModels(project.workspace_id)} onClose={() => setShowBibleImport(false)}
+              onOpenEntry={entry => { setShowBibleImport(false); openBible(entry); }} onChange={async () => {
               setProject(await api<Project>('/project', undefined, project.workspace_id));
               await loadFiles(chapterId, project.workspace_id);
               setBibleEntry(null);

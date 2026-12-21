@@ -40,7 +40,7 @@ These observations motivate the design, but do not isolate the effects of model 
 - Select a text model, generate a draft, continue or revise selected text; accept manually.
 - Track run status, elapsed time, word count, token usage and estimated cost.
 - Venice is the first tested provider. Support a manually configured OpenAI-compatible endpoint through the same thin client; additional provider adapters only when needed.
-- No SQL, SQLite, vector database, embeddings, autonomous agents, queues, background worker service, automated lore extraction, cloud accounts, subscriptions or hosted manuscript service. Character profiles can use optional local PNG and JPEG reference images for separately approved descriptive analysis. Image generation, image editing, and audio and video tooling remain outside the MVP. Provider terms and model capabilities still apply.
+- No SQL, SQLite, vector database, embeddings, autonomous agents, queues, background worker service, unattended lore extraction, cloud accounts, subscriptions or hosted manuscript service. Authors can explicitly request analysis for Story Bible migration and for selected local PNG and JPEG character references. Image generation, image editing, and audio and video tooling remain outside the MVP. Provider terms and model capabilities still apply.
 
 ### Open-source direction
 
@@ -670,3 +670,29 @@ The resolver applies the latest eligible value for each slot. An explicit openin
 Accepted analysis facts retain their exact manuscript quotation and body digest. Chapter-dependent records retain those citations when the author refines their wording. Saving a recap alone leaves the Story Bible untouched. Approval after preview uses the existing single completion, source checks and usage accounting. Structured suggestions remain optional and validation separates bad records from the recap. Regeneration checks exact normalized stored values and the evidence for a previously accepted change in the same chapter. Semantic equivalence beyond those checks relies on the analysis comparison and author review.
 
 Drafting, editorial passes and Finish Chapter comparison share the chapter-state resolver. Selecting a character for writing or review includes eligible profile fields, opening state, relationships and notes. Linked notes are sent once when explicitly selected alongside their character. Hidden profile fields and private outfit variants stay local. The request preview shows the rendered character context and estimated token contribution, and approval hashes include the linked lore, affected character entries and chronology sources used to render it.
+
+### Story Bible import and AI-assisted migration
+
+**Add sources**, **Analyze sources**, and **Review and import drafts** run inside the Story Bible workspace. Authors can drop or choose multiple Markdown and TXT files or add pasted text. Advanced settings hold source labels, encoding, separators, keep-whole behavior, raw-only archiving, and access to the source authority controls. Both modes recognize supported WriteWithPaige `Type:` markers, including Markdown emphasis around the marker. Manual mode uses local section boundaries and author decisions without contacting a provider. The archive retains every exact original byte, including unselected passages and raw-only files.
+
+AI-assisted import uses the configured provider and text model catalog. The app keeps explicit export entries together when possible. It splits large excerpts at paragraph or line boundaries for transport, then groups related findings by normalized titles, supported aliases, and saved identities. Each batch has an exact request preview, token and cost estimate when available, and single-use approval. The normal provider completion settings apply, including Venice’s explicit system prompt option. Previewed comparison material includes relevant saved identities and approved text or eligible structured fields where available. The preview identifies omitted comparison material. The review also checks the full local identity index for duplicates.
+
+Each response uses simple Markdown. The parser handles headings, list items, emphasis around labels, and optional quotation wrappers. A batch can return multiple entry blocks, or `No entries found` when appropriate. Every detail must have an exact, single-line quotation from the specified excerpt and a value taken from that quotation. Grouping and custom labels are separate from the quoted value. The importer validates the category and excerpt, and stores zero-based, half-open character offsets into the decoded source. This example extracts a custom appearance field.
+
+```markdown
+## Entry: Solenne
+- Category: character
+- Source: S1
+- Evidence: Solenne has two silver scales along her tail.
+### Appearance: Tail scales
+- Group: Distinguishing features
+- Value: two silver scales
+- Evidence: Solenne has two silver scales along her tail.
+- Assessment: new
+```
+
+The other detail headings are `Alias`, `Personality`, `Clothing`, `Equipment`, `Relationship`, `Note`, and `Content`. Findings can include optional `Match`, `Chapter`, and `Related` labels. A chapter mention is a review hint. Author-selected chapter IDs, state phase and relationship destination determine when and where accepted details are stored. Assessments are `new`, `established`, `conflict`, or `uncertain`. App validation can mark additional conflicts or duplicates. Raw responses, usage and partial findings are retained in local run records. Reopening a prepared source batch restores its attempts. Retrying an incomplete batch requires a fresh preview and approval, and completed batches are skipped.
+
+The review shows evidence for each proposal and reuses the structured appearance and personality editor. Accepted character details populate the existing profile, chapter state and reference notes. Dates for chapter state and reference notes must be resolved before those details can be included. New entries, including writing directives, are saved as drafts. Context approval requires an explicit availability decision and any required reconciliation with the selected source authority. The app checks the saved contents at approval. Imported structured fields start as selection-only and authors can change that visibility in the character editor.
+
+Matched identities produce archived updates to a single existing entry. Archiving leaves the destination unchanged. Applying a reviewed update is a separate action that checks the destination hash and source authority. Conflicts require explicit approval and conflicts in reference prose require a reviewed replacement. Dated appearance and personality additions use optional per-field availability. Dated corrections to an existing attribute use its chapter changes, preserving earlier values and visibility. An updated structured profile follows the existing writing-reference review before use. The archive preserves the source evidence and the saved comparison copy.

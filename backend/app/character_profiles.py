@@ -5,7 +5,7 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
 from .bible import describe_entry
 from .bible_import import canonical_json, original_text, provenance, source_file
@@ -54,6 +54,14 @@ class ProfileField(ProfileModel):
     value: str = Field(min_length=1, max_length=MAX_VALUE)
     visibility: Visibility = "selected"
     section: ProfileSection = "appearance"
+    available_after: str | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unset_availability(self, serialize):
+        data = serialize(self)
+        if data.get("available_after") is None:
+            data.pop("available_after", None)
+        return data
 
 
 class Outfit(ProfileModel):
@@ -139,7 +147,7 @@ def reference_is_approved(doc: Document, profile: Profile) -> bool:
 
 def blocked_values(profile: Profile, *, private_only: bool = False) -> list[str]:
     fields = {item.id for item in profile.fields if item.visibility == "private" or
-              (not private_only and item.visibility == "selected")}
+              (not private_only and (item.visibility == "selected" or item.available_after is not None))}
     values = [item.value for item in profile.fields if item.id in fields]
     values.extend(item.value for item in profile.changes if not private_only or item.field_id in fields)
     values.extend(item.description for item in profile.outfits if not private_only or item.visibility == "private")
@@ -246,7 +254,7 @@ def save_profile(workspace: Workspace, options: EditProfile) -> dict:
         return profile_details(Workspace(workspace.root), options.path, options.chapter_id)
     validate_profile(profile)
     dates = [change.after_chapter for change in profile.changes] + [
-        outfit.available_after for outfit in profile.outfits if outfit.available_after is not None]
+        item.available_after for item in [*profile.fields, *profile.outfits] if item.available_after is not None]
     if any(date not in workspace.chapters or workspace.chapters[date].metadata["canon_status"] != "canonical"
            for date in dates):
         raise WorkspaceError("Profile changes and outfits must reference existing canonical chapters.")
@@ -302,8 +310,9 @@ def _available(workspace: Workspace, boundary: int, chapter: str | None) -> bool
 
 
 def profile_values_at(workspace: Workspace, profile: Profile, boundary: int) -> dict[str, str]:
-    values = {field.id: field.value for field in profile.fields}
-    recent = sorted((change for change in profile.changes if _available(workspace, boundary, change.after_chapter)),
+    values = {field.id: field.value for field in profile.fields if _available(workspace, boundary, field.available_after)}
+    recent = sorted((change for change in profile.changes if change.field_id in values
+                     and _available(workspace, boundary, change.after_chapter)),
                     key=lambda change: workspace.order.index(change.after_chapter))
     values.update((change.field_id, change.value) for change in recent)
     return values
@@ -316,7 +325,7 @@ def render_profile(
         raise WorkspaceError(f"{doc.path}: review the changed compact writing reference before using this character.")
     ensure_free_text(doc.body, blocked_values(profile))
     values = profile_values_at(workspace, profile, boundary)
-    options = {field.id: field.label for field in profile.fields if field.visibility == "selected"}
+    options = {field.id: field.label for field in profile.fields if field.visibility == "selected" and field.id in values}
     outfits = {item.id: item for item in profile.outfits if item.visibility == "selected"
                and _available(workspace, boundary, item.available_after)}
     fields = set(choice.fields) if choice else set()
@@ -325,7 +334,7 @@ def render_profile(
         raise WorkspaceError(f"{doc.path}: a selected field or outfit is private, missing or unavailable.")
     sections: dict[str, list[str]] = {}
     for item in profile.fields:
-        if item.visibility == "eligible" or item.id in fields:
+        if item.id in values and (item.visibility == "eligible" or item.id in fields):
             group = "Appearance" if item.section == "appearance" else "Personality"
             sections.setdefault(group, []).append(f"{item.label}: {values[item.id]}")
     lines = ["\n".join([name, *items]) for name, items in sections.items()]

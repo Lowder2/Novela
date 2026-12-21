@@ -399,6 +399,51 @@ dd { margin: 0; font-weight: 600; }
   min-width: 0;
 }
 
+.import-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 2rem;
+  padding-inline-start: 1.4rem;
+  margin: 1rem 0 1.25rem;
+  color: var(--ink-muted);
+}
+.import-stages [aria-current="step"] { color: var(--green); font-weight: 700; }
+.import-mode, .import-model { margin-bottom: 0.75rem; }
+.import-drop {
+  border: 1px dashed var(--line);
+  border-radius: 5px;
+  padding: 1rem;
+  margin-block: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.import-drop-active { border-color: var(--green); background: var(--panel); }
+.import-drop input { max-width: 100%; }
+.import-drop p { margin: 0.5rem 0 0; }
+.import-source-list { margin: 0.75rem 0; padding: 0; list-style: none; }
+.import-source-list li {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border-bottom: 1px solid var(--line);
+  padding: 0.5rem 0;
+  overflow-wrap: anywhere;
+}
+.import-batch, .import-entry { border-top: 1px solid var(--line); padding-top: 0.65rem; }
+.import-attempt { margin: 0.6rem 0; }
+.import-detail-card { border-top: 1px solid var(--line); padding-top: 0.6rem; }
+.import-detail-card h4 { margin: 0 0 0.35rem; }
+.import-detail-approval { margin-top: 0.5rem; }
+.import-detail-approval .actions { align-items: baseline; }
+.import-detail-options { margin-block: 0.5rem; }
+.import-quote {
+  border-inline-start: 2px solid var(--line);
+  margin: 0.5rem 0;
+  padding: 0.25rem 0.65rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .visual-references {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));

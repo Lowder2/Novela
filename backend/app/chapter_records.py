@@ -719,7 +719,7 @@ def _already_recorded(workspace: Workspace, chapter_id: str, doc: Document, item
         values = profile_values_at(workspace, profile, boundary_for(workspace, chapter_id))
         return any((field.id == item.field_id if item.field_id else
                     _profile_key(field.label) == _profile_key(item.label or ""))
-                   and _same(values[field.id], item.fact)
+                   and _same(values.get(field.id), item.fact)
                    for field in profile.fields)
     history = read_history(doc)
     boundary = boundary_for(workspace, chapter_id)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
 from .bible import describe_entry, name_key
 from .metadata import Document, WorkspaceError
@@ -25,6 +25,14 @@ class HistoryRecord(BaseModel):
     chapter_id: str
     evidence: str | None = Field(default=None, max_length=600)
     source_body_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    import_evidence: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unset_import_evidence(self, serialize):
+        data = serialize(self)
+        if data.get("import_evidence") is None:
+            data.pop("import_evidence", None)
+        return data
 
 
 class StateChange(HistoryRecord):
@@ -61,7 +69,8 @@ def state_key(item: StateChange) -> tuple:
     return (item.kind, item.other_path, "" if item.kind == "outfit" else name_key(item.label))
 
 
-def validate_history(workspace: Workspace, path: str, history: CharacterHistory, profile: Profile | None) -> None:
+def validate_history(workspace: Workspace, path: str, history: CharacterHistory, profile: Profile | None,
+                     *, pending_characters: frozenset[str] = frozenset()) -> None:
     records = [*history.changes, *history.notes]
     ids = [validate_id(item.id) for item in records]
     if len(set(ids)) != len(ids) or any(item.chapter_id not in workspace.chapters for item in records):
@@ -84,7 +93,8 @@ def validate_history(workspace: Workspace, path: str, history: CharacterHistory,
         if item.kind == "relationship":
             if not item.other_path or item.other_path == path or not item.other_path.startswith("bible/characters/"):
                 raise WorkspaceError("Choose a different existing character for the relationship.")
-            workspace.read(item.other_path)
+            if item.other_path not in pending_characters:
+                workspace.read(item.other_path)
         elif item.other_path is not None:
             raise WorkspaceError("Only relationships link to another character.")
     if any(not note.value.strip() for note in history.notes):
