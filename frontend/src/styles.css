@@ -580,12 +580,13 @@ details[open] > .review-setting-row::after { transform: rotate(90deg); }
 .review-evidence-choices { max-height: 18rem; overflow: auto; padding: 0.25rem; margin-block: 0.35rem; }
 .review-evidence-choices > details { padding: 0.3rem 0.15rem; }
 .review-shared-settings { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem 1rem; margin-block: 0.75rem; }
-.review-shared-settings input[type="number"], .review-pass-settings input { display: block; width: 8rem; }
+.review-shared-settings input[type="number"], .review-pass-settings input[type="number"] { display: block; width: 8rem; }
 .review-pass-settings { margin-top: 0.75rem; }
 .review-pass-settings legend { color: var(--green); font-weight: 600; padding: 0; }
 .review-pass-settings-grid { display: flex; flex-wrap: wrap; gap: 0.3rem 0.65rem; }
 .review-pass-settings-grid > * { min-width: 0; max-width: 100%; }
 .review-pass-settings-grid select { display: block; }
+.review-custom-references { margin-top: 0.4rem; }
 .review-preview-action { width: 100%; margin-top: 0.55rem; }
 .review-preview-hint { text-align: center; margin: 0.45rem 0 0; }
 .review-batch-preview .actions { margin-top: 0.75rem; }

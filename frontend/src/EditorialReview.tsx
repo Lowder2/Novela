@@ -20,6 +20,7 @@ type Preferences = {
   sharedLimit: string; limits: Partial<Record<Pass, string>>;
 };
 type Evidence = { context_paths: string[]; continuity: ContinuityChoice[]; profiles?: ProfileChoice[] };
+type ReferencePreferences = { shared: Evidence; overrides: Partial<Record<Pass, Evidence>> };
 type Finding = {
   id: string; pass: Pass; quote: string; priority: string; reason: string; evidence: string; suggestion: string;
   location: string; span: [number, number] | null; decision: Decision; evidence_verified: boolean;
@@ -42,7 +43,7 @@ type Batch = {
 type BatchPreview = {
   approval_id: string; estimated_cost_usd: number | null; max_cost_usd: number | null; unpriced_passes: Pass[];
   passes: { kind: Pass; model: string; provider_url: string; sources: string[]; source_tokens?: { source: string; estimated_tokens: number }[];
-    request_preview: object; estimated_input_tokens: number;
+    request_preview: { messages: { role: string; content: string }[] }; estimated_input_tokens: number;
     estimated_total_tokens: number; max_completion_tokens: number | null; context_capacity: number | null;
     budget_status: string; estimated_cost_usd: number | null; max_cost_usd: number | null }[];
 };
@@ -65,10 +66,12 @@ const defaults: Preferences = {
   sharedLimit: '', limits: {},
 };
 const noEvidence: Evidence = { context_paths: [], continuity: [] };
+const defaultReferences: ReferencePreferences = { shared: noEvidence, overrides: {} };
 const validOverride = (value: number) => Number.isInteger(value) && value >= 128 && value <= 12000;
 const money = (value?: number | null) => value == null ? 'Unpriced' : '$' + value.toFixed(6);
 const labelFor = (kind: string) => passes.find(([value]) => value === kind)?.[1] ?? kind;
 const evidenceCount = (value: Evidence = noEvidence) => value.context_paths.length + value.continuity.length;
+const sameExcerpt = (a: ContinuityChoice, b: ContinuityChoice) => a.chapter_id === b.chapter_id && a.id === b.id;
 const passStatus: Record<ReviewPass['status'], string> = {
   queued: 'Waiting', running: 'Reviewing', completed: 'Completed',
   completed_with_unparsed_feedback: 'Completed with unparsed feedback',
@@ -207,9 +210,9 @@ function reviewScope(count: number) {
   return 'Chapter + ' + count + (count === 1 ? ' reference' : ' references');
 }
 
-function PreviewDetails({ preview }: { preview: BatchPreview }) {
-  return <details className="review-secondary">
-    <summary>Requests, models and estimates</summary>
+function PreviewDetails({ preview, expanded }: { preview: BatchPreview; expanded?: boolean }) {
+  return <details className="review-secondary" open={expanded}>
+    <summary>Requests, references and estimates</summary>
     {preview.passes.map(pass => <section key={pass.kind} className="review-request">
       <h4>{labelFor(pass.kind)}</h4>
       <p>{pass.model} · {previewCostLabel(pass.max_completion_tokens, pass.estimated_cost_usd, pass.max_cost_usd)}</p>
@@ -281,6 +284,30 @@ function storedPreferences(key: string): Preferences {
   return defaults;
 }
 
+function storedReferencePreferences(key: string): ReferencePreferences | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? 'null') as ReferencePreferences | null;
+    if (Array.isArray(value?.shared?.context_paths) && Array.isArray(value.shared.continuity) && value.overrides) {
+      return value;
+    }
+  } catch { /* Storage is optional. */ }
+  return null;
+}
+
+function migratedReferences(batches: Batch[]): ReferencePreferences | null {
+  // Older versions saved reference choices with approved passes, including empty choices.
+  const original = batches.find(batch => !batch.retry_of && batch.passes.some(pass => pass.settings));
+  if (!original) return null;
+  const overrides: ReferencePreferences['overrides'] = {};
+  for (const { kind, settings } of original.passes) {
+    if (settings) {
+      const { context_paths = [], continuity = [], profiles } = settings;
+      overrides[kind] = { context_paths, continuity, profiles };
+    }
+  }
+  return { shared: noEvidence, overrides };
+}
+
 function EvidenceChoices({ files, continuity, value, onChange }: {
   files: EvidenceFile[]; continuity: ContinuityChoice[]; value: Evidence; onChange: (evidence: Evidence) => void;
 }) {
@@ -298,33 +325,62 @@ function EvidenceChoices({ files, continuity, value, onChange }: {
         onChange={choice => onChange({ ...value, profiles: [...(value.profiles ?? []).filter(item => item.path !== file.path), choice] })} />}
     </div>)}
     {continuity.map(choice => <label key={`${choice.chapter_id}:${choice.id}`} className="context-choice">
-      <input type="checkbox" checked={value.continuity.some(item => item.chapter_id === choice.chapter_id && item.id === choice.id)}
+      <input type="checkbox" checked={value.continuity.some(item => sameExcerpt(item, choice))}
         onChange={e => onChange({ ...value,
-          continuity: e.target.checked ? [...value.continuity, choice] : value.continuity.filter(item =>
-            item.chapter_id !== choice.chapter_id || item.id !== choice.id),
-      })} />Continuity from {choice.chapter_id} ({choice.excerpt})
+          continuity: e.target.checked ? [...value.continuity, choice] : value.continuity.filter(item => !sameExcerpt(item, choice)),
+      })} />Continuity from {choice.chapter_id} ({(value.continuity.find(item => sameExcerpt(item, choice)) ?? choice).excerpt})
     </label>)}
   </>;
 }
 
+function ReviewReferenceChoices({ chapterId, files, continuity, value, onChange }: {
+  chapterId: string; files: EvidenceFile[]; continuity: ContinuityChoice[];
+  value: Evidence; onChange: (evidence: Evidence) => void;
+}) {
+  const missing = value.context_paths.filter(path => !files.some(file => file.path === path));
+  const excerpts = [...continuity, ...value.continuity.filter(choice => !continuity.some(item => sameExcerpt(item, choice)))];
+  const groups = [
+    { title: 'Story Bible', files: files.filter(file => file.path.startsWith('bible/')), excerpts: [] },
+    { title: 'Earlier chapters', files: files.filter(file => file.path.startsWith('chapters/') &&
+      file.path.split('/')[1] !== chapterId), excerpts },
+    { title: 'Other references', files: files.filter(file => !file.path.startsWith('bible/') &&
+      (!file.path.startsWith('chapters/') || file.path.split('/')[1] === chapterId)), excerpts: [] },
+  ];
+  return <div className="review-evidence-choices">
+    {missing.length > 0 && <details open>
+      <summary>Unavailable selections</summary>
+      <p className="hint">Clear these references to preview with the remaining selections.</p>
+      <EvidenceChoices files={missing.map(path => ({ path, label: path }))} continuity={[]} value={value} onChange={onChange} />
+    </details>}
+    {groups.map(group => <details key={group.title}>
+      <summary>{group.title}</summary>
+      <EvidenceChoices files={group.files} continuity={group.excerpts} value={value} onChange={onChange} />
+    </details>)}
+  </div>;
+}
+
 export function EditorialReview({ chapter, chapterId, workspaceId, projectId, projectHash, candidateId, models, catalogVersion,
   completionSettings,
-  catalogLoading, catalogError, files, continuity, returnFinding,
-  busy, unsaved, retainPrompt, reusablePaths, editor, onRefreshModels, onAction, onSaved, onManualEdit, onExit, renderProse, renderCandidateStatus, onCopyCandidate }: {
+  catalogLoading, catalogError, files, returnFinding,
+  busy, unsaved, retainPrompt, draftReferences, editor, onRefreshModels, onAction, onSaved, onManualEdit, onExit, renderProse, renderCandidateStatus, onCopyCandidate }: {
   chapter: Chapter; chapterId: string; workspaceId: string; projectId: string; projectHash: string; candidateId: string | null;
   models: Model[]; catalogVersion: number; catalogLoading: boolean; catalogError: string;
   completionSettings: CompletionSettings;
-  files: EvidenceFile[]; continuity: ContinuityChoice[]; busy: boolean; unsaved: boolean; retainPrompt: boolean;
+  files: EvidenceFile[]; busy: boolean; unsaved: boolean; retainPrompt: boolean;
   onRefreshModels: () => void; onAction: (label: string, action: () => Promise<void>) => void;
   returnFinding: ManualFinding | null;
-  reusablePaths: string[]; editor: ReactNode;
+  draftReferences: Evidence; editor: ReactNode;
   onSaved: () => Promise<void>; onManualEdit: (finding: ManualFinding) => void; onExit: () => void;
   renderProse: (text: string, span?: [number, number]) => ReactNode;
   renderCandidateStatus: (result: Result) => ReactNode;
   onCopyCandidate: (text: string) => void;
 }) {
   const storageKey = 'novela.review.' + projectId;
+  const referenceKey = storageKey + '.references.' + JSON.stringify([workspaceId, chapterId]);
   const [prefs, setPrefs] = useState(() => storedPreferences(storageKey));
+  const [savedReferences, setReferences] = useState(() => storedReferencePreferences(referenceKey));
+  const references = savedReferences ?? defaultReferences;
+  const { continuity } = draftReferences;
   const [loadedSource, setSource] = useState<Source | null>(null);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [batchId, setBatchId] = useState('');
@@ -337,8 +393,6 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const [prepared, setPrepared] = useState<{
     preview: BatchPreview; source: Source; catalogVersion: number; retainPrompt: boolean;
   } | null>(null);
-  const [evidence, setEvidence] = useState<Partial<Record<Pass, Evidence>>>({});
-  const [evidencePass, setEvidencePass] = useState<Pass | null>(null);
   const { completion_limits_enabled: limitsEnabled, default_completion_tokens: defaultCeiling } = completionSettings;
   const [showKeep, setShowKeep] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
@@ -364,7 +418,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const sharedModel = prefs.shared.trim();
   const modelFor = (kind: Pass) => prefs.overrides[kind] || sharedModel;
   const limitOverrideFor = (kind: Pass) => prefs.limits[kind] || prefs.sharedLimit;
-  const selectedPass = evidencePass ?? prefs.enabled[0] ?? passes[0][0];
+  const evidenceFor = (kind: Pass) => references.overrides[kind] ?? references.shared;
   const source = loadedSource?.chapter_id === chapterId && loadedSource.candidate_id === candidateId &&
     loadedSource.manuscript_sha256 === chapter.manuscript.sha256 && loadedSource.project_sha256 === projectHash ? loadedSource : null;
   const preview = source && prepared?.source === source && prepared.catalogVersion === catalogVersion &&
@@ -457,6 +511,10 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       else setError(errorMessage(history.reason));
       if (initialized.current) return;
       initialized.current = true;
+      if (!savedReferences && history.status === 'fulfilled') {
+        const migrated = migratedReferences(history.value.batches);
+        if (migrated) updateReferences(migrated);
+      }
       const current = snapshot.status === 'fulfilled' ? snapshot.value : null;
       const matching = current && history.status === 'fulfilled' ? history.value.batches.filter(value =>
         !value.stale && value.source.candidate_id === current.candidate_id &&
@@ -520,6 +578,19 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
     try { localStorage.setItem(storageKey, JSON.stringify(value)); } catch { /* Storage is optional. */ }
   }
 
+  function updateReferences(value: ReferencePreferences) {
+    setReferences(value);
+    setPrepared(null);
+    try { localStorage.setItem(referenceKey, JSON.stringify(value)); } catch { /* Storage is optional. */ }
+  }
+
+  function customizeReferences(kind: Pass, value?: Evidence) {
+    const overrides = { ...references.overrides };
+    if (value) overrides[kind] = value;
+    else delete overrides[kind];
+    updateReferences({ ...references, overrides });
+  }
+
   function act(label: string, task: () => Promise<void>) {
     setWorking(true); setError('');
     onAction(label, async () => {
@@ -549,7 +620,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
         }
         const model = previous?.requested_model || modelFor(kind);
         const override = Number(limitOverrideFor(kind));
-        return { kind, model, ...(evidence[kind] ?? noEvidence),
+        return { kind, model, ...(retry ? noEvidence : evidenceFor(kind)),
           max_completion_tokens: validOverride(override) ? override : undefined };
       });
       const result = await api<BatchPreview>('/reviews/preview', {
@@ -735,8 +806,6 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   function newReview() {
     if (pending || editor) return;
     setPrepared(null);
-    setEvidence({});
-    setEvidencePass(null);
     setError('');
     setStage('setup');
     sidebar.current?.scrollTo(0, 0);
@@ -748,19 +817,24 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const modelOptions = available.map(model => <option key={model.id} value={model.id}>{model.id}</option>);
   const unavailableOption = (model?: string) => model && !available.some(item => item.id === model)
     ? <option value={model}>{model} (unavailable)</option> : null;
-  const pathKey = (choice: ContinuityChoice) => 'chapters/' + choice.chapter_id + '/continuity.md#' + choice.id;
-  const referenceCount = new Set(prefs.enabled.flatMap(kind => {
-    const choice = evidence[kind] ?? noEvidence;
-    return [...choice.context_paths, ...choice.continuity.map(pathKey)];
-  })).size;
-  const actualReferenceCount = new Set(preview?.passes.flatMap(pass => pass.sources)).size;
-  const varyingReferences = preview && new Set(preview.passes.map(pass => JSON.stringify([...pass.sources].sort()))).size > 1;
-  const overrides = prefs.enabled.some(kind => prefs.overrides[kind] || (limitsEnabled && prefs.limits[kind]));
+  const varyingReferences = preview && new Set(preview.passes.map(pass =>
+    pass.request_preview.messages.find(message => message.role === 'user')?.content)).size > 1;
+  const referenceOverrideCount = prefs.enabled.filter(kind => references.overrides[kind]).length;
+  const modelOrLimitOverrides = prefs.enabled.some(kind => prefs.overrides[kind] || (limitsEnabled && prefs.limits[kind]));
   const modelsInUse = [...new Set(prefs.enabled.map(modelFor).filter(Boolean))];
   const effectiveModel = sharedModel || (modelsInUse.length === 1 && prefs.enabled.every(modelFor) ? modelsInUse[0] : '');
   const count = prefs.enabled.length;
-  const reuse = [...new Set(reusablePaths)].filter(path =>
+  const reusablePaths = draftReferences.context_paths.filter(path =>
     !path.endsWith('/notes.md') && files.some(file => file.path === path));
+  function reuseDraftReferences() {
+    const shared = references.shared;
+    updateReferences({ ...references, shared: {
+      context_paths: [...new Set([...shared.context_paths, ...reusablePaths])],
+      continuity: [...shared.continuity, ...continuity.filter(choice => !shared.continuity.some(item => sameExcerpt(item, choice)))],
+      profiles: [...(shared.profiles ?? []), ...(draftReferences.profiles ?? []).filter(choice =>
+        reusablePaths.includes(choice.path) && !shared.profiles?.some(item => item.path === choice.path))],
+    } });
+  }
   const rows = findingPasses;
   const completed = rows.filter(providerCompleted).length;
   const clean = rows.length > 0 && rows.every(row => row.status === 'completed');
@@ -831,32 +905,12 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           </section>
 
           <details className="review-disclosure review-reference-picker">
-            <summary className="review-setting-row"><span>References</span><span>{reviewScope(referenceCount)}</span></summary>
-            <p className="hint">Choose eligible references for each check. Plot beats are unavailable as a dedicated attachment.</p>
-            <label htmlFor="review-evidence-pass">References for</label>
-            <select id="review-evidence-pass" value={selectedPass} onChange={e => setEvidencePass(e.target.value as Pass)}>
-              {passes.map(([kind, title]) => <option key={kind} value={kind}>
-                {title} ({evidenceCount(evidence[kind])}){prefs.enabled.includes(kind) ? '' : ' · unchecked'}
-              </option>)}
-            </select>
-            {reuse.length > 0 && <button type="button" className="review-quiet" onClick={() => {
-              const current = evidence[selectedPass] ?? noEvidence;
-              setEvidence({ ...evidence, [selectedPass]: { ...current, context_paths: [...new Set([...current.context_paths, ...reuse])] } });
-              setPrepared(null);
-            }}>Reuse eligible draft references for this check</button>}
-            <div key={selectedPass} className="review-evidence-choices">
-              {[
-                { title: 'Story Bible', files: files.filter(file => file.path.startsWith('bible/')), excerpts: [] },
-                { title: 'Earlier chapters', files: files.filter(file => file.path.startsWith('chapters/') &&
-                  file.path.split('/')[1] !== chapterId), excerpts: continuity },
-                { title: 'Other references', files: files.filter(file => !file.path.startsWith('bible/') &&
-                  (!file.path.startsWith('chapters/') || file.path.split('/')[1] === chapterId)), excerpts: [] },
-              ].map(group => <details key={group.title}>
-                <summary>{group.title}</summary>
-                <EvidenceChoices files={group.files} continuity={group.excerpts} value={evidence[selectedPass] ?? noEvidence}
-                  onChange={value => { setEvidence({ ...evidence, [selectedPass]: value }); setPrepared(null); }} />
-              </details>)}
-            </div>
+            <summary className="review-setting-row"><span>Shared references</span><span>{reviewScope(evidenceCount(references.shared))}</span></summary>
+            <p className="hint">Selected checks use these references unless customized in Advanced settings.</p>
+            {(reusablePaths.length > 0 || continuity.length > 0) &&
+              <button type="button" className="review-quiet" onClick={reuseDraftReferences}>Reuse eligible draft references</button>}
+            <ReviewReferenceChoices chapterId={chapterId} files={files} continuity={continuity} value={references.shared}
+              onChange={shared => updateReferences({ ...references, shared })} />
           </details>
 
           <details className="review-disclosure">
@@ -879,38 +933,55 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
             {!catalogLoading && !catalogError && !available.length && <p className="hint">Refresh to load available review models.</p>}
           </details>
 
-      <details className="review-disclosure review-advanced">
-        <summary>Advanced settings{overrides && <span className="hint"> · Overrides active</span>}</summary>
-        {limitsEnabled && <div className="review-shared-settings">
-          <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000}
-            value={prefs.sharedLimit} placeholder={String(defaultCeiling)}
-            onChange={e => updatePrefs({ ...prefs, sharedLimit: e.target.value })} /></label>
-        </div>}
-        <div className="review-header">
-          {limitsEnabled && <p className="hint">A blank ceiling uses the shared review ceiling or the global default.</p>}
-          <button type="button" disabled={!passes.some(([kind]) => prefs.overrides[kind])}
-            onClick={() => updatePrefs({ ...prefs, overrides: {} })}>Use shared model for all</button>
-        </div>
-        {passes.map(([kind, title]) => (
-          <fieldset className="review-pass-settings" key={kind}>
-            <legend>{title}</legend>
-            <div className="review-pass-settings-grid">
-              <div>
-                <label htmlFor={`review-model-${kind}`}>Model</label>
-                <select id={`review-model-${kind}`} value={prefs.overrides[kind] ?? ''}
-                  onChange={e => updatePrefs({ ...prefs, overrides: { ...prefs.overrides, [kind]: e.target.value } })}>
-                  <option value="">Use shared model</option>
-                  {unavailableOption(prefs.overrides[kind])}
-                  {modelOptions}
-                </select>
-              </div>
-              {limitsEnabled && <label>Completion ceiling <input type="number" min={128} max={12000}
-                value={prefs.limits[kind] ?? ''} placeholder={prefs.sharedLimit || String(defaultCeiling)}
-                onChange={e => updatePrefs({ ...prefs, limits: { ...prefs.limits, [kind]: e.target.value } })} /></label>}
+          <details className="review-disclosure review-advanced">
+            <summary>Advanced settings <span className="hint">· {referenceOverrideCount} reference {referenceOverrideCount === 1 ? 'override' : 'overrides'}
+              {modelOrLimitOverrides && ' · Model or ceiling overrides'}</span></summary>
+            {limitsEnabled && <div className="review-shared-settings">
+              <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000}
+                value={prefs.sharedLimit} placeholder={String(defaultCeiling)}
+                onChange={e => updatePrefs({ ...prefs, sharedLimit: e.target.value })} /></label>
+              <p className="hint">A blank ceiling uses the shared review ceiling or the global default.</p>
+            </div>}
+            <div className="review-header">
+              <button type="button" disabled={!passes.some(([kind]) => references.overrides[kind])}
+                onClick={() => updateReferences({ ...references, overrides: {} })}>Use shared references for all</button>
+              <button type="button" disabled={!passes.some(([kind]) => prefs.overrides[kind])}
+                onClick={() => updatePrefs({ ...prefs, overrides: {} })}>Use shared model for all</button>
             </div>
-          </fieldset>
-        ))}
-      </details>
+            {passes.map(([kind, title]) => {
+              const override = references.overrides[kind];
+              return <fieldset className="review-pass-settings" key={kind}>
+                <legend>{title}</legend>
+                <div className="review-pass-settings-grid">
+                  <div>
+                    <label htmlFor={`review-references-${kind}`}>References</label>
+                    <select id={`review-references-${kind}`} value={override ? 'custom' : 'shared'}
+                      onChange={e => customizeReferences(kind, e.target.value === 'custom' ? references.shared : undefined)}>
+                      <option value="shared">Use shared references</option>
+                      <option value="custom">Customize references</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor={`review-model-${kind}`}>Model</label>
+                    <select id={`review-model-${kind}`} value={prefs.overrides[kind] ?? ''}
+                      onChange={e => updatePrefs({ ...prefs, overrides: { ...prefs.overrides, [kind]: e.target.value } })}>
+                      <option value="">Use shared model</option>
+                      {unavailableOption(prefs.overrides[kind])}
+                      {modelOptions}
+                    </select>
+                  </div>
+                  {limitsEnabled && <label>Completion ceiling <input type="number" min={128} max={12000}
+                    value={prefs.limits[kind] ?? ''} placeholder={prefs.sharedLimit || String(defaultCeiling)}
+                    onChange={e => updatePrefs({ ...prefs, limits: { ...prefs.limits, [kind]: e.target.value } })} /></label>}
+                </div>
+                {override && <details className="review-custom-references">
+                  <summary>{reviewScope(evidenceCount(override))}</summary>
+                  <ReviewReferenceChoices chapterId={chapterId} files={files} continuity={continuity} value={override}
+                    onChange={value => customizeReferences(kind, value)} />
+                </details>}
+              </fieldset>;
+            })}
+          </details>
 
           {!count && <p className="hint" role="status">Select at least one check to preview the review.</p>}
           {count > 0 && missingModel && <p className="hint" role="status">Choose an available model for the selected checks.</p>}
@@ -925,13 +996,13 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
         {preview && !reviewRunning && <section className="review-batch-preview" aria-label="Review request preview">
           <p>{chapterTitle} · {sourceDetails}</p>
           <p><strong>Checks</strong> {preview.passes.map(pass => labelFor(pass.kind)).join(' · ')}</p>
-          <p><strong>Scope</strong> {reviewScope(actualReferenceCount)}{varyingReferences && ' · References vary by check'}</p>
+          <p><strong>Scope</strong> {varyingReferences ? 'References vary by check' : reviewScope(preview.passes[0].sources.length)}</p>
           <p><strong>{previewCostLabel(preview.passes[0].max_completion_tokens,
             preview.estimated_cost_usd, preview.max_cost_usd)}</strong></p>
           {!!preview.unpriced_passes.length && <p className="hint">Unpriced checks · {preview.unpriced_passes.map(labelFor).join(', ')}</p>}
           {preview.passes.some(pass => pass.budget_status !== 'within') &&
             <p className="notice" role="alert">Some requests exceed capacity or have unknown capacity. Go back to adjust references, limits or models.</p>}
-          <PreviewDetails preview={preview} />
+          <PreviewDetails preview={preview} expanded />
           <div className="actions">
             <button type="button" ref={previewHeading} disabled={pending} onClick={() => setPrepared(null)}>Back</button>
             <button type="button" className="primary" disabled={pending || catalogLoading || !!externalRunId ||

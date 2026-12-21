@@ -130,6 +130,7 @@ class Member:
     context_paths: tuple[str, ...]
     evidence_hashes: tuple[tuple[str, str], ...]
     continuity: tuple[ExcerptChoice, ...]
+    profiles: tuple[ProfileChoice, ...]
     estimated_total: int
     completion_limit: int | None
     completion_override: int | None
@@ -290,15 +291,22 @@ class EditorialReview:
             kinds = {setting.kind for setting in options.passes}
             if len(kinds) != len(options.passes):
                 raise WorkspaceError("Choose each review pass only once.")
+            saved_evidence = {}
             if options.retry_batch_id:
                 parent = self.read(options.retry_batch_id)
                 if (parent["source"] != snapshot.binding() or parent["status"] == "running"
                         or not kinds <= self._retry_available(parent, snapshot.chapter_id)):
                     raise GenerationError("Retry only unsuccessful passes from the same source version.")
+                for row in parent["passes"]:
+                    if row["kind"] in kinds and (saved := row.get("settings")) is not None:
+                        saved_evidence[row["kind"]] = Evidence.model_validate({
+                            key: saved[key] for key in Evidence.model_fields if key in saved
+                        })
             catalog = catalog_models(self._service._catalog)
             members, previews = [], []
             for settings in options.passes:
-                documents, snippets, hashes = _evidence(workspace, snapshot.chapter_id, settings)
+                evidence = saved_evidence.get(settings.kind, settings)
+                documents, snippets, hashes = _evidence(workspace, snapshot.chapter_id, evidence)
                 sources = [{"source": doc.path, "text": doc.body} for doc in documents]
                 sources.extend({"source": excerpt["source"], "text": excerpt["text"]} for excerpt in snippets)
                 priority = PROSE_PRIORITY_GUIDANCE if settings.kind == "prose" else PRIORITY_GUIDANCE
@@ -311,9 +319,13 @@ class EditorialReview:
                 request = self._service._provider.prepare_completion(settings.model, messages, limit)
                 input_tokens = estimate_tokens(request.body.decode("utf-8"))
                 budget = _completion_budget(input_tokens, limit, model, margin=MARGIN)
-                members.append(Member(settings.kind, request, tuple(item["text"] for item in sources),
-                                      tuple(settings.context_paths), tuple(hashes.items()), tuple(settings.continuity), budget["estimated_total_tokens"],
-                                      limit, settings.max_completion_tokens))
+                members.append(Member(
+                    kind=settings.kind, request=request, evidence=tuple(item["text"] for item in sources),
+                    context_paths=tuple(evidence.context_paths), evidence_hashes=tuple(hashes.items()),
+                    continuity=tuple(evidence.continuity), profiles=tuple(evidence.profiles),
+                    estimated_total=budget["estimated_total_tokens"],
+                    completion_limit=limit, completion_override=settings.max_completion_tokens,
+                ))
                 previews.append({
                     "kind": settings.kind, "model": settings.model, "provider_url": request.url,
                     "request_preview": request.payload(),
@@ -380,6 +392,7 @@ class EditorialReview:
                         "kind": member.kind, "model": member.request.requested_model,
                         "context_paths": list(member.context_paths),
                         "continuity": [choice.model_dump() for choice in member.continuity],
+                        "profiles": [choice.model_dump() for choice in member.profiles],
                         "max_completion_tokens": member.completion_override,
                     }} for member in batch.members]
         result = {"schema_version": 1, "operation": "editorial_review", "run_id": run_id,

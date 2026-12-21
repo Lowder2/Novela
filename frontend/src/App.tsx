@@ -2002,7 +2002,8 @@ export default function App() {
               catalogVersion={catalogRequest.current} catalogLoading={catalogLoading} catalogError={catalogError}
               models={models ?? []} files={files.filter(file => !file.issue && !file.path.endsWith('/outline.md')).map(file => ({
                 path: file.path, label: contextTitle(file, file.path), profile_context: file.profile_context,
-              }))} continuity={continuityChoices} reusablePaths={selectedContext}
+              }))} draftReferences={{ context_paths: selectedContext, continuity: continuityChoices,
+                profiles: selectedContext.flatMap(path => profileChoices[path] ? [profileChoices[path]] : []) }}
               returnFinding={manualFinding} editor={reviewEditing ? manuscriptForm : null} busy={!!busy} unsaved={hasEdits} retainPrompt={false}
               onRefreshModels={() => void refreshModels(project.workspace_id)} onAction={(label, action) => void perform(label, action)}
               onSaved={async () => {
