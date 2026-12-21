@@ -3,7 +3,7 @@
 import json
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import StringIO
@@ -25,7 +25,7 @@ from .providers import (
     supports_response_schema,
 )
 from .settings import CompletionLimits
-from .workspace import DraftMode, Workspace, replace_file
+from .workspace import ChapterInsertion, DraftMode, Workspace, replace_file
 
 
 class GenerationError(Exception):
@@ -51,6 +51,7 @@ class _PendingDraft:
     editorial: bool = False
     structured_analysis: bool = False
     chapter_bible: ChapterBibleContext | None = None
+    insertion: ChapterInsertion | None = None
 
 
 _generation_lock = Lock()
@@ -224,7 +225,7 @@ class DraftGeneration:
         return self._catalog
 
     def prepare(
-        self, chapter_id: str, *, model: str,
+        self, chapter_id: str | None = None, *, model: str,
         instruction: str | None = None,
         target_words: int = 1000, model_profile: str | None = None,
         max_completion_tokens: int | None = None, context_capacity: int | None = None,
@@ -237,23 +238,47 @@ class DraftGeneration:
         project_sha256: str | None = None,
         continuity: list[ExcerptChoice] | None = None,
         profiles: list[ProfileChoice] | None = None,
+        new_chapter_position: int | None = None,
+        writing_action: str | None = None,
     ) -> dict:
         """Preview offline. A new preview replaces the previous pending approval."""
         with _exclusive_generation():
             _require_direct_path(self._root)
             if type(retain_prompt) is not bool:
                 raise GenerationError("Prompt retention requires an explicit Boolean choice.")
+            workspace = Workspace(self._root)
+            if project_sha256 is not None and project_sha256 != workspace.project.sha256:
+                raise WorkspaceError("Project metadata changed; refresh the context choices before previewing")
+            insertion = None
+            if new_chapter_position is not None:
+                if (chapter_id is not None or operation != "draft" or not project_sha256 or manuscript_sha256 is not None
+                        or draft_mode not in (None, "quick") or writing_action is not None):
+                    raise WorkspaceError("A new chapter draft needs a current project and its own insertion position.")
+                insertion = workspace.plan_chapter(new_chapter_position)
+                workspace = workspace.with_planned_chapter(insertion)
+                chapter_id = insertion.chapter_id
+                draft_mode = "quick"
+            if chapter_id not in workspace.chapters:
+                raise WorkspaceError("Target chapter is not in project chapter_order")
+            chapter = workspace.chapters[chapter_id]
+            if chapter.metadata["status"].strip().casefold() == "locked":
+                raise WorkspaceError("The target chapter is locked.")
+            if writing_action is not None:
+                if operation != "draft" or writing_action not in ("draft_empty", "redraft"):
+                    raise WorkspaceError("Choose a valid writing action for this draft.")
+                if bool(chapter.body.strip()) != (writing_action == "redraft"):
+                    raise WorkspaceError("The target chapter's prose does not match the writing action. Reload it and choose again.")
             limit = self.completion_limits.effective(max_completion_tokens)
             catalog_model = next((item for item in self._catalog if item.id == model and item.offline is not True), None)
             catalog_capacity = catalog_model.context_capacity if catalog_model else None
             preview = build_context(
-                self._root, chapter_id, model=model, instruction=instruction,
+                workspace, chapter_id, model=model, instruction=instruction,
                 target_words=target_words, model_profile=model_profile,
                 max_completion_tokens=limit, safety_margin=safety_margin,
                 context_capacity=context_capacity if context_capacity is not None else catalog_capacity,
                 operation=operation, selection=selection,
                 manuscript_sha256=manuscript_sha256, draft_mode=draft_mode,
-                context_paths=context_paths, context_hashes=context_hashes, project_sha256=project_sha256,
+                context_paths=context_paths, context_hashes=context_hashes,
                 continuity=continuity, profiles=profiles,
             )
             request = self._provider.prepare_completion(**preview["request_preview"])
@@ -264,7 +289,7 @@ class DraftGeneration:
             self._pending = _PendingDraft(
                 uuid4().hex, request, chapter_id, tuple(preview["source_hashes"].items()),
                 budget["estimated_total_tokens"], context_capacity, retain_prompt, operation, preview["draft_mode"],
-                preview.get("selection"), target_words, continuity=tuple(continuity or ()),
+                preview.get("selection"), target_words, continuity=tuple(continuity or ()), insertion=insertion,
             )
             return preview | {
                 "approval_id": self._pending.approval_id,
@@ -272,7 +297,14 @@ class DraftGeneration:
                 "request_preview": request.payload(),
                 "retain_prompt": retain_prompt,
                 "budget": budget,
+                "destination": {"chapter_id": chapter_id, "title": chapter.metadata["title"],
+                                "position": workspace.order.index(chapter_id), "new": insertion is not None},
             }
+
+    def discard_preview(self, approval_id: str) -> None:
+        with _exclusive_generation():
+            if self._pending is not None and self._pending.approval_id == approval_id:
+                self._pending = None
 
     def prepare_chapter_record(
         self, chapter_id: str, model: str, source_body_sha256: str, regenerate: bool = False,
@@ -341,13 +373,19 @@ class DraftGeneration:
             self._pending = None
             self._verify_sources(draft)
             model = self._verify_catalog(draft)
-            self._verify_sources(draft)
+            workspace = self._verify_sources(draft)
             try:
+                if draft.insertion is not None:
+                    if cancelled is not None and cancelled.is_set():
+                        return
+                    plan = draft.insertion
+                    workspace.insert_chapter(plan.title, plan.position, chapter_id=plan.chapter_id)
+                    self._verify_sources(replace(draft, insertion=None))
                 yield from self._save_run(draft, model, cancelled)
             except OSError:
                 raise GenerationError("The generation run could not be saved.") from None
 
-    def _verify_sources(self, draft: _PendingDraft) -> None:
+    def _verify_sources(self, draft: _PendingDraft) -> Workspace:
         _require_direct_path(self._root)
         try:
             workspace = Workspace(self._root)
@@ -363,12 +401,14 @@ class DraftGeneration:
                     if current.sha256 != draft.chapter_bible.sha256:
                         raise WorkspaceError("The Story Bible changed.")
             else:
-                selected_excerpts(workspace, draft.chapter_id, list(draft.continuity))
+                source = workspace.with_planned_chapter(draft.insertion) if draft.insertion else workspace
+                selected_excerpts(source, draft.chapter_id, list(draft.continuity))
                 for path, expected in draft.source_hashes:
-                    if workspace.read(path).sha256 != expected:
+                    if source.read(path).sha256 != expected:
                         raise WorkspaceError("A preview source changed.")
         except (WorkspaceError, KeyError):
             raise GenerationError("Workspace sources changed or became invalid. Prepare a new preview.") from None
+        return workspace
 
     def _verify_catalog(self, draft: _PendingDraft) -> ModelInfo:
         if draft.capacity_limit is not None and draft.estimated_total_tokens > draft.capacity_limit:

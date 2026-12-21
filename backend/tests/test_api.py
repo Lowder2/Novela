@@ -401,6 +401,54 @@ def test_workspace_library_and_context_picker(api, workspace):
 
 
 SAVED_PROSE = "Mira carried the ledger. She thought Ivo had escaped.\n"
+
+
+def test_approve_new_chapter_draft_uses_its_own_destination(api, workspace):
+    port, provider = api
+    headers = {"X-Novela-Workspace": "1"}
+    source = Workspace(workspace).chapters[CHAPTER]
+    metadata = {key: value for key, value in source.metadata.items() if key != "timeline_after"}
+    write_document(workspace, source.path, metadata | {"status": "locked", "context": []}, SAVED_PROSE)
+    update_metadata(workspace, "project.md", chapter_order=[CHAPTER])
+    source = Workspace(workspace).chapters[CHAPTER]
+    recap = f"chapters/{CHAPTER}/summary.md"
+    write_document(workspace, recap, {"source_body_sha256": sha256(source.body.encode()).hexdigest()}, "Mira carried the ledger.")
+    before = (workspace / source.path).read_bytes()
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    project = request(port, "/api/project", headers=headers)[1]
+    listing = request(port, f"/api/documents?chapter_id={CHAPTER}&new_chapter_position=1&project_sha256={project['sha256']}",
+                      headers=headers)[1]
+    assert listing["previous_summary"]["path"] == recap and listing["previous_summary"]["issue"] is None
+    options = {"model": MODEL, "draft_mode": "quick", "instruction": "Follow Mira to the harbor.",
+               "new_chapter_position": 1, "project_sha256": project["sha256"], "context_paths": [recap]}
+    status, cancelled, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 200
+    assert request(port, "/api/context/preview/cancel", {"approval_id": cancelled["approval_id"]}, headers=headers)[0] == 200
+    _, stream, _ = request(port, "/api/generations", {"approval_id": cancelled["approval_id"]}, headers=headers)
+    assert stream_events(stream)[0][0] == "error"
+    status, preview, _ = request(port, "/api/context/preview", options, headers=headers)
+    assert status == 200 and any(entry["path"] == recap for entry in preview["manifest"])
+    new_id = preview["destination"]["chapter_id"]
+    assert preview["destination"] == {"chapter_id": new_id, "title": "Chapter 2", "position": 1, "new": True}
+    assert request(port, "/api/project", headers=headers)[1] == project
+    assert not (workspace / "chapters" / new_id).exists() and provider.requests == []
+    approval = {"approval_id": preview["approval_id"]}
+    _, stream, _ = request(port, "/api/generations", approval, headers=headers)
+    events = stream_events(stream)
+    assert events[0][1]["chapter_id"] == new_id and events[-1][1]["status"] == "completed"
+    assert provider.requests[-1].payload() == preview["request_preview"]
+    run_id = events[0][1]["run_id"]
+    candidate = request(port, f"/api/generations/{run_id}", headers=headers)[1]
+    assert candidate["result"]["chapter_id"] == new_id and candidate["candidate"].strip()
+    assert Workspace(workspace).chapters[new_id].body == ""
+    _, stream, _ = request(port, "/api/generations", approval, headers=headers)
+    assert stream_events(stream)[0][0] == "error"
+    assert request(port, f"/api/generations/{run_id}/accept", {}, headers=headers)[0] == 200
+    saved = Workspace(workspace)
+    assert saved.order == [CHAPTER, new_id] and saved.chapters[new_id].body == candidate["candidate"]
+    assert (workspace / source.path).read_bytes() == before and len(provider.requests) == 1
+
+
 ANALYSIS = {
     "events": ["Mira carried the ledger."],
     "ending_state": "Mira believes Ivo escaped.",
@@ -480,16 +528,19 @@ def test_finish_saved_chapter_and_reuse_record_without_provider_call(api, worksp
 
     # A separate candidate does not modify the recap, even after rejection.
     provider.events = [TextDelta("An alternate scene."), provider.events[-1]]
-    draft_preview = request(port, "/api/context/preview", {
+    draft_options = {
         "chapter_id": CHAPTER, "model": MODEL, "draft_mode": "quick", "instruction": "Write a different scene.",
-    }, headers=headers)[1]
+    }
+    status, blocked, _ = request(port, "/api/context/preview", draft_options, headers=headers)
+    assert status == 422 and "locked" in blocked["detail"]
+    chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
+    assert request(port, chapter_url, {"sha256": chapter["sha256"], "status": "draft"}, method="PUT", headers=headers)[0] == 200
+    draft_preview = request(port, "/api/context/preview", draft_options, headers=headers)[1]
     _, response, _ = request(port, "/api/generations", {"approval_id": draft_preview["approval_id"]}, headers=headers)
     candidate_id = stream_events(response)[-1][1]["run_id"]
     assert request(port, f"/api/generations/{candidate_id}/reject", {}, headers=headers)[0] == 200
     assert request(port, record_url, headers=headers)[1] == corrected
 
-    chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
-    assert request(port, chapter_url, {"sha256": chapter["sha256"], "status": "draft"}, method="PUT", headers=headers)[0] == 200
     chapter = request(port, chapter_url, headers=headers)[1]["manuscript"]
     assert request(port, chapter_url, {"sha256": chapter["sha256"], "body": "The harbor was empty."},
                    method="PUT", headers=headers)[0] == 200
@@ -1345,7 +1396,7 @@ def test_completion_setting_persists_and_invalidates_pending_approvals(workspace
     settings_dir.mkdir()
     home = str(tmp_path / "fictional-workspaces")
     headers = {"X-Novela-Workspace": "1"}
-    draft_options = {"chapter_id": "arrival", "model": MODEL}
+    draft_options = {"chapter_id": CHAPTER, "model": MODEL}
     ws = Workspace(workspace)
     chapter = ws.chapters["arrival"]
     reviews_options = {"chapter_id": "arrival", "manuscript_sha256": chapter.sha256,
@@ -1821,7 +1872,7 @@ def test_continuity_callback_and_historical_boundary(api, workspace):
     bodies = {"chapter-3": source, "chapter-60": correction, "chapter-79": "Ivo waited by the harbor."}
     for chapter in order:
         path = f"chapters/{chapter}/manuscript.md"
-        metadata = {"id": chapter, "title": chapter, "status": "locked",
+        metadata = {"id": chapter, "title": chapter, "status": "draft" if chapter == "chapter-80" else "locked",
                     "canon_status": "noncanonical" if chapter == "imported" else "canonical", "context": []}
         if chapter == "flashback":
             metadata["timeline_after"] = "chapter-40"
@@ -1919,6 +1970,7 @@ def test_continuity_callback_and_historical_boundary(api, workspace):
     assert status == 200 and stream_events(body)[-1][0] == "error"
     assert len(provider.requests) == 1
     run_id = next(iter((workspace / "runs").iterdir())).name
+    update_metadata(workspace, "chapters/chapter-80/manuscript.md", status="locked")
     assert request(port, "/api/generations/" + run_id + "/accept", {}, headers=headers)[0] == 409
 
 

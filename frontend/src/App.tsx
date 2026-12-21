@@ -19,20 +19,38 @@ import { WorkspaceManagement, WorkspaceSwitcher } from './WorkspaceManagement';
 import { ActionPopover } from './ActionPopover';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
-  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Operation, type Model, type Preview,
+  type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type CompletionSettings, type LibraryDocument, type LibraryEntry,
   type BibleEntry, type BibleSummary, type BibleChanges, type BibleSeed, type NewBibleEntry, type CreateBibleResult,
   type ChapterRecord, type LoreFact, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary, type ParagraphRhythm,
   type TrashableWorkspace, type WorkspaceManagement as Management,
 } from './api';
 
-const defaultOptions: Omit<DraftOptions, 'max_completion_tokens'> = {
-  operation: 'draft',
+type WritingAction = 'draft_new' | 'draft_empty' | 'continue' | 'revise' | 'redraft';
+
+const writingLabels: Record<WritingAction, string> = {
+  draft_new: 'Draft new chapter', draft_empty: 'Draft empty chapter', continue: 'Continue chapter',
+  revise: 'Revise passage', redraft: 'Redraft chapter',
+};
+
+const defaultOptions: Omit<DraftOptions, 'max_completion_tokens' | 'operation'> = {
   model: '',
   instruction: '',
   target_words: 1000,
   model_profile: '',
 };
+
+function requestContext(saved: string[], previous: PreviousSummary | null, enabled: boolean,
+  choices: Record<string, boolean>) {
+  const defaults = new Set(saved);
+  if (enabled && previous && !previous.issue) defaults.add(previous.path);
+  return [...new Set([...defaults, ...Object.keys(choices)])].filter(path => choices[path] ?? defaults.has(path));
+}
+
+function destinationLabel(position: number, title: string) {
+  const number = `Chapter ${position + 1}`;
+  return title === number ? number : `${number} · ${title}`;
+}
 
 type Draft = {
   runId: string;
@@ -257,6 +275,9 @@ function RequestPreview({ preview, bibleEntries }: { preview: Preview; bibleEntr
   return (
     <div className="preview">
       <h3>Request preview</h3>
+      {preview.destination && <p><strong>Writing destination</strong> · {
+        destinationLabel(preview.destination.position, preview.destination.title)
+      }{preview.destination.new && <small> · Created on approval</small>}</p>}
       <dl className="budget">
         <div><dt>Input estimate</dt><dd>{budget.estimated_input_tokens.toLocaleString()}</dd></div>
         {budget.reserved_completion_tokens !== null &&
@@ -372,6 +393,14 @@ export default function App() {
   const [editor, setEditor] = useState<ManuscriptEditor | null>(null);
   const [view, setView] = useState<DocumentView>('Manuscript');
   const [options, setOptions] = useState(defaultOptions);
+  const [chosenAction, setChosenAction] = useState<WritingAction | null>(null);
+  const [insertPosition, setInsertPosition] = useState<number | null>(null);
+  const [plannedContext, setPlannedContext] = useState<{ query: string; listing?: ContextListing; issue?: string }>();
+  const [planRefresh, setPlanRefresh] = useState(0);
+  const [plannedChoices, setPlannedChoices] = useState<Record<string, boolean>>({});
+  const [plannedProfiles, setPlannedProfiles] = useState<Record<string, ProfileChoice>>({});
+  const [plannedContinuity, setPlannedContinuity] = useState<ContinuityChoice[]>([]);
+  const [continuityPickerOpen, setContinuityPickerOpen] = useState(false);
   const [outputLimitOverride, setOutputLimitOverride] = useState(() => {
     try { return localStorage.getItem('novela.draft.completionCeiling') ?? ''; } catch { return ''; }
   });
@@ -474,6 +503,13 @@ export default function App() {
     setAccepted(false);
     setContinuityChoices([]);
     setContinuityProposal(null);
+    setChosenAction(null);
+    setInsertPosition(null);
+    setPlannedContext(undefined);
+    setPlannedChoices({});
+    setPlannedProfiles({});
+    setPlannedContinuity([]);
+    setContinuityPickerOpen(false);
   }
 
   function clearWorkspace() {
@@ -491,7 +527,7 @@ export default function App() {
     setProposeContinuity(false);
     setReviewSource(null);
     setRecordActivity(null);
-    setOptions(previous => ({ ...previous, instruction: '', operation: 'draft', model_profile: '' }));
+    setOptions(previous => ({ ...previous, instruction: '', model_profile: '' }));
   }
 
   async function loadFiles(id: string, workspaceId: string) {
@@ -500,6 +536,7 @@ export default function App() {
     if (workspaceScope.current === workspaceId) {
       setFiles(listing.documents);
       setPreviousSummary(listing.previous_summary);
+      setPlanRefresh(current => current + 1);
     }
   }
 
@@ -531,7 +568,7 @@ export default function App() {
       setBibleSearch('');
       clearModelCatalog();
       setOptions(previous => ({
-        ...previous, operation: 'draft', instruction: '',
+        ...previous, instruction: '',
       }));
       setShowDraftingUpdate(next.draft_mode === 'structured');
       try {
@@ -820,6 +857,32 @@ export default function App() {
 
   const model = models?.find(item => item.id === options.model.trim());
   const locked = String(chapter?.manuscript.metadata.status ?? '').trim().toLowerCase() === 'locked';
+  const hasManuscript = !!chapter?.manuscript.body.trim();
+  const actions: WritingAction[] = locked ? ['draft_new'] : hasManuscript
+    ? ['draft_new', 'continue', 'revise', 'redraft'] : ['draft_new', 'draft_empty'];
+  const writingAction = chosenAction && actions.includes(chosenAction) ? chosenAction : actions.includes('draft_empty')
+    ? 'draft_empty' : 'draft_new';
+  const newDestination = writingAction === 'draft_new';
+  const chapterCount = project?.chapters.length ?? 0;
+  const plannedPosition = Math.min(insertPosition ?? chapterCount, chapterCount);
+  const plannedQuery = newDestination && project && chapterId
+    ? new URLSearchParams({ new_chapter_position: String(plannedPosition), project_sha256: project.sha256 }).toString() : '';
+  const activePlan = plannedContext?.query === plannedQuery ? plannedContext : undefined;
+  const planning = !!plannedQuery && !activePlan;
+  const writingFiles = newDestination ? activePlan?.listing?.documents ?? [] : files;
+  const writingPrevious = newDestination ? activePlan?.listing?.previous_summary ?? null : previousSummary;
+  const writingProfiles = newDestination ? plannedProfiles : profileChoices;
+  const writingContinuity = newDestination ? plannedContinuity : continuityChoices;
+
+  useEffect(() => {
+    if (!workspaceId || !plannedQuery) return;
+    let current = true;
+    setPlannedContext(undefined);
+    void api<ContextListing>('/documents?chapter_id=' + encodeURIComponent(chapterId) + '&' + plannedQuery,
+      undefined, workspaceId).then(listing => { if (current) setPlannedContext({ query: plannedQuery, listing }); })
+      .catch(failure => { if (current) setPlannedContext({ query: plannedQuery, issue: errorMessage(failure) }); });
+    return () => { current = false; };
+  }, [chapterId, plannedQuery, planRefresh, workspaceId]);
   const wordCount = draft?.result?.word_count ?? draft?.text.match(/\S+/gu)?.length ?? 0;
   const editorBase = editor && chapter ? editorValues(chapter) : null;
   const hasEdits = !!editor && !!editorBase && (editor.body !== editorBase.body || editor.context !== editorBase.context
@@ -929,7 +992,7 @@ export default function App() {
         manuscript_sha256: chapter.manuscript.sha256,
       }, project.workspace_id);
       setConfirmDelete(false);
-      setOptions(previous => ({ ...previous, operation: 'draft', instruction: '' }));
+      setOptions(previous => ({ ...previous, instruction: '' }));
       await loadProject(project.workspace_id, next.chapter_id);
       setNotice('Chapter removed. Its files are still in chapters/' + chapterId + '/.');
     });
@@ -1003,10 +1066,11 @@ export default function App() {
     void perform('Saving context preference…', async () => {
       await put('/project/previous-summary', { enabled, project_sha256: project.sha256 }, project.workspace_id);
       setProject(await api<Project>('/project', undefined, project.workspace_id));
-      if (enabled && previousSummary && !previousSummary.issue) {
-        setContextChoices(current => {
+      if (enabled && writingPrevious && !writingPrevious.issue) {
+        const setChoices = newDestination ? setPlannedChoices : setContextChoices;
+        setChoices(current => {
           const next = { ...current };
-          delete next[previousSummary.path];
+          delete next[writingPrevious.path];
           return next;
         });
       }
@@ -1016,8 +1080,10 @@ export default function App() {
   }
 
   function toggleRequestContext(path: string, included: boolean) {
-    setContextChoices(current => ({ ...current, [path]: included }));
-    if (!included) setProfileChoices(current => {
+    const setChoices = newDestination ? setPlannedChoices : setContextChoices;
+    const setProfiles = newDestination ? setPlannedProfiles : setProfileChoices;
+    setChoices(current => ({ ...current, [path]: included }));
+    if (!included) setProfiles(current => {
       const next = { ...current };
       delete next[path];
       return next;
@@ -1061,26 +1127,38 @@ export default function App() {
   }
 
   function prepare() {
+    if (!project || !chapter || (newDestination && !activePlan?.listing)) return;
     void perform('Preparing preview…', async () => {
       setPreview(null);
       setRecordPreview(null);
       setPreview(await api<Preview>('/context/preview', {
         ...options,
         draft_mode: 'quick',
+        operation: writingAction === 'continue' || writingAction === 'revise' ? writingAction : 'draft',
+        writing_action: writingAction === 'draft_empty' || writingAction === 'redraft' ? writingAction : undefined,
         max_completion_tokens: limitsEnabled && outputLimitOverride ? Number(outputLimitOverride) : undefined,
-        chapter_id: chapterId,
-        manuscript_sha256: chapter?.manuscript.sha256,
-        context_paths: selectedContext,
-        profiles: selectedContext.flatMap(path => profileChoices[path] ? [profileChoices[path]] : []),
-        continuity: continuityChoices,
-        project_sha256: project?.sha256,
-        context_hashes: Object.fromEntries(files.filter(file => file.sha256 && selectedContext.includes(file.path))
+        chapter_id: newDestination ? undefined : chapterId,
+        new_chapter_position: newDestination ? plannedPosition : undefined,
+        manuscript_sha256: newDestination ? undefined : chapter.manuscript.sha256,
+        context_paths: writingContext,
+        profiles: writingContext.flatMap(path => writingProfiles[path] ? [writingProfiles[path]] : []),
+        continuity: writingContinuity,
+        project_sha256: project.sha256,
+        context_hashes: Object.fromEntries(writingFiles.filter(file => file.sha256 && writingContext.includes(file.path))
           .map(file => [file.path, file.sha256])),
-        selection: options.operation === 'revise' ? selection : null,
+        selection: writingAction === 'revise' ? selection : null,
         model: options.model.trim(),
         model_profile: options.model_profile.trim() || null,
         context_capacity: model?.context_capacity ?? null,
-      }, project?.workspace_id));
+      }, project.workspace_id));
+    });
+  }
+
+  function cancelPreview() {
+    if (!preview || !project) return;
+    void perform('Cancelling preview…', async () => {
+      await api('/context/preview/cancel', { approval_id: preview.approval_id }, project.workspace_id);
+      setPreview(null);
     });
   }
 
@@ -1262,9 +1340,9 @@ export default function App() {
     });
   }
 
-  async function readCandidate(runId: string, targetWords?: number) {
+  async function readCandidate(runId: string, targetWords?: number, targetId = chapterId) {
     const saved = await api<Candidate>('/generations/' + encodeURIComponent(runId), undefined, project?.workspace_id);
-    if (saved.result.chapter_id !== chapterId) {
+    if (saved.result.chapter_id !== targetId) {
       throw new Error('This candidate belongs to another chapter.');
     }
     setDraft({ runId, text: saved.candidate, result: saved.result, targetWords: saved.result.target_words ?? targetWords });
@@ -1276,20 +1354,39 @@ export default function App() {
     void perform('Waiting for provider…', async () => {
       const controller = new AbortController();
       const targetWords = options.target_words;
+      const targetId = approval.destination?.chapter_id ?? chapterId;
+      const createsChapter = approval.destination?.new === true;
       let runId = '';
+      let navigation: Promise<void> | undefined;
+      function openCreatedChapter(current?: Project) {
+        resetChapter();
+        setChapterId(targetId);
+        setChosenAction('draft_empty');
+        setContextChoices(plannedChoices);
+        setProfileChoices(plannedProfiles);
+        setContinuityChoices(plannedContinuity);
+        setView('Candidate');
+        navigation = Promise.all([
+          current ?? api<Project>('/project', undefined, workspaceId),
+          api<Chapter>('/chapters/' + encodeURIComponent(targetId), undefined, workspaceId),
+          loadFiles(targetId, workspaceId),
+        ]).then(([updated, loaded]) => { setProject(updated); setChapter(loaded); });
+        void navigation.catch(() => {});
+      }
       stream.current = controller;
       stopping.current = false;
       setPreview(null);
       setDraft(null);
       setAccepted(false);
-      setView('Candidate');
+      if (!createsChapter) setView('Candidate');
       try {
         await streamDraft(approval.approval_id, workspaceId, controller.signal, event => {
           if (event.kind === 'start') {
-            if (event.data.chapter_id !== chapterId) throw new Error('The draft target changed.');
+            if (event.data.chapter_id !== targetId) throw new Error('The draft target changed.');
+            if (createsChapter && !navigation) openCreatedChapter();
             runId = event.data.run_id;
             streamRunId.current = runId;
-            setProfileChoices({});
+            if (!createsChapter) setProfileChoices({});
             setDraft({ runId, text: '', result: null, targetWords });
           } else if (event.kind === 'delta') {
             if (!stopping.current) setBusy('Streaming candidate…');
@@ -1299,9 +1396,14 @@ export default function App() {
           }
         });
         if (!runId) throw new Error('The server did not return a run ID.');
-        await readCandidate(runId, targetWords);
-        await loadRuns(chapterId, workspaceId);
+        await navigation;
+        await readCandidate(runId, targetWords, targetId);
+        await loadRuns(targetId, workspaceId);
       } catch (failure) {
+        if (createsChapter && !navigation) {
+          const updated = await api<Project>('/project', undefined, workspaceId).catch(() => null);
+          if (updated?.chapters.some(item => item.id === targetId)) openCreatedChapter(updated);
+        }
         if (controller.signal.aborted) {
           setNotice(runId
             ? 'The stream was stopped locally. Reload the saved candidate to check its final status.'
@@ -1374,27 +1476,27 @@ export default function App() {
   const manuscriptToCopy = editor?.surface === 'manuscript' ? editor.body : chapter?.manuscript.body ?? '';
   const chapterPosition = project?.chapters.findIndex(item => item.id === chapterId) ?? -1;
   const context = chapter?.manuscript.metadata.context;
-  const defaultContext = new Set<string>(Array.isArray(context) ? context : []);
-  if (project?.use_previous_chapter_summary && previousSummary && !previousSummary.issue) {
-    defaultContext.add(previousSummary.path);
-  }
-  const selectedContext = [...new Set([...defaultContext, ...Object.keys(contextChoices)])]
-    .filter(path => contextChoices[path] ?? defaultContext.has(path));
-  const summarySelection = JSON.stringify(selectedContext.filter(path => path.endsWith('/summary.md')));
+  const selectedContext = requestContext(Array.isArray(context) ? context : [], previousSummary,
+    !!project?.use_previous_chapter_summary, contextChoices);
+  const writingContext = newDestination
+    ? requestContext([], writingPrevious, !!project?.use_previous_chapter_summary, plannedChoices) : selectedContext;
+  const writingSummaries = writingContext.filter(path => path.endsWith('/summary.md'));
+  const summarySelection = JSON.stringify(writingSummaries);
+  const contextReady = !newDestination || !!activePlan?.listing;
   useEffect(() => {
     setSuggestions([]);
     setSuggestionIssue('');
-    if (!chapter || !workspaceId || (!options.instruction.trim() && summarySelection === '[]')) return;
+    if (!chapter || !workspaceId || !contextReady || (!options.instruction.trim() && summarySelection === '[]')) return;
     let current = true;
     const timer = window.setTimeout(() => {
       void api<{ suggestions: ContextSuggestion[] }>(
-        '/chapters/' + encodeURIComponent(chapterId) + '/context-suggestions',
+        '/chapters/' + encodeURIComponent(chapterId) + '/context-suggestions' + (plannedQuery ? '?' + plannedQuery : ''),
         { instruction: options.instruction, summaries: JSON.parse(summarySelection) }, workspaceId,
       ).then(result => { if (current) setSuggestions(result.suggestions); })
         .catch(failure => { if (current) setSuggestionIssue(errorMessage(failure)); });
     }, 250);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [chapter, chapterId, workspaceId, options.instruction, summarySelection, files]);
+  }, [chapter, chapterId, workspaceId, options.instruction, summarySelection, files, plannedQuery, contextReady]);
 
   const hasCompletedCandidate = draft?.result?.status === 'completed' && !!draft.text.trim() && !accepted;
   const canAccept = hasCompletedCandidate && !locked && !draft?.result?.rejected_at && !!chapter;
@@ -1782,7 +1884,7 @@ export default function App() {
             {view === 'Manuscript' && chapter && <>
               {editor?.surface === 'manuscript' ? (
                 !reviewEditing && manuscriptForm
-              ) : options.operation === 'revise' ? (
+              ) : writingAction === 'revise' ? (
                 <>
                   <label htmlFor="passage">Select the passage to revise</label>
                   <textarea id="passage" rows={15} readOnly value={chapter.manuscript.body.replace(/\r\n?/g, '\n')}
@@ -1940,15 +2042,16 @@ export default function App() {
                 <form onSubmit={event => { event.preventDefault(); prepare(); }}>
                   <fieldset disabled={!!busy || entryBeingEdited}>
                     <label htmlFor="operation">Writing action</label>
-                    <select id="operation" value={options.operation} onChange={event => {
-                      const operation = event.target.value as Operation;
-                      changeOption('operation', operation);
-                      if (operation === 'revise') { setRecordPreview(null); setView('Manuscript'); setFile(null); }
+                    <select id="operation" value={writingAction} onChange={event => {
+                      const action = event.target.value as WritingAction;
+                      setChosenAction(action);
+                      setPreview(null);
+                      setError('');
+                      if (action === 'revise') { setRecordPreview(null); setView('Manuscript'); setFile(null); }
                     }}>
-                      <option value="draft">Draft chapter</option>
-                      <option value="continue">Continue manuscript</option>
-                      <option value="revise">Revise a passage</option>
+                      {actions.map(action => <option key={action} value={action}>{writingLabels[action]}</option>)}
                     </select>
+                    {writingAction === 'redraft' && <p className="hint">Accepting this candidate replaces the destination’s full manuscript.</p>}
                     <div className="catalog">
                       <label htmlFor="model">Model</label>
                       <small role="status">{catalogLoading ? 'Loading models…' : models ? models.length + ' in catalog' : ''}</small>
@@ -1991,6 +2094,34 @@ export default function App() {
                         setError(''); setShowAuthorPreferences(true);
                       }}>Author preferences</button>
                     </div>
+                    <DraftContext files={writingFiles} previous={writingPrevious} enabled={project.use_previous_chapter_summary}
+                      destination={newDestination ? `Chapter ${plannedPosition + 1}` : destinationLabel(chapterPosition, chapterTitle)}
+                      insertion={newDestination ? { position: plannedPosition, chapters: project.chapters,
+                        onPosition: position => { setInsertPosition(position === chapterCount ? null : position); setPreview(null); }
+                      } : undefined}
+                      contextIssue={planning ? 'Checking references for this insertion position…' : activePlan?.issue}
+                      selected={writingContext} suggestions={suggestions} suggestionIssue={suggestionIssue}
+                      profiles={writingProfiles} onProfile={choice => {
+                        const setProfiles = newDestination ? setPlannedProfiles : setProfileChoices;
+                        setProfiles(previous => ({ ...previous, [choice.path]: choice }));
+                        setPreview(null);
+                      }}
+                      disabled={!!busy || entryBeingEdited} onPreference={setPreviousSummaryPreference}
+                      onToggle={toggleRequestContext} onRefresh={refreshContext} onUpdate={openPreviousRecord}>
+                      {contextReady && <details className="optional" open={continuityPickerOpen}
+                        onToggle={event => setContinuityPickerOpen(event.currentTarget.open)}>
+                        <summary>Continuity excerpts{writingContinuity.length > 0 && ` (${writingContinuity.length} selected)`}</summary>
+                        {continuityPickerOpen && <Continuity key={plannedQuery || chapterId} chapter={chapter} chapterId={chapterId}
+                          destinationQuery={plannedQuery} workspace={project.workspace_id} instruction={options.instruction}
+                          summaries={writingSummaries} titles={project.chapters.map(item => [item.id, item.title])}
+                          choices={writingContinuity} disabled={!!busy}
+                          onChoices={choices => {
+                            (newDestination ? setPlannedContinuity : setContinuityChoices)(choices);
+                            setPreview(null);
+                          }}
+                          onOpen={id => { if (id !== chapterId) void perform('Opening source chapter…', () => loadChapter(id, project.workspace_id)); }} />}
+                      </details>}
+                    </DraftContext>
                     <details className="optional">
                       <summary>Advanced draft settings</summary>
                       {limitsEnabled && <>
@@ -2028,25 +2159,21 @@ export default function App() {
                         </nav>
                       </details>}
                     </details>
-                    <button type="submit" className="primary" disabled={catalogLoading || !options.instruction.trim()
-                      || (options.operation === 'revise' && !selection)}>Preview request</button>
+                    <button type="submit" className="primary" disabled={catalogLoading || !contextReady || !options.instruction.trim()
+                      || (writingAction === 'revise' && !selection)}>Preview request</button>
                   </fieldset>
                 </form>
 
-                <DraftContext files={files} previous={previousSummary} enabled={project.use_previous_chapter_summary}
-                  selected={selectedContext} suggestions={suggestions} suggestionIssue={suggestionIssue}
-                  profiles={profileChoices} onProfile={choice => {
-                    setProfileChoices(previous => ({ ...previous, [choice.path]: choice }));
-                    setPreview(null);
-                  }}
-                  disabled={!!busy || entryBeingEdited} onPreference={setPreviousSummaryPreference}
-                  onToggle={toggleRequestContext} onRefresh={refreshContext} onUpdate={openPreviousRecord} />
                 {preview && <RequestPreview preview={preview} bibleEntries={bibleEntries} />}
                 {preview && (
                   <div className="approval">
                     <p className="hint">Generation sends this request to the provider and may incur charges.</p>
-                    <button className="primary" disabled={!!busy || entryBeingEdited || preview.budget.status === 'exceeded' || !!model?.offline}
-                      onClick={() => generate(preview, project.workspace_id)}>Approve and generate</button>
+                    <div className="actions">
+                      <button className="primary" disabled={!!busy || entryBeingEdited || preview.budget.status === 'exceeded' || !!model?.offline}
+                        onClick={() => generate(preview, project.workspace_id)}>{preview.destination?.new
+                          ? 'Create chapter and generate' : 'Approve and generate'}</button>
+                      <button type="button" disabled={!!busy} onClick={cancelPreview}>Cancel preview</button>
+                    </div>
                   </div>
                 )}
                 {view !== 'Record' && stream.current && <button className="stop" disabled={stopping.current}

@@ -363,7 +363,7 @@ def prose_messages(
 
 
 def build_context(
-    root: Path | str,
+    root: Path | str | Workspace,
     chapter_id: str,
     *,
     instruction: str | None = None,
@@ -392,7 +392,7 @@ def build_context(
         _positive(context_capacity, "context_capacity")
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise WorkspaceError("model must be nonempty text when supplied")
-    workspace = Workspace(root)
+    workspace = root if isinstance(root, Workspace) else Workspace(root)
     if project_sha256 is not None and project_sha256 != workspace.project.sha256:
         raise WorkspaceError("Project metadata changed; refresh the context choices before previewing")
     # Older clients omitted the mode and relied on the project default. Preserve
