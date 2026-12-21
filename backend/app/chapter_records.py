@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -190,6 +191,7 @@ class RecordLoreDraft(BaseModel):
     chapter_id: str
     summary_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     suggestion_id: str
+    facts: list[int] | None = Field(default=None, min_length=1)
 
 
 class ReferenceNoteEdit(BaseModel):
@@ -252,6 +254,49 @@ def _read_saved_lore(workspace: Workspace, chapter_id: str, summary: Document) -
     return path, data
 
 
+def _lore_fact_digest(category: str, subject: str, fact: str, evidence: str) -> str:
+    return body_digest(json.dumps([category, name_key(subject), fact, evidence], ensure_ascii=False))
+
+
+def _saved_draft_facts(
+    workspace: Workspace, chapter_id: str, summary: Document, bible_paths: Iterable[str],
+) -> tuple[set[str], dict[str, set[str]], set[str]]:
+    accepted = set()
+    legacy: dict[str, set[str]] = {}
+    current_drafts = set()
+    for path in bible_paths:
+        if not path.startswith("bible/"):
+            continue
+        try:
+            doc = workspace.read(path)
+        except WorkspaceError:
+            continue
+        meta = doc.metadata
+        if (meta.get("source_chapter") != chapter_id or not isinstance(meta.get("source_summary_sha256"), str)
+                or meta.get("source_body_sha256") != summary.metadata["source_body_sha256"]):
+            continue
+        if meta["source_summary_sha256"] == summary.sha256:
+            current_drafts.add(path)
+        if "source_lore_facts" in meta:
+            digests = meta["source_lore_facts"]
+            if isinstance(digests, list):
+                accepted.update(digest for digest in digests if isinstance(digest, str))
+            continue
+        # Older drafts retain the seeded Markdown but no per-fact provenance.
+        body = doc.body.replace("\r\n", "\n").strip()
+        facts = {body}
+        facts.update(re.sub(r"(?m)^  ", "", part).strip() for part in re.split(r"(?m)^- ", body)[1:])
+        target = meta.get("updates_entry")
+        if isinstance(target, str):
+            keys = [entry_id(target)]
+        else:
+            entry = describe_entry(path, doc)
+            keys = [f"{entry['category']}:{name_key(name)}" for name in [entry["title"], *entry["aliases"]]]
+        for key in keys:
+            legacy.setdefault(key, set()).update(facts)
+    return accepted, legacy, current_drafts
+
+
 def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) -> dict:
     stored = _read_saved_lore(workspace, chapter_id, summary)
     if stored is None:
@@ -269,10 +314,15 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
         ))
     paths_by_id = {entry_id(path): path for path in data.bible_sources}
     current_rows = {row["entry_id"]: row for row in current_bible.rows} if current_bible else {}
+    accepted, legacy, current_drafts = set(), {}, set()
+    if any(item.destination is None and item.kind not in ("ambiguous", "conflict") for item in data.suggestions):
+        paths = current_bible.source_hashes if current_bible else workspace.document_paths()
+        accepted, legacy, current_drafts = _saved_draft_facts(workspace, chapter_id, summary, paths)
     current_links: dict[str, set[str]] = {}
     if current_bible:
         for source in current_bible.source_hashes:
-            if linked := current_rows[entry_id(source)].get("updates_entry_id"):
+            linked = current_rows[entry_id(source)].get("updates_entry_id")
+            if linked and source not in current_drafts:
                 current_links.setdefault(linked, set()).add(source)
     timeline_changed = current_bible is not None and (
         current_bible.timeline_sha256 != data.timeline_sha256 or
@@ -286,11 +336,17 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
         target_id = suggestion.entry_id
         path = paths_by_id.get(target_id)
         targeted = current_bible is not None and suggestion.kind in ("addition", "conflict") and path is not None
-        key = target_id if targeted else f"{suggestion.category}:{name}"
+        subject = current_rows.get(target_id, {}).get("title", suggestion.subject) if targeted else suggestion.subject
+        subject_key = f"{suggestion.category}:{name_key(subject)}"
+        key = target_id if targeted else subject_key
+        if suggestion.destination is None and suggestion.kind not in ("ambiguous", "conflict"):
+            fact_digest = _lore_fact_digest(suggestion.category, subject, suggestion.fact, suggestion.evidence)
+            fact_text = suggestion.fact.replace("\r\n", "\n")
+            if fact_digest in accepted or fact_text in legacy.get(key, ()) or fact_text in legacy.get(subject_key, ()):
+                continue
         if name not in matches_by_name:
             matches_by_name[name] = duplicate_entries(workspace, suggestion.subject, [])
         if key not in groups:
-            subject = current_rows.get(target_id, {}).get("title", suggestion.subject) if targeted else suggestion.subject
             groups[key] = {
                 "id": key, "category": suggestion.category, "subject": subject, "facts": [], "matches": [],
             }
@@ -318,7 +374,7 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
                 group["matches"].insert(0, describe_entry(path, workspace.read(path)))
             except WorkspaceError:
                 pass
-        fact = {"fact": suggestion.fact, "evidence": suggestion.evidence}
+        fact = {"index": index, "fact": suggestion.fact, "evidence": suggestion.evidence}
         if suggestion.destination is not None:
             candidates = [path] if path and target_id in current_rows else [
                 match["path"] for match in matches_by_name[name] if match["category"] == "character"
@@ -330,7 +386,7 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
                         continue
                 except WorkspaceError:
                     pass
-            fact.update(index=index, **suggestion.model_dump(include={
+            fact.update(suggestion.model_dump(include={
                 "destination", "label", "section", "group", "field_id", "phase", "note_category", "match_ambiguous",
             }, exclude_none=True, exclude_defaults=True))
             if other := current_rows.get(suggestion.related_entry_id):
@@ -381,10 +437,18 @@ def lore_draft_source(
         raise WorkspaceError("Choose the source chapter or a later chapter for availability.")
     if any("destination" in fact for fact in group["facts"]):
         raise WorkspaceError("Review classified character facts in the character workflow.")
-    if not any("kind" not in fact for fact in group["facts"]):
+    selectable = {fact["index"]: fact for fact in group["facts"] if "kind" not in fact}
+    if not selectable:
         raise WorkspaceError("Resolve the identity or canon conflict before drafting this suggestion.")
     source = {"source_chapter": review.chapter_id, "source_body_sha256": summary["source_body_sha256"],
               "source_summary_sha256": summary["sha256"]}
+    if review.facts is not None:
+        if set(review.facts) - selectable.keys():
+            raise WorkspaceError("Choose current, non-conflicting Story Bible facts.")
+        source["source_lore_facts"] = [
+            _lore_fact_digest(group["category"], group["subject"], selectable[index]["fact"], selectable[index]["evidence"])
+            for index in dict.fromkeys(review.facts)
+        ]
     if path := group.get("target_path"):
         target = describe_entry(path, workspace.read(path))
         duplicate = any(match["path"] != path and match["category"] == target["category"]

@@ -354,6 +354,8 @@ Fact and evidence pairs remain in `runs/<id>/lore.json`. Analysis compares claim
 
 Authors see each fact’s destination and can expand the exact evidence, edit a proposed reference note, and deselect individual facts. For a new character, saving the selection creates one structured Story Bible draft. For an existing character, explicit approval adds only selected state or reference records. Ambiguous claims and permanent discrepancies link to the existing editor for author review. Legacy unclassified suggestions and other subjects retain the dated Lore draft flow. The app checks the source summary, manuscript, timeline, relevant saved entries and duplicate matches before saving. Reanalysis omits recognized facts and already-recorded state.
 
+Drafts created from Chapter record suggestions save provenance for the selected facts in the entry itself. The Chapter record hides those facts once the entry is saved. Remaining facts and conflicts stay available for review. Older drafts from the same saved manuscript resolve suggestions when the stored text and subject or linked entry match. A new analysis of the same manuscript can recognize the same saved fact and evidence.
+
 Analysis runs stay outside prose candidate history and acceptance. Drafting uses a summary only when it is selected in the request or saved chapter context.
 
 ### Choosing chapter context

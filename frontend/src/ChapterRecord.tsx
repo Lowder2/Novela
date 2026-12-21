@@ -128,8 +128,8 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, savedBody, rend
   const eligible = (fact: LoreFact) => !fact.kind && !fact.match_ambiguous && (!classified || !!fact.destination)
     && !(isProfileFact(fact) && (suggestion.target_path || fact.destination === 'discrepancy'));
   const selectableCount = facts.filter(eligible).length;
-  const selected = facts.filter((fact, index) => eligible(fact) && !excluded.includes(fact.index ?? index))
-    .map(fact => fact.destination === 'reference' && fact.index !== undefined && referenceEdits[fact.index] !== undefined
+  const selected = facts.filter(fact => eligible(fact) && !excluded.includes(fact.index))
+    .map(fact => fact.destination === 'reference' && referenceEdits[fact.index] !== undefined
       ? { ...fact, edited_value: referenceEdits[fact.index].trim() } : fact);
   const invalidEdit = selected.some(fact => fact.edited_value === '');
   const status = suggestion.target_path ? 'Existing entry'
@@ -144,13 +144,12 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, savedBody, rend
         {facts.some(fact => fact.kind === 'conflict') && <span className="hint">Potential canon conflict</span>}
       </summary>
       <fieldset disabled={busy || stale || suggestion.review_stale} aria-label={'Facts about ' + subject}>
-        {facts.map((item, position) => {
+        {facts.map(item => {
           if (isProfileFact(item) && !eligible(item)) return null;
-          const index = item.index ?? position;
+          const index = item.index;
           const destination = factDestination(item);
-          const key = item.index === undefined ? 'legacy-' + position : 'fact-' + item.index;
           return eligible(item) ? (
-            <div key={key}>
+            <div key={index}>
               <label className="context-choice">
                 <input type="checkbox" checked={!excluded.includes(index)}
                   onChange={event => onSelectFact(index, event.target.checked)} />
@@ -166,7 +165,7 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, savedBody, rend
               </details>}
             </div>
           ) : (
-            <p key={key}><strong>{destination || (item.kind === 'conflict' ? 'Potential canon conflict' :
+            <p key={index}><strong>{destination || (item.kind === 'conflict' ? 'Potential canon conflict' :
               item.kind === 'ambiguous' ? 'Uncertain identity' : 'Unclassified')}</strong> · {item.fact}</p>
           );
         })}
@@ -176,10 +175,9 @@ function LoreSuggestionCard({ suggestion, excluded, busy, stale, savedBody, rend
           <div className="actions">
             <button type="button" disabled={busy} onClick={() => setInspectedFact(item.index)}>Review manuscript</button>
             {target && <button type="button" disabled={busy} onClick={() => onReviewEntry(target)}>Edit Story Bible</button>}
-            <button type="button" disabled={busy || item.index === undefined}
-              onClick={() => { if (item.index !== undefined) onDismissProfile(item.index); }}>Dismiss proposal</button>
+            <button type="button" disabled={busy} onClick={() => onDismissProfile(item.index)}>Dismiss proposal</button>
           </div>
-          {item.index !== undefined && inspectedFact === item.index && <ProposalManuscript body={savedBody} quote={item.evidence}
+          {inspectedFact === item.index && <ProposalManuscript body={savedBody} quote={item.evidence}
             renderManuscript={renderManuscript} onClose={() => setInspectedFact(undefined)} />}
         </ProfileProposal>)}
       {facts.some(item => !isProfileFact(item) || eligible(item)) &&
