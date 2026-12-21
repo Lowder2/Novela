@@ -69,6 +69,8 @@ def _strict_schema(schema: dict) -> dict:
         result["required"] = list(result["properties"])
     if "items" in schema:
         result["items"] = _strict_schema(schema["items"])
+    if "anyOf" in schema:
+        result["anyOf"] = [_strict_schema(option) for option in schema["anyOf"]]
     return result
 
 

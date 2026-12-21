@@ -43,9 +43,10 @@ INSTRUCTION = (
     'Twelve facts is an upper limit, not a target. Use one consistent subject name and category '
     'for related facts. For example, facts about Saya’s appearance, personality, background, '
     'equipment, training and abilities all use subject Saya and category character. '
-    'Give each fact its own short, contiguous Markdown quotation that directly supports the claim. '
-    'Split compound claims when they need separate evidence. Copy each quotation exactly, including '
-    'punctuation and formatting. Omit any claim without an exact supporting quotation. '
+    'Put the claim in fact and a short, contiguous excerpt from the saved manuscript in evidence. '
+    'Copy the excerpt exactly, including punctuation and Markdown. Do not add quotation marks, ellipses, '
+    'or other wrappers to the excerpt. Split compound claims when they need separate evidence. '
+    'Omit any claim without an exact supporting quotation. '
     'Use empty arrays where appropriate. Do not write file paths or change canon.'
 )
 
@@ -55,26 +56,26 @@ BIBLE_INSTRUCTION = (
     "approved prior canon at this chapter's timeline. Identities without contents can resolve names, including drafts "
     "and later entries, but provide no established facts. An updates_entry_id links a dated addition "
     "to its existing subject. Form the recap and quote evidence from the manuscript alone. "
-    "For each suggested fact include kind and entry_id. Use new with an empty entry_id string for a new subject. "
+    "For each suggested fact include kind and entry_id. Use new with a null entry_id for a new subject. "
     "Use addition with the existing subject's entry_id for genuinely new facts about it, including when "
     "the manuscript uses an alias. Keep one existing ID for the subject's related facts. Omit established "
     "facts, including paraphrases. If reporting an already-known fact, use known with its entry_id. "
-    "Use ambiguous with a possible entry_id or an empty string for uncertain identity. Use conflict with the existing "
+    "Use ambiguous with a possible entry_id or null for uncertain identity. Use conflict with the existing "
     "entry_id when a supported manuscript claim contradicts established content. Flag conflicts for author "
     "review, and preserve uncertainty rather than treating a character's unconfirmed belief as a contradiction."
 )
 
 CHARACTER_INSTRUCTION = (
     " For character facts use category character and destination profile, discrepancy, outfit, presentation, "
-    "condition, relationship, reference, or incidental. Each profile or discrepancy must have section (appearance "
-    "or personality), group (existing or custom), label (descriptive attribute name), value (manuscript-supported "
-    "content, in place of fact), and exact manuscript evidence. For a semantically equivalent attribute, "
+    "condition, relationship or reference. For other categories leave destination unset. Use fact for the "
+    "content of every suggestion. Each profile or discrepancy must also have section (appearance or personality), "
+    "group (existing or custom), and label (descriptive attribute name). For a semantically equivalent attribute, "
     "reuse the section, group and label from profile_fields and copy its id into field_id. Compare against "
     "the supplied value at the chapter's timeline boundary. Classify each character fact with classification: "
     "known (same information even when paraphrased), new (genuinely new), refinement (adds compatible detail "
     "to an existing value without contradicting it), conflict (contradicts the established value), or "
     "chapter_state (temporary or chapter-dependent). Omit known facts. Set match_ambiguous to true when "
-    "the attribute match is uncertain and omit field_id when no unique match can be made. "
+    "the attribute match is uncertain and false otherwise. Leave field_id unset when no unique match can be made. "
     "Use profile with kind new for a new character or addition for a new attribute on an existing character. "
     "Use discrepancy with kind conflict for a contradiction, or kind addition and classification refinement "
     "for compatible additional detail. Provide field_id only for a supplied field. "
@@ -83,13 +84,18 @@ CHARACTER_INSTRUCTION = (
     "Leave unspecified physical characteristics and personality traits out. Require explicit description "
     "or clear manuscript evidence for a durable trait. A temporary reaction alone does not establish a trait. "
     "Distinguish natural features and enduring traits from emotions, injuries, disguises and clothing. "
-    "For outfit give a short name in label and the description in fact. For outfit, presentation, condition and "
-    "relationship use phase opening only when established at the start of the chapter, otherwise use ending for "
-    "a meaningful change that persists through the last line. Use consistent labels across chapters. "
+    "For outfit, presentation, condition and relationship, use a short, consistent label for the state and put "
+    "its description in fact. Use phase opening only when established at the start of the chapter, otherwise use "
+    "ending for a meaningful change that persists through the last line. "
     "For relationships use the subject's perspective and the other existing character's entry ID in related_entry_id. "
     "Use label Trust, Friendship, Loyalty, Romance, Rivalry, Hostility, Family or Professional. "
     "For reference use note_category background, history, training, ability, possession, discovery or other. "
-    "Keep one identity for each character. Omit previously established and incidental facts from suggestions."
+    "Use null for unused fields when the response schema requires them. Keep one identity per character and "
+    "omit previously established and incidental facts. "
+    'Example suggestion: {"category":"character","subject":"Mira","kind":"new","entry_id":null,'
+    '"destination":"profile","classification":"new","section":"appearance","group":"Face and hair",'
+    '"label":"Eye color","fact":"Gray","evidence":"Mira had gray eyes.","field_id":null,'
+    '"match_ambiguous":false,"phase":null,"related_entry_id":null,"note_category":null}'
 )
 
 PROPOSAL_INSTRUCTION = (
@@ -145,11 +151,7 @@ class LoreSuggestion(BaseModel):
 
 
 class AnalysisLoreSuggestion(LoreSuggestion):
-    # Use concrete JSON types for the provider schema. Empty IDs become absent in storage.
     kind: LoreKind
-    entry_id: str
-    fact: RecapText | None = None
-    value: RecapText | None = None
 
 
 class ChapterAnalysis(BaseModel):
@@ -170,6 +172,7 @@ class SavedLore(BaseModel):
     source_body_sha256: str
     suggestions: list[LoreSuggestion]
     omitted_suggestions: int = Field(default=0, ge=0)
+    unmatched_evidence: int | None = Field(default=None, ge=0)
     invalid_suggestions_format: bool = False
     omitted_continuity: int = Field(default=0, ge=0)
     known_facts: int = Field(default=0, ge=0)
@@ -352,6 +355,8 @@ def _lore_for_summary(workspace: Workspace, chapter_id: str, summary: Document) 
     lore = {"suggestions": [group for group in groups.values() if group["facts"]]}
     if data.omitted_suggestions:
         lore["omitted_lore_suggestions"] = data.omitted_suggestions
+        if data.unmatched_evidence is not None:
+            lore["unmatched_lore_evidence"] = data.unmatched_evidence
     if data.known_facts:
         lore["known_lore_facts"] = data.known_facts
     if data.omitted_continuity:
@@ -753,7 +758,7 @@ def _classify(item: LoreSuggestion, by_id: dict) -> LoreSuggestion | None:
 def _validate_lore(
     items: list, body: str, bible_context: ChapterBibleContext | None,
     workspace: Workspace, chapter_id: str,
-) -> tuple[list[LoreSuggestion], int]:
+) -> tuple[list[LoreSuggestion], int, int]:
     rows = bible_context.rows if bible_context else []
     by_id = {row["entry_id"]: row for row in rows}
     by_name: dict[tuple[str, str], set[str]] = {}
@@ -769,14 +774,19 @@ def _validate_lore(
     fingerprints = set()
     profile_slots = {}
     known = 0
+    unmatched_evidence = 0
     for raw_item in items:
         if isinstance(raw_item, dict):
             raw_item = {key: (None if key in {"entry_id", "related_entry_id", "field_id"} and value == "" else value)
                         for key, value in raw_item.items()}
             value = raw_item.pop("value", None)
             if value is not None:
+                # Older prompts used value for profiles and could leave fact blank.
+                fact = raw_item.get("fact")
+                if isinstance(fact, str) and not fact.strip():
+                    fact = None
                 if (raw_item.get("destination") not in ("profile", "discrepancy")
-                        or raw_item.get("fact") not in (None, value)):
+                        or fact not in (None, value)):
                     continue
                 raw_item["fact"] = value
         try:
@@ -784,6 +794,7 @@ def _validate_lore(
         except ValidationError:
             continue
         if not item.evidence.strip() or item.evidence not in body:
+            unmatched_evidence += 1
             continue
         if item.entry_id is not None and (item.entry_id not in paths_by_id
                                           or by_id[item.entry_id]["category"] != item.category):
@@ -874,7 +885,7 @@ def _validate_lore(
                 continue
             fingerprints.add(key)
         suggestions.append(item)
-    return suggestions, known
+    return suggestions, known, unmatched_evidence
 
 
 def save_analysis(
@@ -902,7 +913,7 @@ def save_analysis(
         item for item in raw_suggestions if not isinstance(item, dict) or
         item.get("category") != "character" or item.get("destination") != "incidental"
     ]
-    suggestions, known = _validate_lore(items, chapter.body, bible_context, workspace, chapter_id)
+    suggestions, known, unmatched_evidence = _validate_lore(items, chapter.body, bible_context, workspace, chapter_id)
     proposals = []
     omitted_continuity = int(not isinstance(raw_continuity, list))
     if isinstance(raw_continuity, list):
@@ -922,9 +933,11 @@ def save_analysis(
         replace_file(directory / "continuity-proposals.json", json.dumps(
             {"body_sha256": digest, "items": list(unique.values())}, ensure_ascii=False,
         ).encode("utf-8"))
+    omitted = len(items) - len(suggestions) - known
     lore = SavedLore(
         chapter_id=chapter_id, source_body_sha256=digest, suggestions=suggestions,
-        omitted_suggestions=len(items) - len(suggestions) - known, invalid_suggestions_format=invalid_suggestions_format,
+        omitted_suggestions=omitted, unmatched_evidence=unmatched_evidence if omitted else None,
+        invalid_suggestions_format=invalid_suggestions_format,
         known_facts=known, omitted_continuity=omitted_continuity,
         bible_sources=bible_context.source_hashes if bible_context and suggestions else {},
         bible_links={path: row["updates_entry_id"] for path, row in zip(bible_context.source_hashes, bible_context.rows)

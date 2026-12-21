@@ -527,11 +527,13 @@ def test_chapter_record_omits_invalid_lore_facts(api, workspace, include_valid):
     assert "Mira believes Ivo escaped." in record["summary"]["body"]
     omitted = len(invalid) + 1
     assert record["omitted_lore_suggestions"] == omitted
+    assert record["unmatched_lore_evidence"] == 2
     facts = [fact for group in record["suggestions"] for fact in group["facts"]]
     assert [item["evidence"] for item in facts] == ([valid["evidence"]] if include_valid else [])
     stored = json.loads((workspace / "runs" / result["run_id"] / "lore.json").read_bytes())
     assert [{key: item[key] for key in valid} for item in stored["suggestions"]] == ([valid] if include_valid else [])
     assert stored["omitted_suggestions"] == omitted
+    assert stored["unmatched_evidence"] == 2
 
 
 def test_chapter_record_consolidates_subject_facts_and_matches_alias_once(api, workspace, monkeypatch):

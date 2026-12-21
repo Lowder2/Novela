@@ -244,6 +244,7 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
   const working = activity !== null;
   const summary = record?.summary;
   const omittedLore = record?.omitted_lore_suggestions ?? 0;
+  const unmatchedLore = record?.unmatched_lore_evidence;
   const knownLore = record?.known_lore_facts ?? 0;
   const [bibleChoices, setBibleChoices] = useState<{ approvalId: string; excluded: string[] }>();
   const comparisonSources = preview?.manifest.filter(source => source.can_compare) ?? [];
@@ -291,8 +292,11 @@ export function ChapterRecordView({ record, edit, preview, model, busy, canPrepa
         {summary && renderMarkdown(summary.body)}
         {record?.suggestions_issue && <p className="notice">{record.suggestions_issue}</p>}
         {omittedLore > 0 && <p className="notice">
-          {omittedLore === 1 ? '1 suggested fact was' : omittedLore + ' suggested facts were'} omitted due to
-          invalid fields or quotations that did not match the saved manuscript verbatim.
+          {omittedLore === 1 ? '1 suggested fact was' : `${omittedLore} suggested facts were`} omitted.
+          {unmatchedLore === undefined ? ' The model returned invalid fields or quotations that differed from the saved manuscript.' : <>
+            {unmatchedLore > 0 && ` ${unmatchedLore} had quotations that did not match the saved manuscript verbatim.`}
+            {omittedLore > unmatchedLore && ` ${omittedLore - unmatchedLore} failed field or Story Bible validation.`}
+          </>}
         </p>}
         {record && summary && (
           <section className="record-suggestions" aria-labelledby="lore-suggestions-title">

@@ -68,17 +68,20 @@ def test_saya_draft_uses_one_identity_and_regeneration_recognizes_selected_facts
     write_document(workspace, source.path, source.metadata, prose)
     first, second, third = prose.strip().split(". ")
     facts = [
-        fact("Saya", "profile", "Black", first, label="Hair color"),
-        fact("saya", "profile", "Golden", first, label="Eye color"),
+        fact("Saya", "profile", "Black", first, entry_id=None, label="Hair color",
+             group="Face and hair", section="appearance", classification="new",
+             field_id=None, related_entry_id=None, note_category=None, phase=None, match_ambiguous=False),
+        fact("saya", "profile", "", first, label="Eye color") | {"value": "Golden"},
         fact("Saya", "profile", "Feline ears", first, label="Ears"),
         fact("Saya", "outfit", "Red and white miko robe", second, label="Miko robes", phase="opening"),
         fact("Saya", "reference", "Wandered for years", third, note_category="background"),
         fact("Saya", "reference", "Trained with a spear", third, note_category="training"),
         fact("Saya", "condition", "Invented injury", "Not present.", label="Injury"),
+        fact("Saya", "profile", "Amber", first, label="Eye color") | {"value": "Green"},
     ]
     record = analyze(port, provider, workspace, chapter, facts)
     group, = record["suggestions"]
-    assert record["omitted_lore_suggestions"] == 1
+    assert record["omitted_lore_suggestions"] == 2 and record["unmatched_lore_evidence"] == 1
     assert [item["destination"] for item in group["facts"]] == [
         "profile", "profile", "profile", "outfit", "reference", "reference",
     ]
