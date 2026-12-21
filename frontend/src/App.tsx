@@ -1250,7 +1250,8 @@ export default function App() {
       available_after: chapterId,
       body: selected.map(({ fact }) => '- ' + fact.replace(/\r?\n/g, '\n  ')).join('\n'),
       sourceFacts: selected,
-      recordSuggestion: { chapter_id: chapterId, summary_sha256: record.summary.sha256, suggestion_id: suggestion.id },
+      recordSuggestion: { chapter_id: chapterId, summary_sha256: record.summary.sha256, suggestion_id: suggestion.id,
+        facts: selected.map(fact => fact.index) },
       updateTitle,
     });
   }

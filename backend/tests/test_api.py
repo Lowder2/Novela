@@ -580,7 +580,9 @@ def test_chapter_record_consolidates_subject_facts_and_matches_alias_once(api, w
     assert status == 200 and lookup.call_count == 1
     group, = record["suggestions"]
     assert group["subject"] == "Saya" and group["category"] == "character"
-    assert group["facts"] == [{"fact": fact, "evidence": evidence} for _, fact, evidence in facts]
+    assert group["facts"] == [
+        {"index": index, "fact": fact, "evidence": evidence} for index, (_, fact, evidence) in enumerate(facts)
+    ]
     assert [match["path"] for match in group["matches"]] == [story_bible_path]
     assert len(provider.requests) == 1
     assert manuscript.read_bytes() == manuscript_before
@@ -589,6 +591,69 @@ def test_chapter_record_consolidates_subject_facts_and_matches_alias_once(api, w
     assert [{key: item[key] for key in suggestions[0]} for item in stored["suggestions"]] == [
         item | {"subject": item["subject"].strip()} for item in suggestions
     ]
+
+
+@pytest.mark.parametrize("category", ["lore", "location"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_chapter_record_closes_only_saved_draft_facts(api, workspace, category, legacy):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    headers = {"X-Novela-Workspace": "1"}
+    first = "The city gate opens only at dawn."
+    second = "The gate has a bronze bell."
+    chapter = Workspace(workspace).chapters[CHAPTER]
+    write_document(workspace, chapter.path, chapter.metadata, first + "\n" + second)
+    provider.events = [TextDelta(json.dumps(ANALYSIS | {"lore_suggestions": [
+        {"category": category, "subject": "City gate", "kind": "new", "fact": text, "evidence": text}
+        for text in (first, second)
+    ]})), provider.events[-1]]
+    status, preview, _ = _record_preview(port, workspace)
+    assert status == 200
+    status, stream, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200 and stream_events(stream)[-1][1]["status"] == "completed"
+    route = f"/api/chapters/{CHAPTER}/record"
+    record = request(port, route, headers=headers)[1]
+    group, = record["suggestions"]
+    review = {"chapter_id": CHAPTER, "summary_sha256": record["summary"]["sha256"], "suggestion_id": group["id"]}
+    draft = {"category": category, "title": "City gate", "body": "- " + first, "available_after": CHAPTER}
+    if legacy:
+        # The old API stored source provenance and the reviewed Markdown without selected fact identifiers.
+        assert request(port, "/api/bible", draft | {"record_suggestion": review}, headers=headers)[0] == 201
+    else:
+        # A manual entry with matching prose cannot complete a chapter suggestion.
+        status, manual, _ = request(port, "/api/bible", draft, headers=headers)
+        assert status == 201
+        assert request(port, route, headers=headers)[1]["suggestions"][0]["facts"] == group["facts"]
+        assert request(port, "/api/bible", draft | {"record_suggestion": review | {"facts": [99]}}, headers=headers)[0] == 422
+        review = review | {"facts": [group["facts"][0]["index"]]}
+        draft = draft | {"title": "Dawn gate schedule", "body": "The gate opens at first light."}
+        options = draft | {"record_suggestion": review}
+        status, duplicate, _ = request(port, "/api/bible", options, headers=headers)
+        assert status == 200 and [match["path"] for match in duplicate["matches"]] == [manual["entry"]["path"]]
+        assert request(port, route, headers=headers)[1]["suggestions"][0]["facts"] == group["facts"]
+        options["confirmed_duplicates"] = [manual["entry"]["path"]]
+        assert request(port, "/api/bible", options, headers=headers)[0] == 201
+        assert request(port, "/api/bible", options, headers=headers)[0] == 422
+
+    pending, = request(port, route, headers=headers)[1]["suggestions"]
+    assert [fact["fact"] for fact in pending["facts"]] == [second]
+    assert pending["facts"][0]["index"] == group["facts"][1]["index"]
+    assert not pending.get("review_stale")
+    assert len(provider.requests) == 1
+    status, preview, _ = _record_preview(port, workspace, regenerate=True)
+    assert status == 200
+    status, stream, _ = request(port, "/api/generations", {"approval_id": preview["approval_id"]}, headers=headers)
+    assert status == 200 and stream_events(stream)[-1][1]["status"] == "completed"
+    current = request(port, route, headers=headers)[1]
+    pending, = current["suggestions"]
+    assert [fact["fact"] for fact in pending["facts"]] == [second]
+    assert request(port, "/api/bible", {
+        "category": "lore", "title": "Gate fittings", "body": second, "available_after": CHAPTER,
+        "record_suggestion": {"chapter_id": CHAPTER, "summary_sha256": current["summary"]["sha256"],
+                              "suggestion_id": pending["id"], "facts": [pending["facts"][0]["index"]]},
+    }, headers=headers)[0] == 201
+    assert request(port, route, headers=headers)[1]["suggestions"] == []
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.parametrize("lore", ["empty", "missing", "malformed", "over_ceiling"])
@@ -742,15 +807,15 @@ def test_finish_chapter_compares_canon_and_reviews_a_dated_addition(api, workspa
     assert uncertain["facts"][0]["kind"] == "ambiguous" and "target_path" not in uncertain
     assert group["subject"] == "Saya" and group["target_path"] == path
     assert group["facts"] == [
-        {"fact": proficiency, "evidence": proficiency}, {"fact": skill, "evidence": skill},
-        {"kind": "conflict", "fact": conflict, "evidence": conflict},
+        {"index": 0, "fact": proficiency, "evidence": proficiency}, {"index": 1, "fact": skill, "evidence": skill},
+        {"index": 2, "kind": "conflict", "fact": conflict, "evidence": conflict},
     ]
     assert (workspace / path).read_bytes() == original
     assert [source for source in Workspace(workspace).document_paths() if source.startswith("bible/")] == bible_paths
 
     options = {"category": "lore", "title": "Saya’s new abilities", "body": proficiency, "available_after": CHAPTER,
                "record_suggestion": {"chapter_id": CHAPTER, "summary_sha256": record["summary"]["sha256"],
-                                     "suggestion_id": group["id"]}}
+                                     "suggestion_id": group["id"], "facts": [0]}}
     assert request(port, "/api/bible", options | {"available_after": "arrival"}, headers=headers)[0] == 422
     assert request(port, "/api/bible", options | {"category": "character"}, headers=headers)[0] == 422
     update_metadata(workspace, path, aliases=["The Navigator", "Saya of the Harbor"])
@@ -767,6 +832,9 @@ def test_finish_chapter_compares_canon_and_reviews_a_dated_addition(api, workspa
     assert addition["updates_entry"] == path
     assert addition["status"] == "draft" and addition["available_after"] == CHAPTER
     assert (workspace / path).read_bytes() == original
+    pending = request(port, record_url, headers=headers)[1]["suggestions"][0]
+    assert [item["fact"] for item in pending["facts"]] == [skill, conflict]
+    assert not pending["review_stale"]
     assert request(port, "/api/bible", options, headers=headers)[0] == 422
     updated = request(port, "/api/bible/" + addition["path"], {"sha256": addition["sha256"], "status": "canon"},
                       method="PUT", headers=headers)

@@ -231,7 +231,7 @@ export type BibleEntry = BibleSummary & {
 export type CharacterDestination = 'profile' | 'discrepancy' | 'outfit' | 'presentation' | 'condition' | 'relationship' | 'reference';
 export type ProfileSection = 'appearance' | 'personality';
 export type LoreFact = {
-  index?: number;
+  index: number;
   destination?: CharacterDestination;
   label?: string;
   section?: ProfileSection;
@@ -278,7 +278,7 @@ export type BibleChanges = {
 export type NewBibleEntry = BibleChanges & {
   category: BibleCategory;
   title: string;
-  record_suggestion?: { chapter_id: string; summary_sha256: string; suggestion_id: string };
+  record_suggestion?: { chapter_id: string; summary_sha256: string; suggestion_id: string; facts: number[] };
   body: string;
   confirmed_duplicates: string[];
 };
