@@ -81,6 +81,7 @@ export type DraftOptions = {
 
 export type Preview = {
   approval_id: string;
+  destination?: { chapter_id: string; title: string; position: number; new: boolean };
   provider_url: string;
   request_preview: Record<string, unknown>;
   manifest: { path: string; estimated_tokens: number; title?: string; eligible?: boolean;

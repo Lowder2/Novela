@@ -1,6 +1,8 @@
 """Workspace validation, portable path boundaries, and atomic file replacement."""
 
 from contextlib import ExitStack
+from copy import copy
+from dataclasses import dataclass
 from functools import cached_property
 from os import walk
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -15,6 +17,19 @@ from .author_tools import ImportPart, ParagraphRhythm
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list, required_text
 
 DraftMode = Literal["quick", "structured"]
+
+
+@dataclass(frozen=True)
+class ChapterInsertion:
+    chapter_id: str
+    position: int
+    title: str
+    project_sha256: str
+
+
+def _chapter_markdown(chapter_id: str, title: str, canon_status: str, context: list[str], body: str = "") -> bytes:
+    return new_markdown({"id": chapter_id, "title": title.strip(), "status": "draft",
+                         "canon_status": canon_status, "context": context}, body)
 
 
 def validate_id(value: str) -> str:
@@ -259,52 +274,81 @@ class Workspace:
         review = list(dict.fromkeys([*self.context_review, *changed]))
         self.update_project({"chapter_order": order, "context_review_chapters": review})
 
-    def insert_chapter(self, title: str, position: int, opening_notes: str = "") -> str:
-        return self._insert_chapters([(title, "")], position, "canonical", opening_notes)[0]
+    def plan_chapter(self, position: int) -> ChapterInsertion:
+        if not 0 <= position <= len(self.order):
+            raise WorkspaceError("Choose a valid chapter insertion position.")
+        return ChapterInsertion("ch-" + uuid4().hex, position, f"Chapter {position + 1}", self.project.sha256)
+
+    def with_planned_chapter(self, plan: ChapterInsertion) -> "Workspace":
+        """Project the chapter and project documents in memory for normal context checks."""
+        if plan.project_sha256 != self.project.sha256 or not 0 <= plan.position <= len(self.order):
+            raise WorkspaceError("The chapter insertion position changed. Prepare a new preview.")
+        path = f"chapters/{plan.chapter_id}/manuscript.md"
+        if self.resolve(path, missing_ok=True).parent.exists() or plan.chapter_id in self.chapters:
+            raise WorkspaceError("The planned chapter already exists. Open it to continue.")
+        chapter = parse_markdown(_chapter_markdown(plan.chapter_id, plan.title, "canonical", []).decode("utf-8"), path)
+        fields = self._insertion_fields([plan.chapter_id], plan.position)
+        project = parse_markdown(self._edited_project(fields).decode("utf-8"), self.project.path)
+        planned = copy(self)
+        planned.project = project
+        planned.order = fields["chapter_order"]
+        planned.context_review = fields["context_review_chapters"]
+        planned.chapters = self.chapters | {plan.chapter_id: chapter}
+        planned.documents = self.documents | {project.path: project, path: chapter}
+        return planned
+
+    def insert_chapter(
+        self, title: str, position: int, opening_notes: str = "", *, chapter_id: str | None = None,
+    ) -> str:
+        return self._insert_chapters([(title, "")], position, "canonical", opening_notes, chapter_id=chapter_id)[0]
 
     def import_chapters(self, parts: list[ImportPart], position: int) -> list[str]:
         return self._insert_chapters([(part.title, part.body) for part in parts], position, "noncanonical")
 
     def _insert_chapters(
         self, chapters: list[tuple[str, str]], position: int, canon_status: str, opening_notes: str = "",
+        *, chapter_id: str | None = None,
     ) -> list[str]:
         if not chapters or any(not title.strip() for title, _ in chapters) or not 0 <= position <= len(self.order):
             raise WorkspaceError("Provide chapter titles and a valid insertion position.")
         chapter_ids = []
         with ExitStack() as rollback:
             for title, body in chapters:
-                chapter_id = "ch-" + uuid4().hex
-                path = f"chapters/{chapter_id}/manuscript.md"
+                identifier = validate_id(chapter_id) if chapter_id is not None else "ch-" + uuid4().hex
+                path = f"chapters/{identifier}/manuscript.md"
                 manuscript = self.resolve(path, missing_ok=True)
                 manuscript.parent.mkdir()
                 rollback.callback(manuscript.parent.rmdir)
-                notes_path = f"chapters/{chapter_id}/notes.md"
+                notes_path = f"chapters/{identifier}/notes.md"
                 context = [notes_path] if opening_notes.strip() else []
-                fields = {"id": chapter_id, "title": title.strip(), "status": "draft",
-                          "canon_status": canon_status, "context": context}
                 with self.resolve(path, missing_ok=True).open("xb") as stream:
                     rollback.callback(manuscript.unlink, missing_ok=True)
-                    stream.write(new_markdown(fields, body))
+                    stream.write(_chapter_markdown(identifier, title, canon_status, context, body))
                 if context:
                     notes = self.resolve(notes_path, missing_ok=True)
                     with notes.open("xb") as stream:
                         rollback.callback(notes.unlink, missing_ok=True)
                         stream.write(new_markdown({"status": "planned"}, opening_notes))
-                chapter_ids.append(chapter_id)
-            order = self.order[:position] + chapter_ids + self.order[position:]
-            neighbors = self.order[max(0, position - 1):position + 1]
-            review = list(dict.fromkeys([*self.context_review, *neighbors]))
-            self.update_project({"chapter_order": order, "context_review_chapters": review})
+                chapter_ids.append(identifier)
+            self.update_project(self._insertion_fields(chapter_ids, position))
             rollback.pop_all()
         return chapter_ids
 
-    def update_project(self, fields: dict) -> None:
-        target = self.resolve("project.md")
-        original = target.read_bytes()
+    def _insertion_fields(self, chapter_ids: list[str], position: int) -> dict:
+        neighbors = self.order[max(0, position - 1):position + 1]
+        return {"chapter_order": self.order[:position] + chapter_ids + self.order[position:],
+                "context_review_chapters": list(dict.fromkeys([*self.context_review, *neighbors]))}
+
+    def _edited_project(self, fields: dict) -> bytes:
+        original = self.resolve("project.md").read_bytes()
         current = parse_markdown(original.decode("utf-8"), "project.md")
         if current.sha256 != self.project.sha256:
             raise WorkspaceError("Project metadata changed. Reload the workspace.")
-        replace_file(target, edit_markdown(original, current, current.body, fields))
+        return edit_markdown(original, current, current.body, fields)
+
+    def update_project(self, fields: dict) -> None:
+        updated = self._edited_project(fields)
+        replace_file(self.resolve("project.md"), updated)
 
 
 def create_workspace(parent: Path, title: str) -> Path:

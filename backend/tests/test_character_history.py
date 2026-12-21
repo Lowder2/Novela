@@ -157,6 +157,63 @@ def seed_helena(workspace):
     return profile
 
 
+def test_planned_insertion_resolves_summary_outfit_and_continuity_at_its_position(api, workspace):
+    port, provider = api
+    assert request(port, "/api/workspaces", {"workspace_id": "1"})[0] == 200
+    seed_helena(workspace)
+    chapter = Workspace(workspace).chapters["lantern"]
+    prose = "Helena promised to return at sunset."
+    write_document(workspace, chapter.path, chapter.metadata, prose)
+    recap = "chapters/lantern/summary.md"
+    # A stale predecessor should appear as an issue even when an older recap exists.
+    write_document(workspace, recap, {"source_body_sha256": "0" * 64}, "Helena made a promise.")
+    earlier = Workspace(workspace).chapters["arrival"]
+    write_document(workspace, "chapters/arrival/summary.md", {"source_body_sha256": body_digest(earlier.body)}, "Helena arrived.")
+    available = "bible/lore/lantern-discovery.md"
+    write_document(workspace, available, {"title": "Lantern discovery", "status": "canon", "available_after": "lantern"},
+                   "The harbor lantern is hollow.")
+    detail_route = "/api/chapters/lantern/continuity"
+    status, _, _ = request(port, detail_route, {
+        "sha256": None, "source_body_sha256": body_digest(Workspace(workspace).chapters["lantern"].body),
+        "selection": [0, len(prose)], "detail": {"kind": "promise", "evidence": prose, "subjects": ["Helena"]},
+    }, method="PUT", headers=HEADERS)
+    assert status == 200
+    current = Workspace(workspace)
+    before = current.order.index("lantern")
+    after = before + 1
+
+    def query(position):
+        return f"new_chapter_position={position}&project_sha256={current.project.sha256}"
+
+    def listing(position):
+        status, result, _ = request(port, f"/api/documents?chapter_id=crossing&{query(position)}", headers=HEADERS)
+        assert status == 200
+        return result["previous_summary"], {row["path"]: row for row in result["documents"]}
+
+    previous, early = listing(before)
+    assert previous["chapter_id"] == "arrival" and previous["issue"] is None
+    previous, late = listing(after)
+    assert previous["chapter_id"] == "lantern" and "stale" in previous["issue"]
+    assert early[available]["issue"] and late[available]["issue"] is None
+    assert "now with plain words" not in early[HELENA]["profile_context"]["text"]
+    assert "now with plain words" in late[HELENA]["profile_context"]["text"]
+    for position, eligible in [(before, False), (after, True)]:
+        response = request(port, f"/api/chapters/crossing/continuity?{query(position)}",
+                           {"instruction": "Helena returns.", "summaries": []}, headers=HEADERS)
+        assert response[0] == 200 and response[1]["records"][0]["eligible"] is eligible
+    row = response[1]["records"][0]
+    choice = {key: row[key] for key in ("chapter_id", "id", "sha256", "source_body_sha256")} | {"excerpt": "quote"}
+    options = {"model": MODEL, "instruction": "Helena returns.", "project_sha256": current.project.sha256,
+               "context_paths": [HELENA], "profiles": [{"path": HELENA, "outfit": "travel"}]}
+    assert request(port, "/api/context/preview", options | {"new_chapter_position": before}, headers=HEADERS)[0] == 422
+    status, preview, _ = request(port, "/api/context/preview", options | {"new_chapter_position": after,
+                                "continuity": [choice]}, headers=HEADERS)
+    assert status == 200 and preview["timeline_after"] == "lantern"
+    text = json.dumps(preview["request_preview"]["messages"])
+    assert "Practical traveling clothes" in text and prose in text and "Private lantern vow" not in text
+    assert Workspace(workspace).order == current.order and not provider.requests
+
+
 def attribute(subject, section, group, label, value, evidence, **fields):
     return {"category": "character", "subject": subject, "destination": "profile", "kind": "new",
             "entry_id": "", "section": section, "group": group, "label": label, "value": value,

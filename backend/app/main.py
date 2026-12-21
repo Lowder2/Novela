@@ -65,7 +65,9 @@ class SaveSettings(BaseModel):
 
 class PreviewDraft(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    chapter_id: str
+    chapter_id: str | None = None
+    new_chapter_position: int | None = Field(default=None, ge=0)
+    writing_action: Literal["draft_empty", "redraft"] | None = None
     model: str
     instruction: str | None = None
     target_words: int = Field(default=1000, gt=0)
@@ -888,13 +890,25 @@ def create_app(
             require_idle()
             return service.prepare_chapter_record(chapter_id, **options.model_dump())
 
+    def context_destination(
+        root: Path, chapter_id: str, new_chapter_position: int | None, project_sha256: str | None,
+    ) -> tuple[Workspace, str]:
+        workspace = load_workspace(root)
+        if new_chapter_position is not None:
+            if project_sha256 != workspace.project.sha256:
+                raise HTTPException(409, "Project metadata changed. Reload the workspace context.")
+            plan = workspace.plan_chapter(new_chapter_position)
+            return workspace.with_planned_chapter(plan), plan.chapter_id
+        if chapter_id not in workspace.chapters:
+            raise HTTPException(404, "Chapter not found.")
+        return workspace, chapter_id
+
     @app.post("/api/chapters/{chapter_id}/continuity")
-    def get_continuity(chapter_id: str, options: ContextSuggestions, request: Request):
+    def get_continuity(chapter_id: str, options: ContextSuggestions, request: Request,
+                       new_chapter_position: int | None = None, project_sha256: str | None = None):
         with guard:
             root, _ = require_active(request)
-            workspace = load_workspace(root)
-            if chapter_id not in workspace.chapters:
-                raise HTTPException(404, "Chapter not found.")
+            workspace, chapter_id = context_destination(root, chapter_id, new_chapter_position, project_sha256)
             return suggestions(workspace, chapter_id, options.instruction, options.summaries)
 
     @app.put("/api/chapters/{chapter_id}/continuity")
@@ -966,21 +980,19 @@ def create_app(
             return saved
 
     @app.post("/api/chapters/{chapter_id}/context-suggestions")
-    def get_context_suggestions(chapter_id: str, options: ContextSuggestions, request: Request):
+    def get_context_suggestions(chapter_id: str, options: ContextSuggestions, request: Request,
+                                new_chapter_position: int | None = None, project_sha256: str | None = None):
         with guard:
             root, _ = require_active(request)
-            workspace = load_workspace(root)
-            if chapter_id not in workspace.chapters:
-                raise HTTPException(404, "Chapter not found.")
+            workspace, chapter_id = context_destination(root, chapter_id, new_chapter_position, project_sha256)
             return {"suggestions": suggest_bible_context(workspace, chapter_id, options.instruction, options.summaries)}
 
     @app.get("/api/documents")
-    def list_documents(request: Request, chapter_id: str):
+    def list_documents(request: Request, chapter_id: str, new_chapter_position: int | None = None,
+                       project_sha256: str | None = None):
         with guard:
             root, _ = require_active(request)
-            workspace = load_workspace(root)
-            if chapter_id not in workspace.chapters:
-                raise HTTPException(404, "Chapter not found.")
+            workspace, chapter_id = context_destination(root, chapter_id, new_chapter_position, project_sha256)
             documents = []
             for path in workspace.document_paths():
                 issue = None
@@ -1310,6 +1322,14 @@ def create_app(
             require_idle()
             fields = options.model_dump(exclude_unset=True, exclude={"continuity", "profiles"})
             return service.prepare(**fields, continuity=options.continuity, profiles=options.profiles)
+
+    @app.post("/api/context/preview/cancel")
+    def cancel_draft_preview(approval: ApproveDraft, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            service.discard_preview(approval.approval_id)
+            return {"cancelled": True}
 
     @app.post("/api/generations")
     def generate(approval: ApproveDraft, request: Request):

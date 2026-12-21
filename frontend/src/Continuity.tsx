@@ -26,18 +26,19 @@ function fields(row: Row): Detail {
 }
 
 export function Continuity({ chapter, chapterId, workspace, instruction, summaries, choices, onChoices, onOpen,
-  disabled, proposal, onCancelProposal, onSavedProposal, titles }: {
+  disabled, proposal, onCancelProposal, onSavedProposal, titles, destinationQuery }: {
   chapter: Chapter; chapterId: string; workspace: string; instruction: string; summaries: string[];
   choices: ContinuityChoice[]; onChoices: (value: ContinuityChoice[]) => void; onOpen: (id: string) => void;
-  titles: [string, string][]; disabled: boolean; proposal: ContinuityProposal; onCancelProposal: () => void; onSavedProposal: () => void;
+  titles: [string, string][]; disabled: boolean; proposal?: ContinuityProposal;
+  onCancelProposal?: () => void; onSavedProposal?: () => void; destinationQuery?: string;
 }) {
   const [archive, setArchive] = useState<Archive | null>(null);
   const [query, setQuery] = useState('');
   const [browse, setBrowse] = useState(false);
   const [openOnly, setOpenOnly] = useState(false);
-  const [edit, setEdit] = useState<Detail | null>({
+  const [edit, setEdit] = useState<Detail | null>(proposal ? {
     ...empty, kind: proposal.kind, evidence: proposal.evidence, description: proposal.description, subjects: proposal.subjects,
-  });
+  } : null);
   const [editingId, setEditingId] = useState<string>();
   const [span, setSpan] = useState<[number, number]>();
   const [quote, setQuote] = useState('');
@@ -49,14 +50,15 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
 
   const listKey = JSON.stringify(summaries);
   const route = '/chapters/' + encodeURIComponent(chapterId) + '/continuity';
+  const archiveRoute = route + (destinationQuery ? '?' + destinationQuery : '');
 
   useEffect(() => {
     let ignore = false;
-    api<Archive>(route, { instruction, summaries: JSON.parse(listKey) }, workspace).then(data => {
+    api<Archive>(archiveRoute, { instruction, summaries: JSON.parse(listKey) }, workspace).then(data => {
       if (!ignore) setArchive(data);
     }).catch(err => { if (!ignore) setError(errorMessage(err)); });
     return () => { ignore = true; };
-  }, [route, instruction, listKey, workspace, body]);
+  }, [archiveRoute, instruction, listKey, workspace, body]);
 
   function selectOffsets(start: number, end: number) {
     const boundaries = [...body.matchAll(/\r\n|[\s\S]/gu)].map(match => match.index!);
@@ -73,6 +75,7 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
   }
 
   useEffect(() => {
+    if (!proposal) return;
     const at = body.indexOf(proposal.evidence);
     if (at >= 0 && body.indexOf(proposal.evidence, at + 1) < 0) {
       selectOffsets(at, at + proposal.evidence.length);
@@ -103,14 +106,17 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
 
   const active = disabled || working;
   const origins = archive?.records.filter(row => !row.dismissed && !row.origin_id && row.chapter_id !== chapterId) ?? [];
+  const suggested = archive?.suggestions ?? [];
+  const attached = archive?.records.filter(row => choices.some(choice => choice.chapter_id === row.chapter_id
+    && choice.id === row.id) && !suggested.some(item => item.chapter_id === row.chapter_id && item.id === row.id)) ?? [];
   const displayed = browse ? archive?.records.filter(row =>
     (!openOnly || row.status === 'open') && [row.title, row.evidence, row.kind, row.description, ...row.subjects]
-      .join(' ').normalize('NFKC').toLowerCase().includes(query.normalize('NFKC').toLowerCase())) : archive?.suggestions;
-  return <section className="continuity-panel chapter-editor">
-    <h3>Review continuity detail</h3>
+      .join(' ').normalize('NFKC').toLowerCase().includes(query.normalize('NFKC').toLowerCase())) : [...suggested, ...attached];
+  return <section className={proposal ? 'continuity-panel chapter-editor' : 'continuity-panel'}>
+    {proposal && <h3>Review continuity detail</h3>}
     {error && <p role="alert">{error}</p>}
     {archive?.issues.map(issue => <p className="notice" key={issue}>{issue}</p>)}
-    {edit && <fieldset disabled={active}>
+    {edit && proposal && <fieldset disabled={active}>
       <label htmlFor="continuity-source">Select the exact passage in the saved manuscript</label>
       <textarea id="continuity-source" ref={source} rows={7} readOnly value={normalized} onSelect={readSelection} />
       <form onSubmit={event => {
@@ -119,7 +125,7 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
         void update(async () => {
           await put(route, { id: editingId, sha256: archive?.file_hashes[chapterId] ?? null, source_body_sha256: chapter.source_body_sha256,
             selection: span, detail: { ...edit, evidence: quote } }, workspace);
-          if (!editingId) onSavedProposal();
+          if (!editingId) onSavedProposal?.();
           setEdit(null); setEditingId(undefined);
         });
       }}>
@@ -160,7 +166,7 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
       </form>
     </fieldset>}
     <div className="actions">
-      <button disabled={active} onClick={() => setBrowse(!browse)}>{browse ? 'Show suggestions' : 'Browse archive'}</button>
+      <button type="button" disabled={active} onClick={() => setBrowse(!browse)}>{browse ? 'Show suggestions' : 'Browse archive'}</button>
       {browse && <label><input type="checkbox" checked={openOnly} onChange={e => setOpenOnly(e.target.checked)} /> Open promises</label>}
     </div>
     {browse && <label>Search continuity <input value={query} onChange={e => setQuery(e.target.value)} /></label>}
@@ -178,18 +184,19 @@ export function Continuity({ chapter, chapterId, workspace, instruction, summari
         {browse && row.description && <p>{row.description}</p>}
         {browse && row.private_note && <p>Private note · {row.private_note}</p>}
         <div className="actions">
-          <button disabled={active} onClick={() => onOpen(row.chapter_id)}>Open source</button>
-          {row.eligible ? <label><input type="checkbox" checked={!!selected} disabled={active}
+          <button type="button" disabled={active} onClick={() => onOpen(row.chapter_id)}>Open source</button>
+          {(row.eligible || selected) && <label><input type="checkbox" checked={!!selected} disabled={active}
             onChange={e => onChoices(e.target.checked ? [...choices, { chapter_id: row.chapter_id, id: row.id,
               sha256: row.sha256, source_body_sha256: row.source_body_sha256, excerpt: 'quote' }]
               : choices.filter(choice => choice !== selected))} /> Include excerpt · about {tokens} tokens</label>
-            : <small>{row.stale ? 'Source changed. Select and confirm the passage again.' : 'Ineligible at this point in the story.'}</small>}
+          }
+          {!row.eligible && <small>{row.stale ? 'Source changed. Select and confirm the passage again.' : 'Ineligible at this point in the story.'}</small>}
           {selected && row.paragraph && row.paragraph !== row.evidence && <label>Excerpt <select value={selected.excerpt}
             onChange={e => onChoices(choices.map(item => item === selected ?
               { ...item, excerpt: e.target.value as ContinuityChoice['excerpt'] } : item))}>
             <option value="quote">Quotation</option><option value="paragraph">Containing paragraph</option>
           </select></label>}
-          {row.chapter_id === chapterId && !row.dismissed && <>
+          {proposal && row.chapter_id === chapterId && !row.dismissed && <>
             <button disabled={active} onClick={() => {
               setEditingId(row.id); setEdit(fields(row)); setSpan(undefined); setQuote('');
               if (row.span) {

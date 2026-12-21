@@ -2,12 +2,16 @@ import hashlib
 import json
 import subprocess
 import sys
+from contextlib import closing
+from threading import Event
 
 import pytest
 
 from app.generation import DraftGeneration, GenerationError
+from app.metadata import WorkspaceError
 from app.providers import CompletionResult, ModelInfo, ProviderError, TextDelta, TokenUsage
 from app.venice import VeniceProvider
+from app.workspace import Workspace, create_workspace
 from conftest import update_metadata
 
 
@@ -52,7 +56,6 @@ def generation(workspace):
 def test_approved_request_is_sent_and_saved_in_isolation(workspace, generation):
     service, provider = generation
     manuscript = f"chapters/{CHAPTER}/manuscript.md"
-    update_metadata(workspace, manuscript, status="locked")
     original_files = {path: path.read_bytes() for path in workspace.rglob("*.md")}
     preview = service.prepare(CHAPTER, model=MODEL, retain_prompt=True)
     expected = preview["request_preview"]
@@ -96,6 +99,93 @@ def test_approval_is_current_and_bound_to_service(generation, workspace):
             target.run(approval["approval_id"])
     assert not provider.requests
     assert provider.catalog_reads == 0
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_retry_new_chapter_after_creation_reuses_empty_draft(workspace, generation, outcome):
+    service, provider = generation
+    original = Workspace(workspace)
+    position = 1
+    preview = service.prepare(model=MODEL, instruction="Meet at the harbor.",
+                              new_chapter_position=position, project_sha256=original.project.sha256)
+    intended_id = preview["destination"]["chapter_id"]
+    assert Workspace(workspace).order == original.order
+    assert not (workspace / "chapters" / intended_id).exists()
+    original_events = provider.events
+    cancelled = Event()
+    if outcome == "failed":
+        provider.events = [ProviderError("Mock inference failed.")]
+    with closing(service.stream(preview["approval_id"], cancelled)) as events:
+        event, start = next(events)
+        assert event == "start" and start["chapter_id"] == intended_id
+        if outcome == "cancelled":
+            cancelled.set()
+        assert list(events)[-1][1]["status"] == outcome
+    opened = Workspace(workspace)
+    assert opened.order == original.order[:position] + [intended_id] + original.order[position:]
+    assert opened.chapters[intended_id].body == "" and opened.chapters[intended_id].metadata["status"] == "draft"
+    assert original.chapters[original.order[0]].sha256 == opened.chapters[original.order[0]].sha256
+    provider.events = original_events
+    retry = service.prepare(intended_id, model=MODEL, instruction="Try again.", draft_mode="quick",
+                            writing_action="draft_empty", project_sha256=opened.project.sha256)
+    assert retry["destination"]["new"] is False
+    result = service.run(retry["approval_id"])
+    service.accept(result["run_id"])
+    final = Workspace(workspace)
+    assert final.order == opened.order and final.chapters[intended_id].body.startswith("A lantern swung.")
+
+
+def test_empty_and_redraft_actions_check_current_manuscript(workspace, generation):
+    _, provider = generation
+    workspace = create_workspace(workspace.parent, "A new novel")
+    service = DraftGeneration(workspace, provider)
+    original = Workspace(workspace)
+    first = original.order[0]
+    chapter = original.chapters[first]
+    options = {"model": MODEL, "instruction": "Open with the lantern.", "draft_mode": "quick"}
+    with pytest.raises(WorkspaceError, match="does not match"):
+        service.prepare(first, **options, writing_action="redraft")
+    empty = service.prepare(first, **options, writing_action="draft_empty")
+    assert empty["destination"]["position"] == 0 and empty["destination"]["new"] is False
+    service.accept(service.run(empty["approval_id"])["run_id"])
+    assert Workspace(workspace).order == original.order
+    with pytest.raises(WorkspaceError, match="does not match"):
+        service.prepare(first, **options, writing_action="draft_empty")
+    provider.events = [TextDelta("The lantern went out."), provider.events[-1]]
+    redraft = service.prepare(first, **options, writing_action="redraft")
+    run = service.run(redraft["approval_id"])
+    assert "swung" in Workspace(workspace).chapters[first].body
+    service.accept(run["run_id"])
+    assert Workspace(workspace).chapters[first].body == "The lantern went out."
+    update_metadata(workspace, chapter.path, status="locked")
+    before = (workspace / chapter.path).read_bytes()
+    for operation in ("draft", "continue", "revise"):
+        with pytest.raises(WorkspaceError, match="locked"):
+            service.prepare(first, **options, operation=operation)
+    assert (workspace / chapter.path).read_bytes() == before
+    update_metadata(workspace, chapter.path, status="published")
+    before = (workspace / chapter.path).read_bytes()
+    with pytest.raises(WorkspaceError, match="status must be 'draft' or 'locked'"):
+        service.prepare(first, **options, writing_action="redraft")
+    assert (workspace / chapter.path).read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["project", "reference"])
+def test_new_chapter_approval_rechecks_project_and_references(workspace, generation, change):
+    service, provider = generation
+    original = Workspace(workspace)
+    reference = original.chapters[original.order[0]].path
+    preview = service.prepare(model=MODEL, instruction="Meet at the harbor.", new_chapter_position=1,
+                              project_sha256=original.project.sha256, context_paths=[reference])
+    if change == "project":
+        update_metadata(workspace, "project.md", title="A new project title")
+    else:
+        source = workspace / reference
+        source.write_bytes(source.read_bytes() + b"\nA new line in the source.")
+    with pytest.raises(GenerationError, match="sources changed"):
+        service.run(preview["approval_id"])
+    assert Workspace(workspace).order == original.order
+    assert not (workspace / "chapters" / preview["destination"]["chapter_id"]).exists() and not provider.requests
 
 
 @pytest.mark.parametrize("during_catalog", [False, True])
