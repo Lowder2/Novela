@@ -478,9 +478,14 @@ def test_chapter_analysis_format_is_previewed_and_validated(workspace, generatio
             assert "continuity_proposals" in schema["required"]
             assert schema["$defs"]["Proposal"]["required"] == ["kind", "subjects", "description", "evidence"]
             lore = schema["$defs"]["AnalysisLoreSuggestion"]
-            assert {"kind", "entry_id"} <= set(lore["required"])
-            assert lore["properties"]["entry_id"] == {"type": "string"}
-            assert set(lore["properties"]["kind"]["enum"]) == {"new", "addition", "known", "ambiguous", "conflict"}
+            fields = lore["properties"]
+            assert {"kind", "entry_id", "fact"} <= set(lore["required"])
+            assert fields["fact"] == {"type": "string"} and "value" not in fields
+            assert fields["entry_id"] == {"anyOf": [{"type": "string"}, {"type": "null"}]}
+            assert fields["section"] == {"anyOf": [
+                {"type": "string", "enum": ["appearance", "personality"]}, {"type": "null"},
+            ]}
+            assert set(fields["kind"]["enum"]) == {"new", "addition", "known", "ambiguous", "conflict"}
         else:
             assert "response_format" not in payload
         result = service.run(preview["approval_id"])

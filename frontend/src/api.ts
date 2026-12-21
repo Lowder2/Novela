@@ -263,6 +263,7 @@ export type ChapterRecord = {
   stale: boolean;
   suggestions: LoreSuggestion[];
   omitted_lore_suggestions?: number;
+  unmatched_lore_evidence?: number;
   omitted_continuity_proposals?: number;
   known_lore_facts?: number;
   suggestions_issue?: string;
