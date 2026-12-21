@@ -64,7 +64,6 @@ export type Model = {
   context_capacity: number | null;
   offline: boolean | null;
   vision_image_limit?: number;
-  review_capabilities?: { structured: boolean };
 };
 
 export type Operation = 'draft' | 'continue' | 'revise';

@@ -2100,8 +2100,9 @@ def test_editorial_stream_reports_saved_passes_during_batch(api, workspace, outc
                "project_sha256": ws.project.sha256,
                "passes": [{"kind": kind, "model": MODEL} for kind in ("dialogue", "continuity", "sequencing")]}
     provider.catalog = [ModelInfo(MODEL, context_capacity=32000, pricing_usd_per_million={"input": 2, "output": 3})]
-    finding = {"quote": quote, "priority": "HIGH", "reason": "Clarify her response.",
-               "evidence": "", "suggestion": ""}
+    feedback = (f"## Finding 1\nPriority: HIGH\nPassage: {quote}\n"
+                "Editorial comment: Clarify her response.\nSuggested fix: Add a line of dialogue.")
+    partial_feedback = "Mira’s reaction to the lantern deserves more space."
     usage = TokenUsage(100, 24, total_tokens=124, reasoning_tokens=12)
     second_started, release = Event(), Event()
 
@@ -2109,11 +2110,14 @@ def test_editorial_stream_reports_saved_passes_during_batch(api, workspace, outc
         provider.requests.append(prepared)
         position = len(provider.requests)
         if position == 2:
+            if outcome == "cancelled":
+                yield TextDelta(partial_feedback)
             second_started.set()
             assert release.wait(5)
             if outcome == "provider_error":
                 raise ProviderError("The provider rate-limited the request.", http_status=429)
-        yield TextDelta(json.dumps({"findings": [finding] if position == 1 else []}))
+        if position != 2 or outcome != "cancelled":
+            yield TextDelta(feedback if position == 1 else "No findings.")
         yield CompletionResult("completed", MODEL, MODEL, "stop", usage, None, None)
 
     provider.stream_completion = send
@@ -2139,6 +2143,7 @@ def test_editorial_stream_reports_saved_passes_during_batch(api, workspace, outc
         event, first = next_event()
         assert event == "review_progress" and first["status"] == "completed"
         assert first["findings"][0]["quote"] == quote
+        assert first["original_feedback"] == feedback
         assert first["usage"]["total_tokens"] == 124 and first["usage"]["reasoning_tokens"] == 12
         assert first["resolved_model"] == MODEL
         assert first["estimated_cost_usd"] == pytest.approx(0.000272)
@@ -2165,6 +2170,7 @@ def test_editorial_stream_reports_saved_passes_during_batch(api, workspace, outc
     if outcome == "cancelled":
         assert len(remaining) == 2 and len(provider.requests) == 2
         assert [row["status"] for row in batch["passes"][1:]] == ["cancelled", "cancelled"]
+        assert batch["passes"][1]["original_feedback"] == partial_feedback
     else:
         assert remaining[1] == ("review_progress", {"kind": "sequencing", "status": "running"})
         assert remaining[2] == ("review_progress", batch["passes"][2])
@@ -2198,12 +2204,25 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
             "passes": [{"kind": kind, "model": MODEL} for kind in ("dialogue", "continuity", "sequencing")]}
     harbor = "bible/locations/harbor.md"
     opts["passes"][1]["context_paths"] = [harbor]
-    reply = {"findings": [
-        {"quote": quote, "priority": "HIGH", "reason": "Show the transfer.",
-         "evidence": evidence, "suggestion": "Have Mira hand Ivo the key."},
-        {"quote": "日本語", "priority": "LOW", "reason": "Repeated phrase.",
-         "evidence": "Invented supporting quote.", "suggestion": ""},
-    ]}
+    feedback = f"""## Finding 1
+Priority: HIGH
+### Passage
+> {quote}
+### Editorial comment
+Show the transfer.
+### Evidence
+> {evidence}
+### Suggested fix
+Have Mira hand Ivo the key.
+
+## Finding 2
+Priority: LOW
+Passage: 日本語
+Editorial comment: Repeated phrase.
+Evidence: Invented supporting quote.
+Suggested fix: Change the repetition.
+"""
+    unstructured = "The dialogue reads naturally. Clarify why Ivo hesitates."
     usage = TokenUsage(100, 24, reasoning_tokens=12)
 
     def complete(selected):
@@ -2213,11 +2232,11 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
         provider.requests.append(prepared)
         system = prepared.payload()["messages"][0]["content"]
         if system.startswith("Check dialogue"):
-            yield from complete("malformed")
+            yield from complete(unstructured)
         elif system.startswith("Check lore"):
-            yield from complete(json.dumps(reply))
+            yield from complete(feedback)
         elif system.startswith("Trace entrances"):
-            yield from complete('{"findings":[]}')
+            yield from complete("No findings.")
         else:
             yield from complete("Mira handed Ivo the key.\nHe put it in his pocket.")
 
@@ -2240,10 +2259,13 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
         return stream_events(response)[-1]
 
     event, batch = run(preview)
-    assert event == "done" and batch["status"] == "partial"
+    assert event == "done" and batch["status"] == "completed_with_unparsed_feedback"
     assert [item.payload() for item in provider.requests] == payloads
     assert "Show the transfer." not in str(payloads)
-    assert [row["status"] for row in batch["passes"]] == ["incomplete", "completed", "completed"]
+    assert [row["status"] for row in batch["passes"]] == ["completed_with_unparsed_feedback", "completed", "completed"]
+    assert batch["passes"][0]["original_feedback"] == unstructured
+    assert batch["passes"][1]["original_feedback"] == feedback
+    assert batch["retryable_passes"] == ["dialogue"]
     assert batch["passes"][0]["usage"]["reasoning_tokens"] == 12
     assert not batch["passes"][2]["findings"]
     assert run(preview)[0] == "error"
@@ -2255,7 +2277,7 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
 
     def send_retry(prepared):
         provider.requests.append(prepared)
-        yield from complete('{"findings":[]}')
+        yield from complete("No findings.")
 
     retry_opts = opts | {"passes": opts["passes"][:1], "retry_batch_id": batch["run_id"]}
     status, retry, _ = request(port, "/api/reviews/preview", retry_opts, headers=headers)
@@ -2290,7 +2312,7 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
         assert {"temperature", "top_p", "seed", "reasoning_effort", "response_format"}.isdisjoint(payload)
         assert payload["venice_parameters"]["include_venice_system_prompt"] is False
         assert "Do not regenerate" not in outgoing and quote in outgoing
-        assert str(reply["findings"][0]["reason"]) in outgoing
+        assert "Show the transfer." in outgoing
         event, replacement = run(revision, "/api/generations")
         assert event == "done" and replacement["status"] == "completed"
         assert provider.requests[-1].payload() == payload
@@ -2309,6 +2331,9 @@ def test_mocked_editorial_batch_retry_and_passage_acceptance(api, workspace):
     assert addressed["stale"] and addressed["passes"][1]["findings"][0]["decision"] == "addressed"
     listed = request(port, "/api/reviews?chapter_id=" + CHAPTER, headers=headers)[1]["batches"]
     assert next(value for value in listed if value["run_id"] == batch["run_id"])["passes"][1]["findings"][0]["decision"] == "addressed"
+    reloaded = next(value for value in listed if value["run_id"] == batch["run_id"])
+    assert [row["original_feedback"] for row in reloaded["passes"]] == [unstructured, feedback, "No findings."]
+    assert not reloaded["retryable_passes"]
     assert target.read_bytes() == original.replace(quote.encode(), b"Mira handed Ivo the key.\r\nHe put it in his pocket.")
     saved = request(port, path, headers=headers)[1]
     locked = request(port, path, {"status": "locked", "sha256": saved["manuscript"]["sha256"]},

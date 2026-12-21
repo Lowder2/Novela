@@ -37,7 +37,7 @@ from .chapter_records import (
 from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
 from .context import _timeline_boundary, character_context, estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
 from .generation import DraftGeneration, GenerationError, _exclusive_generation
-from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
+from .editorial import ReviewDecision, ReviewOptions, RevisionOptions
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
 from .settings import MAX_COMPLETION_SETTING, REPO_ROOT, WORKSPACE_HOME, CompletionLimits, LocalSettings, validate_workspace_home
@@ -1310,8 +1310,7 @@ def create_app(
             require_idle()
             return {"models": [
                 {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline,
-                 **({"vision_image_limit": vision_image_limit(model)} if vision_image_limit(model) else {}),
-                 **({"review_capabilities": review_capabilities(model)} if any(review_capabilities(model).values()) else {})}
+                 **({"vision_image_limit": vision_image_limit(model)} if vision_image_limit(model) else {})}
                 for model in service.refresh_models()
             ]}
 

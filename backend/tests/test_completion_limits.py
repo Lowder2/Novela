@@ -78,8 +78,8 @@ def test_completion_policy_applies_to_text_workflows(workspace, enabled):
     assert service.run(record["approval_id"])["status"] == "completed"
     assert provider.requests[-1].payload() == payload
 
-    mock_reply(json.dumps({"findings": [{"quote": quote, "priority": "HIGH", "reason": "Clarify why she waited.",
-                                         "evidence": "", "suggestion": "Mention the signal."}]}))
+    mock_reply(f"## Finding 1\nPriority: HIGH\nPassage: {quote}\n"
+               "Editorial comment: Clarify why she waited.\nSuggested fix: Mention the signal.")
     reviews = service.editorial.prepare(ReviewOptions(
         chapter_id=CHAPTER, manuscript_sha256=chapter.sha256, project_sha256=ws.project.sha256,
         passes=[{"kind": "dialogue", "model": MODEL, "max_completion_tokens": 700},
