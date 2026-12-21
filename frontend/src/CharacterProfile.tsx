@@ -50,9 +50,11 @@ export function ProfileContextChoices({ file, choice, onChange }: {
 
 const emptyHistory: CharacterHistory = { changes: [], notes: [] };
 
-export function CharacterProfile({ entry, workspaceId, completionSettingsKey, chapters, chapterId, renderMarkdown, onOpenEntry, onSave }: {
+export function CharacterProfile({ entry, workspaceId, completionSettingsKey, chapters, chapterId, renderMarkdown,
+  onOpenEntry, onSave, onEditingChange }: {
   entry: BibleEntry; workspaceId: string; completionSettingsKey: string; chapters: ChapterSummary[];
   chapterId: string; renderMarkdown: (text: string) => ReactNode; onOpenEntry: (entry: BibleSummary) => void; onSave: () => Promise<void>;
+  onEditingChange: (editing: boolean) => void;
 }) {
   const [details, setDetails] = useState<ProfileDetails>();
   const [profile, setProfile] = useState<Profile>(empty);
@@ -75,6 +77,11 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
     .filter(([group]) => isPersonality(group) === (section === 'personality')));
   const invalidAttribute = profile.fields.some(field => !field.label.trim() || !field.group.trim() || !field.value.trim());
   const chapterOptions = chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>);
+
+  useEffect(() => {
+    onEditingChange(!!dirty || approve || busy);
+    return () => onEditingChange(false);
+  }, [dirty, approve, busy, onEditingChange]);
 
   function receive(result: ProfileDetails) {
     setDetails(previous => ({ ...result, suggestions: result.suggestions ?? previous?.suggestions }));

@@ -13,6 +13,7 @@ from dotenv.parser import parse_stream
 from .metadata import WorkspaceError
 from .providers import is_bearer_token
 from .workspace import replace_file
+from .workspace_trash import is_trash_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_HOME = "NOVELA_WORKSPACE_HOME"
@@ -120,6 +121,11 @@ class LocalSettings:
             return
         self.last_workspace = key
 
+    def forget(self, root: Path) -> None:
+        if self.workspace_key(root) == self.last_workspace:
+            replace_file(self.state_file, b'{"last_workspace": null}')
+            self.last_workspace = None
+
 
 def validate_workspace_home(value: str) -> Path:
     if not value or any(ord(char) < 32 for char in value) or value.startswith(("\\\\", "//")):
@@ -128,11 +134,14 @@ def validate_workspace_home(value: str) -> Path:
         folder = Path(value).expanduser()
         if not folder.is_absolute():
             raise WorkspaceError("Enter an absolute path to a local workspace folder.")
-        folder = folder.resolve()
+        if ".." in folder.parts or folder.resolve() != folder:
+            raise WorkspaceError("Choose a workspace folder without traversal or redirection.")
     except (OSError, RuntimeError, ValueError):
         raise WorkspaceError("Enter an absolute path to a local workspace folder.") from None
     if folder.is_relative_to(REPO_ROOT):
         raise WorkspaceError("Choose a workspace folder outside the Novela code repository.")
+    if is_trash_path(folder):
+        raise WorkspaceError("Choose a workspace folder outside Workspace Trash.")
     for parent in (folder, *folder.parents):
         if parent.exists():
             if not parent.is_dir():

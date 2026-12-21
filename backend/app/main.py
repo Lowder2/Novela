@@ -24,7 +24,7 @@ from .author_tools import MAX_SOURCE_LENGTH, ImportSplit, ParagraphRhythm, impor
 from .bible import (
     Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
 )
-from . import bible_import
+from . import bible_import, workspace_trash
 from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis, VisualReview
 from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_images, remove_image
 from .providers import vision_image_limit
@@ -36,7 +36,7 @@ from .chapter_records import (
 )
 from .continuity import ExcerptChoice, SaveDetail, dismiss_detail, save_detail, suggestions
 from .context import _timeline_boundary, character_context, estimate_tokens, previous_chapter_id, select_chapter_context, suggest_bible_context
-from .generation import DraftGeneration, GenerationError
+from .generation import DraftGeneration, GenerationError, _exclusive_generation
 from .editorial import ReviewDecision, ReviewOptions, RevisionOptions, review_capabilities
 from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .providers import ModelInfo, OpenAIProvider, ProviderError
@@ -48,6 +48,11 @@ from .workspace import DraftMode, Workspace, create_workspace, replace_file
 class OpenWorkspace(BaseModel):
     model_config = ConfigDict(extra="forbid")
     workspace_id: str
+
+
+class TrashWorkspace(OpenWorkspace):
+    confirmation: str
+    project_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class SaveSettings(BaseModel):
@@ -340,9 +345,10 @@ def create_app(
     if roots is None:
         roots = [path for path in environment.get("NOVELA_WORKSPACES", "").split(os.pathsep) if path]
     configured = dict.fromkeys(Path(path).resolve() for path in roots)
-    explicit_workspaces = {str(index): path for index, path in enumerate(configured, start=1)}
+    explicit_workspaces = {str(index): path for index, path in enumerate(configured, start=1)
+                           if not workspace_trash.is_trash_path(path)}
     workspace_home = workspace_home or environment.get(WORKSPACE_HOME) or (settings.default_home if settings else None)
-    home = Path(workspace_home).expanduser().resolve() if workspace_home else None
+    home = Path(workspace_home).expanduser().absolute() if workspace_home else None
     provider = provider if provider is not None else provider_from_environment(environment)
     guard = Lock()
     active_id: str | None = None
@@ -358,9 +364,9 @@ def create_app(
     def discover(folder: Path | None) -> tuple[dict[str, Path], dict[str, str]]:
         available = dict(explicit_workspaces)
         names = {}
-        if folder is not None and folder.is_dir():
+        if folder is not None and validate_workspace_home(str(folder)).is_dir():
             for root in sorted(folder.iterdir()):
-                if (re.fullmatch(r"novel-[0-9a-f]{32}", root.name) and root.is_dir()
+                if (workspace_trash.MANAGED_ID.fullmatch(root.name) and root.is_dir()
                         and root.resolve() == root and root not in configured and (root / "project.md").is_file()):
                     available[root.name] = root
                     try:
@@ -371,7 +377,7 @@ def create_app(
 
     try:
         workspaces, workspace_names = discover(home)
-    except OSError:
+    except (OSError, RuntimeError, WorkspaceError):
         workspaces, workspace_names = dict(explicit_workspaces), {}
 
     app = FastAPI(
@@ -440,7 +446,13 @@ def create_app(
         return Workspace(root)
 
     def workspace_listing() -> dict:
-        available = {key: path for key, path in workspaces.items() if path.is_dir()}
+        available = {}
+        for key, path in workspaces.items():
+            try:
+                if path.is_dir():
+                    available[key] = path
+            except OSError:
+                continue
         recent = None
         if settings and settings.last_workspace:
             recent = next((key for key, path in available.items()
@@ -448,7 +460,7 @@ def create_app(
         return {
             "active_workspace_id": active_id if active_id in available else None,
             "last_workspace_id": recent,
-            "can_create": home is not None,
+            "can_create": home is not None and not workspace_trash.is_trash_path(home),
             "workspaces": [{"id": key, "name": workspace_names.get(key, path.name)} for key, path in available.items()],
             **asdict(completion_limits()),
         }
@@ -456,6 +468,135 @@ def create_app(
     @app.get("/api/workspaces")
     def list_workspaces():
         with guard:
+            return workspace_listing()
+
+    def managed_home() -> Path:
+        if home is None:
+            raise WorkspaceError("Configure a workspace folder to use Workspace Trash.")
+        return validate_workspace_home(str(home))
+
+    def protect_paths(*paths: Path) -> None:
+        for path in paths:
+            if any(path.is_relative_to(root) or root.is_relative_to(path) for root in (REPO_ROOT, *configured)):
+                raise WorkspaceError("This operation would affect an explicitly configured workspace or Novela application files.")
+
+    def managed_root(identifier: str) -> Path:
+        root = workspaces.get(identifier)
+        if root is None:
+            raise HTTPException(404, "Workspace is not configured.")
+        if identifier in explicit_workspaces:
+            raise WorkspaceError("Explicitly configured workspaces cannot be moved to Trash.")
+        folder = managed_home()
+        if not workspace_trash.MANAGED_ID.fullmatch(identifier) or root != folder / identifier:
+            raise WorkspaceError("This workspace is outside the managed workspace folder.")
+        protect_paths(root, folder / workspace_trash.TRASH_NAME)
+        return root
+
+    @app.get("/api/workspaces/manage")
+    def manage_workspaces():
+        with guard:
+            rows = []
+            for item in workspace_listing()["workspaces"]:
+                identifier = item["id"]
+                try:
+                    if identifier in explicit_workspaces:
+                        title = load_workspace(workspaces[identifier]).project.metadata["title"]
+                        item = {**item, "name": title}
+                    root = managed_root(identifier)
+                    project = workspace_trash.managed_project(root, identifier).project
+                except (OSError, WorkspaceError, RuntimeError) as exc:
+                    reason = str(exc) if isinstance(exc, WorkspaceError) else "The workspace could not be verified."
+                    rows.append({**item, "delete_unavailable": reason})
+                else:
+                    rows.append({"id": identifier, "name": project.metadata["title"], "path": str(root),
+                                 "project_sha256": project.sha256})
+            deleted = []
+            trash_error = None
+            if home is not None:
+                try:
+                    folder = managed_home()
+                    protect_paths(folder / workspace_trash.TRASH_NAME)
+                    trash = workspace_trash.trash_directory(folder)
+                    for root in sorted(trash.iterdir()):
+                        if workspace_trash.MANAGED_ID.fullmatch(root.name):
+                            try:
+                                name = workspace_trash.managed_project(root, root.name).project.metadata["title"]
+                            except (OSError, WorkspaceError, RuntimeError):
+                                name = root.name
+                            deleted.append({"id": root.name, "name": name, "path": str(folder / root.name)})
+                except FileNotFoundError:
+                    pass
+                except (OSError, WorkspaceError, RuntimeError) as exc:
+                    trash_error = str(exc) if isinstance(exc, WorkspaceError) else "Workspace Trash could not be read."
+            return {"workspaces": rows, "recently_deleted": deleted, "trash_error": trash_error}
+
+    def check_trash_confirmation(root: Path, options: TrashWorkspace) -> None:
+        project = workspace_trash.managed_project(root, options.workspace_id).project
+        if options.project_sha256 != project.sha256:
+            raise HTTPException(409, "Project metadata changed. Reopen the workspace management dialog.")
+        if options.confirmation != project.metadata["title"]:
+            raise WorkspaceError("Type the exact workspace title to move it to Trash.")
+
+    @app.post("/api/workspaces/trash")
+    def trash_workspace(options: TrashWorkspace):
+        nonlocal active_id, active_service
+        with guard, _exclusive_generation():
+            require_idle()
+            root = managed_root(options.workspace_id)
+            try:
+                original = workspace_trash.direct_directory(root)
+                check_trash_confirmation(root, options)
+                workspace_trash.check_tree(root, original.st_dev)
+                trash = workspace_trash.trash_directory(root.parent, create=True)
+                check_trash_confirmation(root, options)
+                workspace_trash.move_directory(root, trash / root.name, original)
+            except FileExistsError:
+                raise HTTPException(409, "A folder already occupies this workspace's location in Trash.") from None
+            except (OSError, RuntimeError):
+                raise HTTPException(409, "Could not move the workspace to Trash. Its original folder was left in place.") from None
+            del workspaces[options.workspace_id]
+            workspace_names.pop(options.workspace_id, None)
+            if options.workspace_id == active_id:
+                active_id, active_service = None, None
+            if settings:
+                try:
+                    settings.forget(root)
+                except (OSError, WorkspaceError):
+                    # A trashed folder cannot reopen. Restoration retries this before making it discoverable.
+                    pass
+            return workspace_listing()
+
+    @app.post("/api/workspaces/restore")
+    def restore_workspace(selection: OpenWorkspace):
+        with guard, _exclusive_generation():
+            require_idle()
+            identifier = selection.workspace_id
+            if not workspace_trash.MANAGED_ID.fullmatch(identifier):
+                raise HTTPException(404, "Workspace is not in Trash.")
+            folder = managed_home()
+            destination = folder / identifier
+            protect_paths(destination, folder / workspace_trash.TRASH_NAME)
+            if identifier in workspaces:
+                raise HTTPException(409, "A workspace already occupies the original location.")
+            try:
+                root = workspace_trash.trash_directory(folder) / identifier
+                original = workspace_trash.direct_directory(root)
+                workspace_trash.check_tree(root, original.st_dev)
+                project = workspace_trash.managed_project(root, identifier).project
+                if settings:
+                    try:
+                        settings.forget(destination)
+                    except (OSError, WorkspaceError):
+                        raise HTTPException(409, "Could not clear the last-workspace preference. The workspace remains in Trash.") from None
+                workspace_trash.move_directory(root, destination, original)
+            except FileNotFoundError:
+                raise HTTPException(404, "The workspace or its Trash folder could not be found.") from None
+            except FileExistsError:
+                raise HTTPException(409, "A folder or file already occupies the original location.") from None
+            except (OSError, RuntimeError):
+                raise HTTPException(409, "Could not restore the workspace. It remains in Trash.") from None
+            workspaces[identifier] = destination
+            workspace_names[identifier] = project.metadata["title"]
             return workspace_listing()
 
     def require_settings() -> LocalSettings:
@@ -517,10 +658,9 @@ def create_app(
             require_idle()
             if home is None:
                 raise HTTPException(409, "Configure NOVELA_WORKSPACE_HOME to create workspaces.")
-            if home.resolve() != home:
-                raise WorkspaceError("The configured workspace directory was redirected.")
-            home.mkdir(parents=True, exist_ok=True)
-            root = create_workspace(home, options.title)
+            folder = managed_home()
+            folder.mkdir(parents=True, exist_ok=True)
+            root = create_workspace(folder, options.title)
             active_service = generation_for(root)
             workspaces[root.name] = root
             workspace_names[root.name] = options.title.strip()

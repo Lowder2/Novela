@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, type CompletionSettings } from './api';
 
 type LocalSettings = CompletionSettings & {
@@ -12,22 +12,31 @@ export type SettingsUpdate = CompletionSettings & {
   venice_api_key?: string;
 };
 
-export function WorkspaceDialog({ title, busy, onClose, children }: {
+export function WorkspaceDialog({ title, busy, onClose, children, className, initialFocus, withCloseButton }: {
   title: string;
   busy: boolean;
   onClose: () => void;
   children: ReactNode;
+  className?: string;
+  initialFocus?: string;
+  withCloseButton?: boolean;
 }) {
+  const headingId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const modal = dialog.current;
     modal?.showModal();
+    if (initialFocus) modal?.querySelector<HTMLElement>(initialFocus)?.focus();
     return () => modal?.close();
-  }, []);
+  }, [initialFocus]);
   return (
-    <dialog className="workspace-dialog" ref={dialog} aria-labelledby="workspace-dialog-title"
-      onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
-      <h2 id="workspace-dialog-title">{title}</h2>
+    <dialog className={['workspace-dialog', className].filter(Boolean).join(' ')} ref={dialog} aria-labelledby={headingId}
+      onCancel={event => { event.preventDefault(); event.stopPropagation(); if (!busy) onClose(); }}>
+      {withCloseButton ? <div className="workspace-dialog-heading">
+        <h2 id={headingId}>{title}</h2>
+        <button type="button" className="workspace-dialog-close" aria-label="Close dialog" disabled={busy}
+          onClick={onClose}>×</button>
+      </div> : <h2 id={headingId}>{title}</h2>}
       {children}
     </dialog>
   );

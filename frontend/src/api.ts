@@ -10,6 +10,14 @@ export type WorkspaceList = CompletionSettings & {
   workspaces: { id: string; name: string }[];
 };
 
+export type TrashableWorkspace = { id: string; name: string; path: string; project_sha256: string };
+
+export type WorkspaceManagement = {
+  workspaces: (TrashableWorkspace | { id: string; name: string; delete_unavailable: string })[];
+  recently_deleted: { id: string; name: string; path: string }[];
+  trash_error: string | null;
+};
+
 export type ChapterSummary = {
   id: string;
   title: string;
