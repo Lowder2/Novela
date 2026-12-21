@@ -12,7 +12,7 @@ import { VisualReferences } from './VisualReferences';
 type Visibility = 'private' | 'selected' | 'eligible';
 type Section = ProfileSection;
 export type Attribute = { id: string; group: string; label: string; value: string; visibility: Visibility; section: Section;
-  provenance?: object };
+  provenance?: object; available_after?: string | null };
 type Outfit = { id: string; name: string; description: string; visibility: 'private' | 'selected'; available_after: string | null };
 type Change = { field_id: string; after_chapter: string; value: string };
 export type Profile = { fields: Attribute[]; outfits: Outfit[]; changes: Change[] };
@@ -200,6 +200,7 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
       {tab === 'Profile' && (profileView === 'Appearance' || profileView === 'Personality') &&
         <ProfileAttributes key={section} title={profileView} attributes={profile.fields.filter(field => field.section === section)}
           allAttributes={profile.fields} suggestions={suggestions} renderMarkdown={renderMarkdown}
+          availabilityChapters={chapters.filter(chapter => chapter.canon_status === 'canonical')}
           requestedField={requestedField}
           historicalFields={new Set(profile.changes.map(change => change.field_id))}
           onAdd={attribute => {

@@ -153,7 +153,7 @@ def chapter_bible_context(
                         values = profile_values_at(workspace, profile, boundary)
                         row["profile_fields"] = [
                             field.model_dump(include={"id", "section", "group", "label"}) | {"value": values[field.id]}
-                            for field in profile.fields if field.visibility == "eligible"
+                            for field in profile.fields if field.visibility == "eligible" and field.id in values
                         ]
             except WorkspaceError as error:
                 comparable = False

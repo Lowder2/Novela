@@ -238,6 +238,7 @@ class Workspace:
             if path.startswith("bible/characters/") and "character_profile" in doc.metadata:
                 profile = read_profile(doc)
                 if profile and (any(item.after_chapter == chapter_id for item in profile.changes)
+                                or any(item.available_after == chapter_id for item in profile.fields)
                                 or any(item.available_after == chapter_id for item in profile.outfits)):
                     raise WorkspaceError(f"{path}: update the character profile dates before deleting this chapter.")
 

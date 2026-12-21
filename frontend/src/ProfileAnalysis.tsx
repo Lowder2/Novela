@@ -5,8 +5,8 @@ import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
 export type VisualImage = { id: string; name: string; label: string; mime: string; width: number; height: number;
   bytes: number; sha256: string; embedded_metadata: boolean };
 
-export type AnalysisPreview = { approval_id: string; provider_url: string; model: string; structured: boolean;
-  warning?: string; images?: VisualImage[];
+export type AnalysisPreview = { approval_id: string; provider_url: string; model: string; structured?: boolean;
+  warning?: string; warnings?: string[]; response_label?: string; images?: VisualImage[];
   request_preview: object; max_completion_tokens: number | null; estimated_cost_usd: number | null;
   max_cost_usd: number | null; estimated_input_tokens: number };
 export type AnalysisResult<T> = { run_id: string; status: string; started_at?: string; proposals: T[]; estimated_cost_usd: number | null;
@@ -70,9 +70,10 @@ export function AnalysisRequest({ value, sendLabel, onSend, onDiscard }: {
   value: AnalysisPreview; sendLabel: string; onSend: () => void; onDiscard: () => void;
 }) {
   return <div className="notice">
-    <p>{value.provider_url} · {value.model} · {value.structured ? 'JSON schema' : 'JSON instructions'}</p>
+    <p>{value.provider_url} · {value.model} · {value.response_label ?? (value.structured ? 'JSON schema' : 'JSON instructions')}</p>
     <p>Text estimate {value.estimated_input_tokens.toLocaleString()} tokens · {completionBudgetLabel(value.max_completion_tokens)}</p>
     <p className="hint">{previewCostLabel(value.max_completion_tokens, value.estimated_cost_usd, value.max_cost_usd)}</p>
+    {value.warnings?.map(warning => <p className="hint" key={warning}>{warning}</p>)}
     <details className="optional" open><summary>Outgoing request</summary>
       <pre className="bible-source-text">{JSON.stringify(value.request_preview, null, 2)}</pre>
     </details>

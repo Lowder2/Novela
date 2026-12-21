@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Attribute } from './CharacterProfile';
 
-type AttributeInput = Pick<Attribute, 'group' | 'label' | 'value' | 'visibility'>;
+type AttributeInput = Pick<Attribute, 'group' | 'label' | 'value' | 'visibility' | 'available_after'>;
 type Visibility = Attribute['visibility'];
+type AvailabilityChapter = { id: string; title: string };
 
 export const attributeVisibility: Record<Visibility, string> = {
   eligible: 'Eligible for writing and review', selected: 'Only when selected', private: 'Private',
@@ -16,24 +17,30 @@ function matches(first: AttributeInput, second: AttributeInput) {
   return !!first.label.trim() && key(first.label) === key(second.label) && key(first.group) === key(second.group);
 }
 
-function AttributeSettings({ attribute, onChange }: {
-  attribute: AttributeInput; onChange: (changes: Partial<AttributeInput>) => void;
+function AttributeSettings({ attribute, onChange, proposal, chapters }: {
+  attribute: AttributeInput; onChange: (changes: Partial<AttributeInput>) => void; proposal?: boolean;
+  chapters?: AvailabilityChapter[];
 }) {
   return <details className="optional attribute-settings">
-    <summary>Group and visibility</summary>
+    <summary>{proposal ? 'Group' : 'Group and visibility'}</summary>
     <div className="attribute-settings-fields">
       <label>Group <input value={attribute.group} maxLength={120}
         onChange={event => onChange({ group: event.target.value })} /></label>
-      <label>Visibility <select value={attribute.visibility}
+      {!proposal && <label>Visibility <select value={attribute.visibility}
         onChange={event => onChange({ visibility: event.target.value as Visibility })}>
         {Object.entries(attributeVisibility).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select></label>
+      </select></label>}
+      {chapters && <label>Available after <select value={attribute.available_after ?? ''} onChange={event =>
+        onChange({ available_after: event.target.value || null })}>
+        <option value="">From the beginning</option>
+        {chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>)}
+      </select></label>}
     </div>
   </details>;
 }
 
 export function ProfileAttributes({ title, attributes, allAttributes, suggestions, historicalFields,
-  requestedField, renderMarkdown, onAdd, onUpdate, onRemove, onMove }: {
+  requestedField, renderMarkdown, onAdd, onUpdate, onRemove, onMove, renderProposal, availabilityChapters }: {
   title: 'Appearance' | 'Personality';
   attributes: Attribute[];
   allAttributes: Attribute[];
@@ -41,10 +48,12 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
   historicalFields: ReadonlySet<string>;
   requestedField?: { id: string };
   renderMarkdown: (value: string) => ReactNode;
-  onAdd: (attribute: AttributeInput) => void;
+  onAdd?: (attribute: AttributeInput) => void;
   onUpdate: (attribute: Attribute) => void;
-  onRemove: (id: string) => void;
-  onMove: (id: string, neighborId: string) => void;
+  onRemove?: (id: string) => void;
+  onMove?: (id: string, neighborId: string) => void;
+  renderProposal?: (attribute: Attribute) => ReactNode;
+  availabilityChapters?: AvailabilityChapter[];
 }) {
   const newAttribute: AttributeInput = { label: '', value: '', group: title, visibility: 'eligible' };
   const [editing, setEditing] = useState(false);
@@ -86,18 +95,22 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
           </dt>
           <dd>
             {field.value.trim() ? renderMarkdown(field.value) : <span className="hint">No value</span>}
-            {field.visibility !== 'eligible' && <small className="hint">{attributeVisibility[field.visibility]}</small>}
+            {!renderProposal && field.visibility !== 'eligible' && <small className="hint">{attributeVisibility[field.visibility]}</small>}
+            {field.available_after && <small className="hint">Available after {
+              availabilityChapters?.find(chapter => chapter.id === field.available_after)?.title ?? field.available_after
+            }</small>}
             {duplicate && <p className="notice attribute-warning">Duplicate attribute name in this group.</p>}
+            {renderProposal?.(field)}
           </dd>
           {editing && <dd className="profile-attribute-actions">
             <button type="button" aria-label={'Edit ' + label} aria-expanded={openField === field.id}
               onClick={() => setOpenField(openField === field.id ? undefined : field.id)}>Edit</button>
-            <button type="button" title="Move up" aria-label={'Move ' + label + ' up'} disabled={index === 0}
+            {onMove && <><button type="button" title="Move up" aria-label={'Move ' + label + ' up'} disabled={index === 0}
               onClick={() => onMove(field.id, attributes[index - 1].id)}>↑</button>
             <button type="button" title="Move down" aria-label={'Move ' + label + ' down'} disabled={index === attributes.length - 1}
-              onClick={() => onMove(field.id, attributes[index + 1].id)}>↓</button>
-            <button type="button" aria-label={'Remove ' + label + (historicalFields.has(field.id) ? ' and its timeline changes' : '')}
-              onClick={() => onRemove(field.id)}>{historicalFields.has(field.id) ? 'Remove with history' : 'Remove'}</button>
+              onClick={() => onMove(field.id, attributes[index + 1].id)}>↓</button></>}
+            {onRemove && <button type="button" aria-label={'Remove ' + label + (historicalFields.has(field.id) ? ' and its timeline changes' : '')}
+              onClick={() => onRemove(field.id)}>{historicalFields.has(field.id) ? 'Remove with history' : 'Remove'}</button>}
           </dd>}
           {editing && openField === field.id && <dd className="profile-attribute-editor">
             <label>Attribute name <input value={field.label} maxLength={120}
@@ -105,12 +118,13 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
             <label>Value <textarea ref={requestedField?.id === field.id ? requestedValue : undefined}
               rows={3} value={field.value} maxLength={12000}
               onChange={event => onUpdate({ ...field, value: event.target.value })} /></label>
-            <AttributeSettings attribute={field} onChange={changes => onUpdate({ ...field, ...changes })} />
+            <AttributeSettings attribute={field} proposal={!!renderProposal} chapters={availabilityChapters}
+              onChange={changes => onUpdate({ ...field, ...changes })} />
           </dd>}
         </div>;
       })}
     </dl>}
-    {editing && <div className="profile-attribute-editor profile-attribute-add">
+    {editing && onAdd && <div className="profile-attribute-editor profile-attribute-add">
       <h4>Add attribute</h4>
       {suggested.length > 0 && <label>Suggested attributes
         <select value="" onChange={event => {

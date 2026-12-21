@@ -210,8 +210,10 @@ class DraftGeneration:
         self._catalog: list[ModelInfo] = []
         from .editorial import EditorialReview
         from .character_analysis import CharacterAnalysis
+        from .bible_migration import BibleMigration
         self.editorial = EditorialReview(self)
         self.character_analysis = CharacterAnalysis(self)
+        self.bible_migration = BibleMigration(self)
 
     def configure_completion_limits(self, limits: CompletionLimits) -> None:
         if self.completion_limits != limits:
@@ -219,6 +221,7 @@ class DraftGeneration:
             self._pending = None
             self.editorial.invalidate_preview()
             self.character_analysis.pending = None
+            self.bible_migration.pending = None
 
     def refresh_models(self) -> list[ModelInfo]:
         self._catalog = self._provider.list_models()

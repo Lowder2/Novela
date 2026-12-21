@@ -24,7 +24,7 @@ from .author_tools import MAX_SOURCE_LENGTH, ImportSplit, ParagraphRhythm, impor
 from .bible import (
     Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
 )
-from . import bible_import, workspace_trash
+from . import bible_import, bible_migration, migration_review, workspace_trash
 from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis, VisualReview
 from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_images, remove_image
 from .providers import vision_image_limit
@@ -1138,6 +1138,56 @@ def create_app(
             require_idle()
             active_response = _DraftResponse(service.character_analysis.stream, approval.approval_id, release)
             return active_response
+
+    @app.post("/api/bible-import/analysis")
+    def start_bible_migration(options: bible_import.ImportRequest, request: Request):
+        with guard:
+            return bible_migration.start(writable_workspace(request), options)
+
+    @app.get("/api/bible-import/analysis/{session}")
+    def bible_migration_status(session: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            return bible_migration.analysis_status(load_workspace(root), session)
+
+    @app.get("/api/bible-import/analysis/{session}/raw/{run_id}")
+    def bible_migration_raw(session: str, run_id: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            return bible_migration.raw_response(load_workspace(root), session, run_id)
+
+    @app.post("/api/bible-import/analysis/preview")
+    def preview_bible_migration(options: bible_migration.BatchRequest, request: Request):
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            return service.bible_migration.prepare(options)
+
+    @app.post("/api/bible-import/analysis/run")
+    def run_bible_migration(approval: ApproveDraft, request: Request):
+        nonlocal active_response
+        with guard:
+            _, service = require_active(request)
+            require_idle()
+            active_response = _DraftResponse(service.bible_migration.stream, approval.approval_id, release)
+            return active_response
+
+    @app.get("/api/bible-import/analysis/{session}/review")
+    def review_bible_migration(session: str, request: Request):
+        with guard:
+            root, _ = require_active(request)
+            require_idle()
+            return migration_review.review(load_workspace(root), session)
+
+    @app.post("/api/bible-import/analysis/{session}/commit")
+    def commit_bible_migration(session: str, options: migration_review.Commit, request: Request):
+        with guard:
+            return migration_review.commit(writable_workspace(request), session, options)
+
+    @app.post("/api/bible-import/update/{snapshot}/{index}")
+    def apply_bible_migration_update(snapshot: str, index: int, options: migration_review.ApplyUpdate, request: Request):
+        with guard:
+            return migration_review.apply_update(writable_workspace(request), snapshot, index, options)
 
     @app.get("/api/bible-import")
     def list_bible_imports(request: Request):

@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
-import { api, type Project } from './api';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { api, type BibleSummary, type Model, type Project } from './api';
+import { EvidenceQuotes, MigrationAnalysis, ReviewMigration, type ImportSourceInfo,
+  type MigrationDetail, type MigrationReview, type MigrationState } from './BibleMigration';
 
 const route = '/bible-import';
 const labels = { paige: 'Paige baseline', working: 'Working reference', other: 'Other' };
@@ -10,20 +12,19 @@ type Label = keyof typeof labels;
 type Category = keyof typeof categories;
 type Source = { name: string; encoded?: string; pasted?: string; encoding?: string; separator?: string;
   keep_whole?: boolean; preserve_raw?: boolean };
-type SourceInfo = { name: string; encoding: string | null; bytes: number; sha256: string; pasted: boolean;
-  sample?: string; windows_sample?: string; issue?: string };
+type SourceInfo = ImportSourceInfo;
 type Decision = { source: number; start: number; end: number; title: string; category: Category | null; aliases: string[];
-  action: 'unassigned' | 'skip' | 'create' | 'separate' | 'link' | 'merge'; existing_path: string | null;
+  action: 'unassigned' | 'skip' | 'create' | 'separate' | 'link' | 'merge' | 'update'; existing_path: string | null;
   merged_body: string | null };
 type Part = Decision & { text: string; matches: { title: string; path: string; body: string | null }[];
   batch_matches: number[] };
-type Saved = Omit<Decision, 'merged_body'> & { path?: string };
-type Reviewed = { path: string; sha256: string; title: string; status: string; body: string; reviewed: boolean;
-  available_after?: string };
+type Saved = Omit<Decision, 'merged_body'> & { path?: string; update?: { details: MigrationDetail[]; replacement_body?: string };
+  update_status?: 'ready' | 'applied' | 'changed'; import_details?: MigrationDetail[] };
+type Reviewed = BibleSummary & { sha256: string; body: string; reviewed: boolean };
 type Snapshot = { id: string; label: Label; sources: SourceInfo[]; parts: Saved[]; entries: Reviewed[];
-  archived_at: string };
+  archived_at: string; require_availability?: boolean; analysis?: { session: string } };
 type Status = { authority: { baseline?: string; owner?: string }; snapshots: Snapshot[]; pending: string[];
-  project_sha256: string; comparison_counts: Record<string, number | null> };
+  analyses: { session: string; sources: string[] }[]; project_sha256: string; comparison_counts: Record<string, number | null> };
 type Preview = { snapshot: string; sources: SourceInfo[]; parts: Part[]; confirmation: string; issues: string[];
   already_imported?: boolean };
 type Comparison = { rows: { state: string; baseline: (Saved & { text: string }) | null;
@@ -66,19 +67,71 @@ function decision(part: Part): Decision {
   return value;
 }
 
-export function BibleImport({ project, onClose, onChange }: {
-  project: Project; onClose: () => void; onChange: () => Promise<void>;
+function ArchivedUpdate({ part, snapshot, project, reconcile, onApply }: {
+  part: Saved; snapshot: Snapshot; project: Project; reconcile: boolean; onApply: (body: object) => void;
+}) {
+  const [availability, setAvailability] = useState('');
+  const [approve, setApprove] = useState(false);
+  const [resolution, setResolution] = useState(false);
+  const [body, setBody] = useState(part.update?.replacement_body ?? '');
+  const details = part.update?.details ?? [];
+  const conflicts = details.some(detail => detail.confirm_conflict);
+  const replacement = details.some(detail => detail.kind === 'content' && detail.state === 'conflict');
+  return <details className="optional">
+    <summary>{part.title} · {part.update_status === 'applied' ? 'Update applied' : 'Saved update proposal'}</summary>
+    <p className="hint">{part.existing_path}</p>
+    {details.map(detail => <div className="optional" key={detail.id}>
+      <p><strong>{detail.label}</strong> · {detail.value}</p>
+      {detail.established.length > 0 && <p className="hint">Saved value {detail.established.join(' · ')}</p>}
+      <EvidenceQuotes citations={detail.citations} sources={snapshot.sources} />
+    </div>)}
+    {part.update_status === 'changed' && <p className="notice">The saved entry changed. Use the Story Bible editor to reconcile this proposal with the current entry.</p>}
+    {part.update_status === 'ready' && <>
+      <label>Availability for permanent details <select value={availability} onChange={event => setAvailability(event.target.value)}>
+        <option value="">Choose availability</option><option value="*">From the beginning</option>
+        {project.chapters.filter(chapter => chapter.canon_status === 'canonical').map(chapter =>
+          <option key={chapter.id} value={chapter.id}>{chapter.title}</option>)}
+      </select></label>
+      {replacement && <label>Reviewed replacement for the full saved reference <textarea rows={6} value={body}
+        onChange={event => setBody(event.target.value)} /></label>}
+      {conflicts && <label><input type="checkbox" checked={approve} onChange={event => setApprove(event.target.checked)} />
+        Approve the conflicting changes to the saved entry</label>}
+      {reconcile && <label><input type="checkbox" checked={resolution} onChange={event => setResolution(event.target.checked)} />
+        I reconciled this update with the selected source authority</label>}
+      <button disabled={!availability || (conflicts && !approve) || (reconcile && !resolution) || (replacement && !body.trim())}
+        onClick={() => onApply({ availability, approve_conflicts: approve, reconcile_source: resolution,
+          ...(replacement ? { replacement_body: body } : {}) })}>Apply reviewed update</button>
+    </>}
+  </details>;
+}
+
+export function BibleImport({ project, models, initialModel, catalogLoading, catalogError, completionSettingsKey,
+  completionLimitsEnabled, renderMarkdown, onRefreshModels, onClose, onChange, onOpenEntry }: {
+  project: Project; models: Model[] | null; initialModel: string; catalogLoading: boolean; catalogError: string;
+  completionSettingsKey: string; onRefreshModels: () => Promise<void>;
+  completionLimitsEnabled: boolean; renderMarkdown: (value: string) => ReactNode;
+  onClose: () => void; onChange: () => Promise<void>; onOpenEntry: (entry: BibleSummary) => void;
 }) {
   const workspaceId = project.workspace_id;
   const [status, setStatus] = useState<Status>();
   const [label, setLabel] = useState<Label>('other');
   const [sources, setSources] = useState<Source[]>([]);
+  const [sourceInfo, setSourceInfo] = useState<SourceInfo[]>();
   const [paste, setPaste] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [mode, setMode] = useState<'ai' | 'manual'>('ai');
+  const [stage, setStage] = useState(1);
+  const [model, setModel] = useState(initialModel);
+  const [migration, setMigration] = useState<MigrationState>();
+  const [draftReview, setDraftReview] = useState<MigrationReview>();
+  const [analysisActive, setAnalysisActive] = useState(false);
+  const archivePanel = useRef<HTMLDetailsElement>(null);
+  const stageHeading = useRef<HTMLHeadingElement>(null);
   const [preview, setPreview] = useState<Preview>();
   const [rows, setRows] = useState<Part[]>();
   const [split, setSplit] = useState<Record<number, string>>({});
   const [confirmation, setConfirmation] = useState<{ id: string; transfer: boolean }>();
-  const [review, setReview] = useState<Record<string, { available_after: string | null; resolution: boolean }>>({});
+  const [review, setReview] = useState<Record<string, { availability: string; resolution: boolean }>>({});
   const [comparison, setComparison] = useState<Comparison>();
   const [issue, setIssue] = useState('');
   const [notice, setNotice] = useState('');
@@ -97,11 +150,63 @@ export function BibleImport({ project, onClose, onChange }: {
     setStatus(await api<Status>(route, undefined, workspaceId));
   }
   useEffect(() => { void run(refresh); }, [workspaceId]);
+  useEffect(() => { if (stage > 1) stageHeading.current?.focus(); }, [stage]);
 
   function invalidate(reset = false) {
     setPreview(undefined);
     setNotice('');
-    if (reset) { setRows(undefined); setSplit({}); }
+    if (reset) {
+      setRows(undefined); setSplit({}); setMigration(undefined); setDraftReview(undefined); setSourceInfo(undefined);
+    }
+  }
+  async function addFiles(files: File[]) {
+    if (!files.length) return;
+    await run(async () => {
+      if (sources.length + files.length > 12) throw new Error('Add up to 12 sources per import.');
+      if (files.some(file => file.size > 4 * 1024 * 1024)) throw new Error('Each source is limited to 4 MiB.');
+      const incoming = await Promise.all(files.map(async file => ({ name: file.name, encoded: await encodeFile(file) })));
+      setSources(previous => [...previous, ...incoming]);
+      invalidate(true);
+    });
+  }
+  async function begin() {
+    await run(async () => {
+      if (mode === 'ai') {
+        const next = await api<MigrationState>(route + '/analysis', { label, sources }, workspaceId);
+        setSourceInfo(next.sources);
+        if (next.already_imported) {
+          setNotice('These exact sources already have an archived snapshot.');
+          if (archivePanel.current) archivePanel.current.open = true;
+        } else if (next.session) {
+          setMigration(next);
+          setStage(2);
+        } else {
+          setIssue('Resolve the source issues in Advanced settings.');
+        }
+      } else {
+        const next = await api<Preview>(route + '/preview', { label, sources, require_availability: true }, workspaceId);
+        setSourceInfo(next.sources);
+        if (next.already_imported) {
+          setNotice('These exact sources already have an archived snapshot.');
+          if (archivePanel.current) archivePanel.current.open = true;
+        } else if (next.sources.some(source => source.issue)) {
+          setIssue('Resolve the source issues in Advanced settings.');
+        } else {
+          setPreview(next);
+          setRows(next.parts);
+          setStage(2);
+        }
+      }
+    });
+  }
+  async function imported() {
+    setSources([]);
+    invalidate(true);
+    setStage(1);
+    await refresh();
+    await onChange();
+    if (archivePanel.current) archivePanel.current.open = true;
+    setNotice('Sources archived. Open imported entries in the Story Bible or choose availability and approve them below.');
   }
   function update(index: number, changes: Partial<Part>) {
     setRows(rows?.map((part, position) => position === index ? { ...part, ...changes } : part));
@@ -130,44 +235,73 @@ export function BibleImport({ project, onClose, onChange }: {
     setSplit({});
     invalidate();
   }
-  const payload = { label, sources, parts: rows?.map(decision) };
+  const payload = { label, sources, parts: rows?.map(decision), require_availability: true };
   const sourceLabel = status?.authority.owner === 'novela' ? 'Novela' :
     status?.authority.baseline ? 'Paige' : 'No Paige baseline selected';
   const selectedEntries = Object.entries(review);
   const baseline = status?.snapshots.find(snapshot => snapshot.id === confirmation?.id);
+  const stages = ['Add sources', 'Analyze sources', 'Review and import drafts'];
 
   return <section className="chapter-editor bible-entry" aria-labelledby="bible-import-heading">
     <h1 id="bible-import-heading">Import Story Bible</h1>
     {issue && <p className="notice" role="alert">{issue}</p>}
     {notice && <p className="notice" role="status">{notice}</p>}
     <fieldset disabled={busy}>
-      <div className="actions"><button onClick={onClose}>Back to workspace</button></div>
-      <label>Source label <select value={label} onChange={event => { setLabel(event.target.value as Label); invalidate(); }}>
-        {Object.entries(labels).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
-      </select></label>
-      <label>Local files <input type="file" multiple onChange={event => {
-        const files = Array.from(event.target.files ?? []);
-        event.target.value = '';
-        void run(async () => {
-          if (files.some(file => file.size > 4 * 1024 * 1024)) throw new Error('Each source is limited to 4 MiB.');
-          const incoming = await Promise.all(files.map(async file => ({ name: file.name, encoded: await encodeFile(file) })));
-          setSources(previous => [...previous, ...incoming]);
+      <div className="actions"><button disabled={analysisActive} onClick={onClose}>Back to workspace</button></div>
+      <ol className="import-stages" aria-label="Import workflow">{stages.map((label, index) =>
+        <li key={label} aria-current={stage === index + 1 ? 'step' : undefined}>{label}</li>)}</ol>
+      {stage === 1 && <section aria-labelledby="import-sources">
+        <h2 id="import-sources">Add sources</h2>
+        <div className="actions import-mode" aria-label="Import mode">
+          <label><input type="radio" name="bible-import-mode" checked={mode === 'ai'} onChange={() => {
+            setMode('ai'); invalidate(true);
+          }} /> AI-assisted import</label>
+          <label><input type="radio" name="bible-import-mode" checked={mode === 'manual'} onChange={() => {
+            setMode('manual'); invalidate(true);
+          }} /> Manual import</label>
+        </div>
+        <div className={'import-drop' + (dragging ? ' import-drop-active' : '')}
+          onDragOver={event => {
+            if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragging(true); }
+          }}
+          onDragLeave={event => {
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+          }}
+          onDrop={event => { event.preventDefault(); setDragging(false); void addFiles(Array.from(event.dataTransfer.files)); }}>
+          <label>Add Markdown or TXT files <input type="file" multiple onChange={event => {
+            const files = Array.from(event.target.files ?? []);
+            event.target.value = '';
+            void addFiles(files);
+          }} /></label>
+          <p className="hint">Drop files here or choose up to 12 sources.</p>
+        </div>
+        <label>Paste text <textarea rows={4} value={paste} onChange={event => setPaste(event.target.value)} /></label>
+        <button disabled={!paste.trim() || sources.length >= 12} onClick={() => {
+          setSources([...sources, { name: 'Pasted text ' + (sources.length + 1), pasted: paste }]);
+          setPaste('');
           invalidate(true);
-        });
-      }} /></label>
-      <label>Paste text <textarea rows={4} value={paste} onChange={event => setPaste(event.target.value)} /></label>
-      <button disabled={!paste.length} onClick={() => {
-        setSources([...sources, { name: 'Pasted text ' + (sources.length + 1), pasted: paste }]);
-        setPaste('');
-        invalidate(true);
-      }}>Add pasted text</button>
-      {sources.map((source, index) => {
-        const info = preview?.sources?.[index];
+        }}>Add pasted text</button>
+        {sources.length > 0 && <ul className="import-source-list">{sources.map((source, index) => <li key={index}>
+          <div><strong>{source.name}</strong>{sourceInfo?.[index]?.issue && <p role="alert">{sourceInfo[index].issue}</p>}</div>
+          <button aria-label={'Remove ' + source.name} onClick={() => {
+            setSources(sources.filter((_, position) => position !== index)); invalidate(true);
+          }}>Remove</button>
+        </li>)}</ul>}
+        <details className="optional" open={sourceInfo?.some(source => source.issue) || undefined}>
+          <summary>Advanced settings</summary>
+          <label>Source label <select value={label} onChange={event => { setLabel(event.target.value as Label); invalidate(true); }}>
+            {Object.entries(labels).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+          </select></label>
+          <button onClick={() => { if (archivePanel.current) archivePanel.current.open = true; archivePanel.current?.scrollIntoView(); }}>
+            Manage source authority
+          </button>
+          {sources.map((source, index) => {
+        const info = sourceInfo?.[index];
         function change(values: Partial<Source>) {
           setSources(sources.map((item, position) => position === index ? { ...item, ...values } : item));
           invalidate(true);
         }
-        return <details key={index} className="optional" open>
+        return <details key={index} className="optional" open={!!info?.issue || undefined}>
           <summary>{source.name} {info && ' · ' + info.bytes + ' bytes · ' + (info.encoding ?? 'raw')}</summary>
           {info?.issue && <p role="alert">{info.issue}</p>}
           {info?.sample && <SourceText text={info.sample} />}
@@ -177,14 +311,46 @@ export function BibleImport({ project, onClose, onChange }: {
             <option>utf-8</option><option>windows-1252</option>
           </select></label>}
           {!source.pasted && <label><input type="checkbox" checked={!!source.preserve_raw}
-            onChange={event => change({ preserve_raw: event.target.checked })} /> Preserve raw bytes</label>}
+            onChange={event => change({ preserve_raw: event.target.checked })} /> Archive raw bytes only</label>}
           <label><input type="checkbox" checked={!!source.keep_whole}
             onChange={event => change({ keep_whole: event.target.checked })} /> Keep whole</label>
           <label>Separator on its own line <input value={source.separator ?? ''}
             onChange={event => change({ separator: event.target.value || undefined })} /></label>
-          <button onClick={() => { setSources(sources.filter((_, position) => position !== index)); invalidate(true); }}>Remove source</button>
         </details>;
       })}
+        </details>
+        <div className="actions"><button className="primary" disabled={!sources.length} onClick={() => void begin()}>Continue to analysis</button></div>
+      </section>}
+      {stage === 2 && <section aria-labelledby="import-analysis">
+        <h2 id="import-analysis" tabIndex={-1} ref={stageHeading}>Analyze sources</h2>
+        {mode === 'ai' && migration && <MigrationAnalysis state={migration} workspaceId={workspaceId} models={models}
+          model={model} selectModel={setModel} onRefresh={onRefreshModels} catalogLoading={catalogLoading}
+          catalogError={catalogError} completionSettingsKey={completionSettingsKey} completionLimitsEnabled={completionLimitsEnabled}
+          onState={setMigration} onActive={setAnalysisActive} />}
+        {mode === 'manual' && <p className="hint">{rows?.length ?? 0} local sections found across {sources.length} sources. Manual import uses no provider requests.</p>}
+        <div className="actions">
+          <button disabled={analysisActive} onClick={() => setStage(1)}>Back to sources</button>
+          <button className="primary" disabled={analysisActive || !!migration?.already_imported} onClick={() => void run(async () => {
+            if (mode === 'ai') {
+              if (!migration?.session) return;
+              setDraftReview(await api<MigrationReview>(route + '/analysis/' + migration.session + '/review', undefined, workspaceId));
+            }
+            setStage(3);
+          })}>Continue to draft review</button>
+        </div>
+      </section>}
+      {stage === 3 && <div className="actions">
+        <button onClick={() => setStage(2)}>Back to analysis</button>
+      </div>}
+      {stage === 3 && <h2 tabIndex={-1} ref={stageHeading}>Review and import drafts</h2>}
+      {mode === 'ai' && draftReview && <div hidden={stage !== 3}>
+        <ReviewMigration key={draftReview.confirmation} review={draftReview} chapters={project.chapters} renderMarkdown={renderMarkdown}
+          incomplete={!!migration?.batches?.some(batch => !batch.successful)} onCommit={body => void run(async () => {
+            await api(route + '/analysis/' + migration?.session + '/commit', body, workspaceId);
+            await imported();
+          })} />
+      </div>}
+      {mode === 'manual' && stage === 3 && <>
       <div className="actions">
         <button disabled={!sources.length} onClick={() => void run(async () => {
           const next = await api<Preview>(route + '/preview', payload, workspaceId);
@@ -197,9 +363,7 @@ export function BibleImport({ project, onClose, onChange }: {
         <button className="primary" disabled={!preview || preview.already_imported || preview.issues.length > 0 ||
           preview.sources.some(source => source.issue)} onClick={() => void run(async () => {
           await api(route + '/commit', { ...payload, confirmation: preview?.confirmation }, workspaceId);
-          setSources([]); invalidate(true);
-          await refresh(); await onChange();
-          setNotice('Sources archived. Imported entries are ready for individual review.');
+          await imported();
         })}>Archive sources and create drafts</button>
       </div>
       {preview?.issues?.map(text => <p key={text} className="hint">{text}</p>)}
@@ -217,7 +381,7 @@ export function BibleImport({ project, onClose, onChange }: {
         <label>Decision <select value={row.action} onChange={event => update(index, { action: event.target.value as Part['action'] })}>
           <option value="unassigned">Leave unassigned</option><option value="create">Create draft</option>
           <option value="separate">Keep separate</option><option value="link">Link existing</option>
-          <option value="merge">Create reviewed merge draft</option><option value="skip">Skip</option>
+          <option value="update">Propose update to existing entry</option><option value="skip">Skip</option>
         </select></label>
         {row.category === 'directive' && <p className="hint">Writing rules become a draft directive when you choose to create them.</p>}
         {row.batch_matches.map(match => <details className="optional" key={match}>
@@ -228,12 +392,12 @@ export function BibleImport({ project, onClose, onChange }: {
           <summary>Possible saved match · {match.title}</summary>
           <div className="bible-comparison"><SourceText text={row.text} /><SourceText text={match.body ?? 'Markdown unavailable.'} /></div>
         </details>)}
-        {(row.action === 'link' || row.action === 'merge') && <label>Saved entry <select value={row.existing_path ?? ''}
+        {(row.action === 'link' || row.action === 'update') && <label>Saved entry <select value={row.existing_path ?? ''}
           onChange={event => update(index, { existing_path: event.target.value || null })}>
           <option value="">Choose a match</option>
           {row.matches.filter(match => match.body !== null).map(match => <option key={match.path} value={match.path}>{match.title} · {match.path}</option>)}
         </select></label>}
-        {row.action === 'merge' && <label>Reviewed merge text <textarea rows={6} value={row.merged_body ?? ''}
+        {row.action === 'update' && <label>Proposed replacement text <textarea rows={6} value={row.merged_body ?? ''}
           onChange={event => update(index, { merged_body: event.target.value })} /></label>}
         <div className="actions">
           <label>Character offset <input type="number" min={1} max={row.end - row.start - 1} value={split[index] ?? ''}
@@ -242,8 +406,16 @@ export function BibleImport({ project, onClose, onChange }: {
           <button disabled={rows[index + 1]?.source !== row.source} onClick={() => mergeNext(index)}>Merge with next section</button>
         </div>
       </details>)}
-      <h2>Source archive and authority</h2>
+      </>}
+      <details className="optional" ref={archivePanel}>
+      <summary>Source archive and authority</summary>
       <p>Current authority · {sourceLabel}</p>
+      {status?.analyses.map(item => <div className="actions" key={item.session}>
+        <button disabled={analysisActive} onClick={() => void run(async () => {
+          const saved = await api<MigrationState>(route + '/analysis/' + item.session, undefined, workspaceId);
+          setMode('ai'); setMigration(saved); setDraftReview(undefined); setStage(2);
+        })}>Resume analysis · {item.sources.join(', ')}</button>
+      </div>)}
       {status?.pending.map(id => <div className="notice" key={id}>
         <p>Interrupted import · {id.slice(0, 12)}</p>
         <button onClick={() => void run(async () => {
@@ -274,25 +446,44 @@ export function BibleImport({ project, onClose, onChange }: {
           const data = await api<{ text: string | null }>(endpoint, undefined, workspaceId);
           setOriginal({ name: source.name, text: data.text, url: '/api' + endpoint + '?download=true' });
         })}>View original · {source.name}</button>)}
-        {snapshot.parts.filter(part => !part.path).map((part, index) => <p className="hint" key={index}>
+        {snapshot.analysis && <button onClick={() => void run(async () => {
+          setMode('ai'); setStage(2); setDraftReview(undefined);
+          setMigration(await api<MigrationState>(route + '/analysis/' + snapshot.analysis?.session, undefined, workspaceId));
+        })}>View saved analysis batches</button>}
+        {snapshot.parts.map((part, index) => part.update ? <ArchivedUpdate key={index} part={part} snapshot={snapshot}
+          project={project} reconcile={status.authority.owner !== 'novela' && (!!status.authority.baseline || snapshot.label !== 'other')}
+          onApply={body => void run(async () => {
+            await api(route + '/update/' + snapshot.id + '/' + index, body, workspaceId);
+            await refresh(); await onChange(); setNotice('Reviewed changes applied to the existing entry.');
+          })} /> : !part.path && <p className="hint" key={index}>
           {part.title} · {part.action} · source {part.source + 1}, characters {part.start + 1}–{part.end}
           {part.existing_path && ' · ' + part.existing_path}
         </p>)}
         {snapshot.entries.map(entry => <details className="optional" key={entry.path}>
           <summary>{entry.title} · {entry.status} {entry.reviewed ? '· reviewed' : '· review needed'}</summary>
           {entry.status !== 'missing' && <>
+            {entry.category && <button onClick={() => onOpenEntry(entry)}>Open in Story Bible</button>}
             <SourceText text={entry.body} />
+            {snapshot.parts.find(part => part.path === entry.path)?.import_details?.map(detail =>
+              <details className="optional" key={detail.id}><summary>{detail.label} · source evidence</summary>
+                <EvidenceQuotes citations={detail.citations} sources={snapshot.sources} />
+              </details>)}
             <label><input type="checkbox" checked={!!review[entry.path]} onChange={event => {
               const next = { ...review };
-              if (event.target.checked) next[entry.path] = { available_after: entry.available_after ?? null, resolution: false };
+              if (event.target.checked) next[entry.path] = {
+                availability: entry.available_after ?? (entry.reviewed || !(snapshot.analysis || snapshot.require_availability) ? '*' : ''),
+                resolution: false,
+              };
               else delete next[entry.path];
               setReview(next);
             }} /> Select for context approval</label>
             {review[entry.path] && <>
-              <label>Available after <select value={review[entry.path].available_after ?? ''} onChange={event =>
-                setReview({ ...review, [entry.path]: { ...review[entry.path], available_after: event.target.value || null } })}>
-                <option value="">From the beginning</option>
-                {project.chapters.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>)}
+              <label>Available after <select value={review[entry.path].availability} onChange={event =>
+                setReview({ ...review, [entry.path]: { ...review[entry.path], availability: event.target.value } })}>
+                <option value="">Choose availability</option>
+                <option value="*">From the beginning</option>
+                {project.chapters.filter(chapter => chapter.canon_status === 'canonical' || chapter.id === entry.available_after)
+                  .map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>)}
               </select></label>
               {status.authority.baseline && status.authority.owner !== 'novela' &&
                 <label><input type="checkbox" checked={review[entry.path].resolution} onChange={event =>
@@ -302,11 +493,14 @@ export function BibleImport({ project, onClose, onChange }: {
           </>}
         </details>)}
       </details>)}
-      {selectedEntries.length > 0 && <button className="primary" onClick={() => void run(async () => {
+      {selectedEntries.length > 0 && <button className="primary" disabled={selectedEntries.some(([, item]) => !item.availability)}
+        onClick={() => void run(async () => {
         const entries = status?.snapshots.flatMap(snapshot => snapshot.entries) ?? [];
         setStatus(await api<Status>(route + '/approve', { project_sha256: status?.project_sha256,
           entries: selectedEntries.map(([path, selection]) => ({
-            path, sha256: entries.find(entry => entry.path === path)?.sha256, ...selection,
+            path, sha256: entries.find(entry => entry.path === path)?.sha256,
+            available_after: selection.availability === '*' ? null : selection.availability,
+            availability_confirmed: !!selection.availability, resolution: selection.resolution,
           })) }, workspaceId));
         setReview({}); await onChange(); setNotice('Selected references approved.');
       })}>Approve selected for context ({selectedEntries.length})</button>}
@@ -343,6 +537,7 @@ export function BibleImport({ project, onClose, onChange }: {
         <h2>{original.name}</h2><button onClick={() => setOriginal(undefined)}>Close original</button>
         <SourceText text={original.text ?? 'Raw snapshot'} /><a href={original.url}>Download archived bytes</a>
       </section>}
+      </details>
     </fieldset>
   </section>;
 }

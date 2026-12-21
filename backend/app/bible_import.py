@@ -20,7 +20,8 @@ Encoding = Literal["utf-8", "windows-1252"]
 ImportCategory = Category | Literal["directive"]
 MAX_BYTES = 4 * 1024 * 1024
 CATEGORIES = {**{key: key for key in FOLDERS}, **{folder: key for key, folder in FOLDERS.items()},
-              "writing rules": "directive", "directives": "directive", "world lore": "lore"}
+              "writing rules": "directive", "writing directive": "directive", "writing directives": "directive",
+              "writing rule": "directive", "directives": "directive", "world lore": "lore"}
 SUBSECTIONS = {"appearance", "physical appearance", "personality", "voice", "outfits", "relationships",
                "background", "history", "notes", "measurements", "anatomy", "adult details", "traits"}
 IMPORTED = re.compile(r"/import-([a-f0-9]{64})-([0-9]+)\.md$")
@@ -48,7 +49,7 @@ class Part(StrictModel):
     title: str = Field(max_length=240)
     category: ImportCategory | None = None
     aliases: list[str] = Field(default_factory=list, max_length=50)
-    action: Literal["unassigned", "skip", "create", "separate", "link", "merge"] = "unassigned"
+    action: Literal["unassigned", "skip", "create", "separate", "link", "merge", "update"] = "unassigned"
     existing_path: str | None = None
     merged_body: str | None = Field(default=None, max_length=MAX_BYTES)
 
@@ -57,6 +58,7 @@ class ImportRequest(StrictModel):
     label: SourceLabel
     sources: list[Source] = Field(min_length=1, max_length=12)
     parts: list[Part] | None = Field(default=None, max_length=500)
+    require_availability: bool = False
 
 
 class CommitRequest(ImportRequest):
@@ -74,6 +76,7 @@ class ReviewChoice(StrictModel):
     sha256: str = Field(pattern=DIGEST)
     available_after: str | None = None
     resolution: bool = False
+    availability_confirmed: bool = False
 
 
 class ReviewRequest(StrictModel):
@@ -144,7 +147,55 @@ def _decode(source: Source) -> tuple[dict, bytes, str | None]:
     return info | {"sample": text[:512]}, raw, text
 
 
+def explicit_parts(text: str, index: int) -> list[Part]:
+    """Recognize exported entry metadata without interpreting the prose."""
+    boundaries = []
+    offset = 0
+    previous = None
+    fence = None
+    for line in text.splitlines(keepends=True):
+        start, offset = offset, offset + len(line)
+        clean = line.strip()
+        if match := re.match(r"^(`{3,}|~{3,})", clean):
+            marker = match[1][0]
+            fence = None if fence == marker else fence or marker
+            previous = None
+            continue
+        if fence or not clean:
+            continue
+        marker = re.fullmatch(r"(?:[-*+]\s+)?[*_]{0,2}Type[*_]{0,2}\s*:\s*[*_]{0,2}\s*(.+?)\s*[*_]{0,2}",
+                              clean, re.I)
+        if marker is None:
+            previous = (start, clean)
+            continue
+        category = CATEGORIES.get(name_key(marker[1].strip()))
+        if category is None:
+            previous = None
+            continue
+        title = ""
+        if previous:
+            candidate = re.fullmatch(r"(?:(?:#{1,6}|[-*+])\s+)?(?:[*_]{0,2}(?:Title|Name)\s*:[*_]{0,2}\s*)?(.+)",
+                                     previous[1], re.I)
+            if candidate and (previous[1].startswith("#") or re.match(r"^[*_]*(Title|Name)\s*:", previous[1], re.I)
+                              or (len(candidate[1]) <= 100 and candidate[1] == candidate[1].title()
+                                  and not re.search(r"[.!?:]$", candidate[1]))):
+                proposal = candidate[1].strip(" *_#")
+                if name_key(proposal) not in CATEGORIES:
+                    start, title = previous[0], proposal
+        boundaries.append((start, title[:240], category))
+        previous = None
+    if not boundaries:
+        return []
+    if boundaries[0][0]:
+        boundaries.insert(0, (0, "Introduction", None))
+    return [Part(source=index, start=start, end=boundaries[position + 1][0]
+                 if position + 1 < len(boundaries) else len(text), title=title, category=category)
+            for position, (start, title, category) in enumerate(boundaries)]
+
+
 def _split(source: Source, text: str, index: int) -> list[Part]:
+    if not source.keep_whole and source.separator is None and (explicit := explicit_parts(text, index)):
+        return explicit
     boundaries: list[tuple[int, str, str | None]] = [(0, source.name, None)]
     category = None
     group_level = 0
@@ -240,17 +291,25 @@ def assert_reviewed(workspace: Workspace, document: Document) -> None:
 
 
 def reference_digest(document: Document) -> str:
+    if document.metadata.get("import_migration"):
+        return digest(canonical_json({"body": document.body, **{key: document.metadata.get(key) for key in
+                                     ("aliases", "character_profile", "character_history")}}))
     if "profile_version" in document.metadata:
         return digest(canonical_json({"body": document.body, "profile": document.metadata.get("character_profile")}))
     return digest(document.body.encode("utf-8"))
 
 
-def preview_import(workspace: Workspace, options: ImportRequest) -> tuple[dict, list[bytes]]:
+def decode_sources(options: ImportRequest) -> tuple[str, list, list, list]:
     decoded = [_decode(source) for source in options.sources]
     infos, originals, texts = map(list, zip(*decoded))
     if sum(info["bytes"] for info in infos) > 12 * 1024 * 1024:
         raise WorkspaceError("A batch may contain up to 12 MiB of source bytes.")
     snapshot = digest(canonical_json([info["sha256"] for info in infos]))
+    return snapshot, infos, originals, texts
+
+
+def preview_import(workspace: Workspace, options: ImportRequest) -> tuple[dict, list[bytes]]:
+    snapshot, infos, originals, texts = decode_sources(options)
     prior = read_manifest(workspace, snapshot)
     if prior is not None:
         return {"already_imported": True, "snapshot": snapshot, "manifest": prior}, originals
@@ -298,11 +357,16 @@ def preview_import(workspace: Workspace, options: ImportRequest) -> tuple[dict, 
             issues.append(f"Section {index + 1}: choose a title and category.")
         if part.action == "create" and (row["matches"] or row["batch_matches"]):
             issues.append(f"Section {index + 1}: choose how to handle the possible duplicate.")
-        if part.action in {"link", "merge"} and not any(match["path"] == part.existing_path and match["body"] is not None
+        if part.action in {"link", "merge", "update"} and not any(match["path"] == part.existing_path and match["body"] is not None
                                                           for match in row["matches"]):
             issues.append(f"Section {index + 1}: choose a readable saved match.")
-        if part.action == "merge" and not (part.merged_body or "").strip():
-            issues.append(f"Section {index + 1}: review and supply a merged draft.")
+        if part.action in {"merge", "update"} and not (part.merged_body or "").strip():
+            issues.append(f"Section {index + 1}: supply the reviewed replacement text.")
+        if part.action == "update" and part.existing_path:
+            actual = "directive" if part.existing_path.startswith("directives/") else next(
+                (key for key, folder in FOLDERS.items() if part.existing_path.startswith(f"bible/{folder}/")), None)
+            if not actual or part.category != actual:
+                issues.append(f"Section {index + 1}: use the saved entry's category for an update.")
     binding = {"snapshot": snapshot, "workspace": str(workspace.root), "project": workspace.project.sha256,
                "source": options.model_dump(exclude={"parts", "confirmation"}), "parts": [part.model_dump() for part in parts],
                "affected": hashes}
@@ -345,21 +409,44 @@ def commit_import(workspace: Workspace, options: CommitRequest) -> dict:
             parse_markdown(data.decode("utf-8"), path)
             staged[index] = data
             record |= {"path": path, "sha256": digest(data)}
-        if part.existing_path and part.action in {"link", "merge"}:
+        if part.existing_path and part.action in {"link", "merge", "update"}:
             record["existing_sha256"] = preview["affected"][part.existing_path]
-            content = workspace.resolve(part.existing_path).read_bytes()
-            _save(source_file(workspace, snapshot, f"comparison-{index}.bin"), content)
+            if part.action != "update":
+                content = workspace.resolve(part.existing_path).read_bytes()
+                _save(source_file(workspace, snapshot, f"comparison-{index}.bin"), content)
+        if part.action == "update":
+            record["update"] = {"replacement_body": part.merged_body, "details": [{
+                "id": f"manual-{index}", "kind": "content", "label": "Reviewed replacement", "value": part.merged_body,
+                "state": "conflict", "confirm_conflict": True, "established": [],
+                "citations": [{"source": part.source, "start": part.start, "end": part.end, "quote": row["text"]}],
+            }]}
         parts.append(record)
+    return publish_import(workspace, options.label, preview, originals, parts, staged,
+                          require_availability=options.require_availability)
+
+
+def publish_import(workspace, label, preview, originals, parts, staged, *, analysis=None, require_availability=False):
+    snapshot = preview["snapshot"]
     infos = [{key: value for key, value in info.items() if key not in {"sample", "notice"}}
              for info in preview["sources"]]
-    manifest = {"version": 1, "id": snapshot, "label": options.label, "sources": infos, "parts": parts,
-                "archived_at": datetime.now(timezone.utc).isoformat(), "confirmation": options.confirmation,
+    manifest = {"version": 1, "id": snapshot, "label": label, "sources": infos, "parts": parts,
+                "archived_at": datetime.now(timezone.utc).isoformat(), "confirmation": preview["confirmation"],
                 "project_sha256": workspace.project.sha256, "affected": preview["affected"]}
+    if analysis is not None:
+        manifest["analysis"] = analysis
+    if require_availability:
+        manifest["require_availability"] = True
     for index, raw in enumerate(originals):
         _save(source_file(workspace, snapshot, f"original-{index}.bin"), raw)
+    for index, part in enumerate(parts):
+        if "update" in part:
+            saved = workspace.resolve(part["existing_path"]).read_bytes()
+            if digest(saved) != part["existing_sha256"]:
+                raise WorkspaceError("The destination changed before its draft update could be archived.")
+            _save(source_file(workspace, snapshot, f"comparison-{index}.bin"), saved)
     for index, data in staged.items():
         _save(source_file(workspace, snapshot, f"entry-{index}.bin"), data)
-    _save(pending, canonical_json(manifest))
+    _save(source_file(workspace, snapshot, "pending.json"), canonical_json(manifest))
     return resume_import(workspace, snapshot)
 
 
@@ -431,7 +518,7 @@ def original_text(workspace: Workspace, manifest: dict, index: int) -> str | Non
 
 def snapshots(workspace: Workspace) -> dict:
     root = source_file(workspace)
-    manifests, pending = [], []
+    manifests, pending, analyses = [], [], []
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         if not re.fullmatch(DIGEST, folder.name):
             continue
@@ -451,9 +538,27 @@ def snapshots(workspace: Workspace) -> dict:
                                                                     "body": doc.body})
                 except WorkspaceError:
                     entries.append({"path": part["path"], "status": "missing", "title": part["title"]})
-            manifests.append(manifest | {"entries": entries})
+            records = []
+            for index, part in enumerate(manifest["parts"]):
+                if "update" in part:
+                    try:
+                        doc = workspace.read(part["existing_path"])
+                        applied = f'{manifest["id"]}.{index}' in doc.metadata.get("applied_import_updates", [])
+                        changed = doc.sha256 != part["existing_sha256"]
+                    except WorkspaceError:
+                        applied, changed = False, True
+                    part = part | {"update_status": "applied" if applied else "changed" if changed else "ready"}
+                records.append(part)
+            manifests.append(manifest | {"entries": entries, "parts": records})
         elif read_manifest(workspace, folder.name, pending=True):
             pending.append(folder.name)
+        else:
+            for job in folder.iterdir():
+                if re.fullmatch(r"migration-[a-f0-9]{64}", job.name):
+                    plan = source_file(workspace, folder.name, job.name, "plan.json")
+                    if plan.is_file():
+                        data = json.loads(plan.read_bytes())
+                        analyses.append({"session": data["session"], "sources": [item["name"] for item in data["sources"]]})
     current = authority(workspace)
     counts = {}
     for item in manifests:
@@ -463,7 +568,8 @@ def snapshots(workspace: Workspace) -> dict:
                 counts[item["id"]] = sum(row["state"] != "same" for row in rows)
             except (OSError, WorkspaceError):
                 counts[item["id"]] = None
-    return {"authority": current, "snapshots": manifests, "pending": pending, "comparison_counts": counts,
+    return {"authority": current, "snapshots": manifests, "pending": pending, "analyses": analyses,
+            "comparison_counts": counts,
             "project_sha256": workspace.project.sha256}
 
 
@@ -523,6 +629,11 @@ def approve(workspace: Workspace, options: ReviewRequest) -> None:
             raise WorkspaceError("A noncanonical entry cannot be approved for context.")
         check_availability(workspace, choice.available_after)
         manifest, part = source
+        if (manifest.get("analysis") or manifest.get("require_availability")) and not choice.availability_confirmed:
+            raise WorkspaceError("Explicitly choose when this imported entry becomes available.")
+        if ((manifest.get("analysis") or manifest.get("require_availability")) and choice.available_after
+                and workspace.chapters[choice.available_after].metadata["canon_status"] != "canonical"):
+            raise WorkspaceError("Choose a canonical chapter for imported availability.")
         original = original_text(workspace, manifest, part["source"])
         changed = (original is None or doc.body != original[part["start"]:part["end"]]
                    or "profile_version" in doc.metadata)
@@ -534,6 +645,11 @@ def approve(workspace: Workspace, options: ReviewRequest) -> None:
                   "available_after": choice.available_after,
                   "import_review": {"content": reference_digest(doc), "baseline": baseline,
                                     "resolved": choice.resolution}}
+        if manifest.get("analysis") and "profile_version" in doc.metadata:
+            from .character_profiles import blocked_values, ensure_free_text, read_profile, review_digest
+            profile = read_profile(doc)
+            ensure_free_text(doc.body, blocked_values(profile))
+            fields["profile_review"] = review_digest(profile, doc.body)
         plans.append((choice, fields))
     for choice, fields in plans:
         if update_entry(workspace, choice.path, choice.sha256, fields, allow_directive=True) is None:
