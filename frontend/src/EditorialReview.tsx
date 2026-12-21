@@ -17,7 +17,6 @@ type Pass = typeof passes[number][0];
 type Decision = 'open' | 'dismissed' | 'manual' | 'selected' | 'addressed';
 type Preferences = {
   shared: string; enabled: Pass[]; overrides: Partial<Record<Pass, string>>;
-  sharedStructured: boolean; structured: Partial<Record<Pass, boolean>>;
   sharedLimit: string; limits: Partial<Record<Pass, string>>;
 };
 type Evidence = { context_paths: string[]; continuity: ContinuityChoice[]; profiles?: ProfileChoice[] };
@@ -27,11 +26,12 @@ type Finding = {
 };
 export type ManualFinding = { batchId: string; item: Finding; span: [number, number] | null; saved: boolean };
 type ReviewPass = {
-  kind: Pass; status: 'queued' | 'running' | 'completed' | 'failed' | 'incomplete' | 'cancelled';
+  kind: Pass; status: 'queued' | 'running' | 'completed' | 'completed_with_unparsed_feedback' | 'failed' | 'incomplete' | 'cancelled';
   findings: Finding[]; limited?: boolean;
+  original_feedback?: string; feedback_truncated?: boolean;
   requested_model: string; resolved_model?: string | null; estimated_cost_usd?: number | null;
   usage?: Record<string, number | null> | null; error?: { message: string };
-  settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number | null; structured: boolean };
+  settings?: Evidence & { kind: Pass; model: string; max_completion_tokens: number | null };
 };
 type Source = { chapter_id: string; body: string; candidate_id: string | null; creative_model: string | null;
   manuscript_sha256: string; project_sha256: string; source_body_sha256: string };
@@ -61,7 +61,7 @@ type ReplacementPreview = {
 type EvidenceFile = { path: string; label: string; profile_context?: ProfileContext };
 
 const defaults: Preferences = {
-  shared: '', enabled: ['dialogue', 'continuity', 'sequencing'], overrides: {}, sharedStructured: false, structured: {},
+  shared: '', enabled: ['dialogue', 'continuity', 'sequencing'], overrides: {},
   sharedLimit: '', limits: {},
 };
 const noEvidence: Evidence = { context_paths: [], continuity: [] };
@@ -71,8 +71,10 @@ const labelFor = (kind: string) => passes.find(([value]) => value === kind)?.[1]
 const evidenceCount = (value: Evidence = noEvidence) => value.context_paths.length + value.continuity.length;
 const passStatus: Record<ReviewPass['status'], string> = {
   queued: 'Waiting', running: 'Reviewing', completed: 'Completed',
-  failed: 'Failed', incomplete: 'Incomplete', cancelled: 'Cancelled',
+  completed_with_unparsed_feedback: 'Completed with unparsed feedback',
+  failed: 'Failed provider request', incomplete: 'Incomplete provider response', cancelled: 'Cancelled',
 };
+const providerCompleted = (pass: ReviewPass) => pass.status === 'completed' || pass.status === 'completed_with_unparsed_feedback';
 
 function ReviewPassStatuses({ rows, diagnostics = false }: { rows: ReviewPass[]; diagnostics?: boolean }) {
   return <ul className="review-status-list">
@@ -86,6 +88,8 @@ function ReviewPassStatuses({ rows, diagnostics = false }: { rows: ReviewPass[];
           </span>
         </div>
         {diagnostics && <div className="hint">Model {pass.resolved_model || pass.requested_model}{pass.limited && ' · Limited to five findings'}</div>}
+        {pass.status === 'completed_with_unparsed_feedback' && !pass.feedback_truncated && !pass.original_feedback?.trim() &&
+          <p className="hint">The reviewer returned no visible feedback.</p>}
         {pass.error && <p className="review-status-error">{pass.error.message}</p>}
         {diagnostics && <div className="hint">
           {pass.usage ? <>{pass.usage.prompt_tokens?.toLocaleString() ?? 'Unknown'} input /{' '}
@@ -98,6 +102,17 @@ function ReviewPassStatuses({ rows, diagnostics = false }: { rows: ReviewPass[];
       </li>;
     })}
   </ul>;
+}
+
+function OriginalFeedback({ rows }: { rows: ReviewPass[] }) {
+  return rows.filter(pass => pass.feedback_truncated || pass.original_feedback?.trim()).map(pass =>
+    <details key={pass.kind} className="review-secondary" open={pass.status !== 'completed'}>
+      <summary>View original feedback · {labelFor(pass.kind)}</summary>
+      {pass.status !== 'completed' && <p className="hint">{passStatus[pass.status]}</p>}
+      {pass.feedback_truncated && <p className="hint">Only the first 100,000 characters were saved.</p>}
+      {pass.original_feedback?.trim() && <pre>{pass.original_feedback}</pre>}
+    </details>
+  );
 }
 
 function FindingPriority({ priority }: { priority: string }) {
@@ -220,7 +235,7 @@ function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecu
   const { passes: rows, runId, startedAt, cancelRequested, error } = execution;
   const [now, setNow] = useState(() => performance.now());
   const statusHeading = useRef<HTMLHeadingElement>(null);
-  const completed = rows.filter(pass => pass.status === 'completed').length;
+  const completed = rows.filter(providerCompleted).length;
   const elapsed = Math.floor(Math.max(0, now - startedAt) / 1000);
   const clock = Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0');
   useEffect(() => {
@@ -250,6 +265,7 @@ function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecu
     </p>
     {error && <p role="alert" className="review-status-error">{error}</p>}
     <ReviewPassStatuses rows={rows} />
+    <OriginalFeedback rows={rows} />
     <PreviewDetails preview={execution.preview} />
   </section>;
 }
@@ -257,7 +273,10 @@ function ReviewExecutionStatus({ execution, onCancel }: { execution: ReviewExecu
 function storedPreferences(key: string): Preferences {
   try {
     const value = JSON.parse(localStorage.getItem(key) || 'null') as Preferences | null;
-    if (value && Array.isArray(value.enabled) && typeof value.shared === 'string') return { ...defaults, ...value };
+    if (value && Array.isArray(value.enabled) && typeof value.shared === 'string') {
+      return { enabled: value.enabled, shared: value.shared, overrides: value.overrides ?? {},
+        sharedLimit: value.sharedLimit ?? '', limits: value.limits ?? {} };
+    }
   } catch { /* Storage is optional. */ }
   return defaults;
 }
@@ -345,7 +364,6 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   const sharedModel = prefs.shared.trim();
   const modelFor = (kind: Pass) => prefs.overrides[kind] || sharedModel;
   const limitOverrideFor = (kind: Pass) => prefs.limits[kind] || prefs.sharedLimit;
-  const supportsStructured = (model: string) => !!available.find(item => item.id === model)?.review_capabilities?.structured;
   const selectedPass = evidencePass ?? prefs.enabled[0] ?? passes[0][0];
   const source = loadedSource?.chapter_id === chapterId && loadedSource.candidate_id === candidateId &&
     loadedSource.manuscript_sha256 === chapter.manuscript.sha256 && loadedSource.project_sha256 === projectHash ? loadedSource : null;
@@ -452,7 +470,8 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
         matching.find(value => value.run_id === remembered?.batch && openNotes(value).some(item => item.id === remembered?.note));
       const interrupted = recent?.status === 'running' || recent?.status === 'incomplete';
       const resume = interrupted ? recent
-        : previous || (recent?.status === 'partial' ? recent : matching.find(value => openNotes(value).length));
+        : previous || (recent?.status === 'partial' || recent?.status === 'completed_with_unparsed_feedback'
+          ? recent : matching.find(value => openNotes(value).length));
       if (resume) {
         const list = openNotes(resume);
         const note = (resume.run_id === remembered?.batch && list.find(item => item.id === remembered?.note)) ||
@@ -525,14 +544,13 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
       const settings = passes.filter(([kind]) => kinds.includes(kind)).map(([kind]) => {
         const previous = retry?.passes.find(row => row.kind === kind);
         if (previous?.settings) {
-          const { context_paths, continuity, profiles, model, max_completion_tokens, structured } = previous.settings;
-          return { kind, context_paths, continuity, profiles, model, max_completion_tokens, structured };
+          const { context_paths, continuity, profiles, model, max_completion_tokens } = previous.settings;
+          return { kind, context_paths, continuity, profiles, model, max_completion_tokens };
         }
         const model = previous?.requested_model || modelFor(kind);
         const override = Number(limitOverrideFor(kind));
         return { kind, model, ...(evidence[kind] ?? noEvidence),
-          max_completion_tokens: validOverride(override) ? override : undefined,
-          structured: supportsStructured(model) && (prefs.structured[kind] ?? prefs.sharedStructured) };
+          max_completion_tokens: validOverride(override) ? override : undefined };
       });
       const result = await api<BatchPreview>('/reviews/preview', {
         chapter_id: chapterId, manuscript_sha256: source.manuscript_sha256, project_sha256: source.project_sha256,
@@ -737,21 +755,22 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
   })).size;
   const actualReferenceCount = new Set(preview?.passes.flatMap(pass => pass.sources)).size;
   const varyingReferences = preview && new Set(preview.passes.map(pass => JSON.stringify([...pass.sources].sort()))).size > 1;
-  const overrides = prefs.enabled.some(kind => prefs.overrides[kind] || prefs.structured[kind] !== undefined ||
-    (limitsEnabled && prefs.limits[kind]));
+  const overrides = prefs.enabled.some(kind => prefs.overrides[kind] || (limitsEnabled && prefs.limits[kind]));
   const modelsInUse = [...new Set(prefs.enabled.map(modelFor).filter(Boolean))];
   const effectiveModel = sharedModel || (modelsInUse.length === 1 && prefs.enabled.every(modelFor) ? modelsInUse[0] : '');
   const count = prefs.enabled.length;
   const reuse = [...new Set(reusablePaths)].filter(path =>
     !path.endsWith('/notes.md') && files.some(file => file.path === path));
   const rows = findingPasses;
-  const completed = rows.filter(row => row.status === 'completed').length;
+  const completed = rows.filter(providerCompleted).length;
   const clean = rows.length > 0 && rows.every(row => row.status === 'completed');
+  const hasUnparsedFeedback = rows.some(row => row.status === 'completed_with_unparsed_feedback');
   const relatedExecution = execution && (batch?.run_id === execution.runId || (streamedRun && streamedRun === batchId) ||
     (!execution.runId && !batchId)) ? execution : null;
   const incompleteLabel = !completed ? 'No checks completed' : completed + ' of ' + rows.length + ' checks completed';
   const resultLabel = clean ? (findings.length ? findings.length + (findings.length === 1 ? ' note' : ' notes') : 'No findings')
-    : observing ? 'Review in progress' : incompleteLabel;
+    : observing ? 'Review in progress'
+      : hasUnparsedFeedback && completed === rows.length ? 'Completed with unparsed feedback' : incompleteLabel;
 
   useEffect(() => {
     sidebar.current?.scrollTo(0, 0);
@@ -862,23 +881,18 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
 
       <details className="review-disclosure review-advanced">
         <summary>Advanced settings{overrides && <span className="hint"> · Overrides active</span>}</summary>
-        <div className="review-shared-settings">
-          {limitsEnabled && <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000}
+        {limitsEnabled && <div className="review-shared-settings">
+          <label>Shared completion ceiling (tokens) <input type="number" min={128} max={12000}
             value={prefs.sharedLimit} placeholder={String(defaultCeiling)}
-            onChange={e => updatePrefs({ ...prefs, sharedLimit: e.target.value })} /></label>}
-          <label className="context-choice"><input type="checkbox" checked={prefs.sharedStructured}
-            disabled={!passes.some(([kind]) => supportsStructured(modelFor(kind)))}
-            onChange={e => updatePrefs({ ...prefs, sharedStructured: e.target.checked })} />
-            Use structured output where supported</label>
-        </div>
+            onChange={e => updatePrefs({ ...prefs, sharedLimit: e.target.value })} /></label>
+        </div>}
         <div className="review-header">
           {limitsEnabled && <p className="hint">A blank ceiling uses the shared review ceiling or the global default.</p>}
           <button type="button" disabled={!passes.some(([kind]) => prefs.overrides[kind])}
             onClick={() => updatePrefs({ ...prefs, overrides: {} })}>Use shared model for all</button>
         </div>
-        {passes.map(([kind, title]) => {
-          const canStructure = supportsStructured(modelFor(kind));
-          return <fieldset className="review-pass-settings" key={kind}>
+        {passes.map(([kind, title]) => (
+          <fieldset className="review-pass-settings" key={kind}>
             <legend>{title}</legend>
             <div className="review-pass-settings-grid">
               <div>
@@ -893,21 +907,9 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
               {limitsEnabled && <label>Completion ceiling <input type="number" min={128} max={12000}
                 value={prefs.limits[kind] ?? ''} placeholder={prefs.sharedLimit || String(defaultCeiling)}
                 onChange={e => updatePrefs({ ...prefs, limits: { ...prefs.limits, [kind]: e.target.value } })} /></label>}
-              <div>
-                <label htmlFor={`review-structured-${kind}`}>Structured output</label>
-                <select id={`review-structured-${kind}`} disabled={!canStructure}
-                  value={canStructure ? String(prefs.structured[kind] ?? '') : 'unsupported'}
-                  onChange={e => updatePrefs({ ...prefs, structured: { ...prefs.structured,
-                    [kind]: e.target.value === '' ? undefined : e.target.value === 'true' } })}>
-                  <option value="">Use shared setting</option>
-                  <option value="true">On</option>
-                  <option value="false">Off</option>
-                  {!canStructure && <option value="unsupported">Unavailable for this model</option>}
-                </select>
-              </div>
             </div>
-          </fieldset>;
-        })}
+          </fieldset>
+        ))}
       </details>
 
           {!count && <p className="hint" role="status">Select at least one check to preview the review.</p>}
@@ -983,7 +985,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           </div>
           {(!clean || !active) && <p className="review-result" role="status"><strong>{resultLabel}</strong>
             {clean && !findings.length && ' · All selected checks completed.'}
-            {!clean && !observing && (completed ? ' · This review is incomplete.'
+            {!clean && !observing && completed < rows.length && (completed ? ' · Some checks did not complete.'
               : batch?.retryable_passes.length && retrySourceMatches ? ' · Open Run details or preview a retry.'
                 : ' · Open Run details or start a new review.')}
           </p>}
@@ -999,6 +1001,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
             canEditCurrent={canEditCurrent} renderedPassage={renderedPassage} canAddress={!!returnFinding?.saved && returnFinding.batchId === batch?.run_id && returnFinding.item.id === active.id}
             onJump={() => revealPassage(true)} onDecide={decide} /> : !!findings.length &&
             <p className="hint">No notes match the current filters.</p>}
+          <OriginalFeedback rows={rows} />
           {!reviewRunning && activeRun && <button type="button" onClick={() => void cancel()}>Cancel generation</button>}
       {chosen.length > 0 && !editor && <details className="review-secondary">
         <summary>Revise selected passage ({chosen.length})</summary>
@@ -1049,7 +1052,7 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
 
           {!!batch?.retryable_passes.length && !editor && <button type="button" className="review-retry"
             disabled={pending || !!externalRunId || !retrySourceMatches || batch.stale || catalogLoading} onClick={() => prepare(batch)}>
-            Preview retry for failed checks
+            Preview retry for unsuccessful checks
           </button>}
           {(batch || relatedExecution) && <details className="review-secondary">
             <summary>Run details</summary>
@@ -1068,7 +1071,8 @@ export function EditorialReview({ chapter, chapterId, workspaceId, projectId, pr
           <ul className="review-history">
             {batches.map(value => <li key={value.run_id}><button type="button" disabled={pending || !!editor}
               aria-current={notes && value.run_id === batchId ? 'true' : undefined} onClick={() => showBatch(value.run_id)}>
-              {new Date(value.started_at).toLocaleString()} · {value.status} · {value.source.candidate_id ? 'Candidate' : 'Saved manuscript'}
+              {new Date(value.started_at).toLocaleString()} · {value.status === 'completed_with_unparsed_feedback'
+                ? passStatus.completed_with_unparsed_feedback : value.status} · {value.source.candidate_id ? 'Candidate' : 'Saved manuscript'}
               {value.stale && ' · Earlier version'}
             </button></li>)}
           </ul>

@@ -337,7 +337,7 @@ def test_editorial_stale_sources_stop_remaining_passes_and_release_generation(wo
                             project_sha256=ws.project.sha256, passes=[
                                 {"kind": "dialogue", "model": MODEL}, {"kind": "sequencing", "model": MODEL},
                             ])
-    provider.events = [TextDelta('{"findings":[]}'), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
+    provider.events = [TextDelta("No findings."), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
     approved = service.editorial.prepare(options)
     stream = service.editorial.stream(approved["approval_id"])
     assert next(stream)[0] == "start"
@@ -371,7 +371,7 @@ def test_editorial_interruption_and_budget(workspace, generation, mode):
     provider.events = [CompletionResult("incomplete", MODEL, MODEL, "length",
                                         TokenUsage(prompt_tokens=20, completion_tokens=128, reasoning_tokens=128),
                                         None, None)] if mode == "reasoning" else [
-        TextDelta('{"findings":[]}'), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None),
+        TextDelta("No findings."), CompletionResult("completed", MODEL, MODEL, "stop", None, None, None),
     ]
     if mode == "capacity":
         provider.catalog = [ModelInfo(MODEL, context_capacity=100)]
@@ -406,7 +406,7 @@ def test_editorial_interruption_and_budget(workspace, generation, mode):
     service.prepare(CHAPTER, model=MODEL)
 
 
-def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, generation):
+def test_editorial_ignores_schema_capability_and_recovers_interrupted_run(workspace, generation):
     from app.editorial import ReviewOptions
     from app.workspace import Workspace
 
@@ -422,23 +422,22 @@ def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, gen
     provider.catalog = [ModelInfo(MODEL, context_capacity=32000, metadata={"model_spec": {
         "capabilities": {"supportsResponseSchema": True}, "constraints": {"reasoningEffort": ["low"]},
     }})]
-    with pytest.raises(GenerationError, match="capabilities changed"):
-        next(service.editorial.stream(unknown["approval_id"]))
-    preview = service.editorial.prepare(options)
-    payload = preview["passes"][0]["request_preview"]
-    assert "reasoning_effort" not in payload
-    assert payload["response_format"]["type"] == "json_schema"
+    payload = unknown["passes"][0]["request_preview"]
+    assert {"response_format", "reasoning_effort"}.isdisjoint(payload)
     assert provider.requests == []
-    stream = service.editorial.stream(preview["approval_id"])
+    stream = service.editorial.stream(unknown["approval_id"])
     run_id = next(stream)[1]["run_id"]
     saved = service.editorial.read(run_id)
     stream.close()
     # Simulate the files observed after a process stopped before its generator could close.
     result = workspace / "runs" / run_id / "result.json"
+    saved["passes"][0]["status"] = "running"
     result.write_text(json.dumps(saved), encoding="utf-8")
+    result.with_name("continuity-feedback.md").write_bytes(b"A partly streamed review.")
     assert service.recover_interrupted() == 1
     recovered = service.editorial.read(run_id)
     assert recovered["status"] == "incomplete" and recovered["passes"][0]["status"] == "incomplete"
+    assert service.editorial.public(recovered)["passes"][0]["original_feedback"] == "A partly streamed review."
     assert provider.requests == []
 
     rejected = service.editorial.prepare(options)
@@ -448,7 +447,7 @@ def test_editorial_capability_gating_and_interrupted_run_recovery(workspace, gen
     assert [item.payload() for item in provider.requests] == [rejected["passes"][0]["request_preview"]]
 
     completed = service.editorial.prepare(options)
-    provider.events = [TextDelta('{"findings":[]}'),
+    provider.events = [TextDelta("No findings."),
                        CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)]
     success = list(service.editorial.stream(completed["approval_id"]))[-1][1]
     assert success["passes"][0]["status"] == "completed"
