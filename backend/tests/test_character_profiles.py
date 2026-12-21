@@ -9,7 +9,7 @@ from app.context import build_context
 from app.editorial import PassSettings, ReviewOptions
 from app.generation import DraftGeneration, GenerationError
 from app.metadata import WorkspaceError
-from app.providers import CompletionResult, TextDelta, TokenUsage
+from app.providers import CompletionResult, ProviderError, TextDelta, TokenUsage
 from app.workspace import Workspace
 from conftest import update_metadata
 from test_generation import MODEL, MockVenice
@@ -99,6 +99,55 @@ def test_profile_edit_invalidates_draft_and_editorial_preview(workspace):
     options["approve_reference"] = True
     with pytest.raises(WorkspaceError, match="private"):
         save_profile(Workspace(workspace), EditProfile.model_validate(options))
+
+
+def test_editorial_preview_and_retry_keep_effective_profile_choices(workspace):
+    save_profile(Workspace(workspace), EditProfile.model_validate(profile_options(workspace)))
+    provider = MockVenice()
+    service = DraftGeneration(workspace, provider).editorial
+    book = Workspace(workspace)
+    choice = ProfileChoice(path=MIRA, fields=["measure"], outfit="fitting")
+    shared = {"model": MODEL, "context_paths": [MIRA], "profiles": [choice]}
+    selected = [
+        PassSettings(kind="dialogue", **shared),
+        PassSettings(kind="continuity", model=MODEL, context_paths=["bible/locations/harbor.md"]),
+        PassSettings(kind="sequencing", model=MODEL),
+        PassSettings(kind="appearance", **shared),
+    ]
+    options = ReviewOptions(chapter_id="crossing", manuscript_sha256=book.chapters["crossing"].sha256,
+                            project_sha256=book.project.sha256, passes=selected)
+    preview = service.prepare(options)
+    payloads = [row["request_preview"] for row in preview["passes"]]
+    evidence = [json.loads(payload["messages"][1]["content"])["evidence"] for payload in payloads]
+    assert [row["sources"] for row in preview["passes"]] == [[MIRA], ["bible/locations/harbor.md"], [], [MIRA]]
+    assert evidence[0] == evidence[3]
+    assert "17½ in." in evidence[0][0]["text"] and "velvet cloak" in evidence[0][0]["text"]
+    assert provider.requests == []
+
+    fail_dialogue = True
+
+    def stream(prepared):
+        provider.requests.append(prepared)
+        if fail_dialogue and prepared.payload()["messages"][0]["content"].startswith("Check dialogue"):
+            raise ProviderError("Mock request failed.")
+        yield TextDelta("No findings.")
+        yield CompletionResult("completed", MODEL, MODEL, "stop", None, None, None)
+
+    provider.stream_completion = stream
+    batch = list(service.stream(preview["approval_id"]))[-1][1]
+    assert [request.payload() for request in provider.requests] == payloads
+    assert batch["retryable_passes"] == ["dialogue"]
+    assert service.read(batch["run_id"])["passes"][0]["settings"]["profiles"] == [choice.model_dump()]
+    retry = service.prepare(options.model_copy(update={
+        "retry_batch_id": batch["run_id"],
+        "passes": [PassSettings(kind="dialogue", model=MODEL, context_paths=["bible/locations/harbor.md"])],
+    }))
+    assert retry["passes"][0]["request_preview"] == payloads[0]
+    fail_dialogue = False
+    retried = list(service.stream(retry["approval_id"]))[-1][1]
+    assert retried["status"] == "completed"
+    assert provider.requests[-1].payload() == payloads[0]
+    assert service.read(batch["run_id"])["passes"][0]["status"] == "failed"
 
 
 def test_local_mapping_and_approved_selected_text_analysis(workspace, monkeypatch):
