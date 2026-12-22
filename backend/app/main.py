@@ -22,7 +22,8 @@ from starlette.staticfiles import StaticFiles
 
 from .author_tools import MAX_SOURCE_LENGTH, ImportSplit, ParagraphRhythm, import_digest, paragraph_report, split_manuscript
 from .bible import (
-    Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, update_entry,
+    Category, check_availability, check_title, create_entry, describe_entry, duplicate_entries, read_entry, remove_entry,
+    update_entry,
 )
 from . import bible_import, bible_migration, migration_review, workspace_trash
 from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis, VisualReview
@@ -106,6 +107,13 @@ class RemoveChapter(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     project_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     manuscript_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class RemoveBibleEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    project_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class WorkspaceTitle(BaseModel):
@@ -1278,6 +1286,17 @@ def create_app(
         with guard:
             root, _ = require_active(request)
             return read_entry(load_workspace(root), path)
+
+    @app.post("/api/bible/remove")
+    def remove_bible_entry(options: RemoveBibleEntry, request: Request):
+        nonlocal active_service
+        with guard:
+            workspace = writable_workspace(request, options.project_sha256)
+            archive_path = remove_entry(workspace, options.path, options.sha256)
+            if archive_path is None:
+                raise HTTPException(409, "The entry changed. Reopen it before removing it.")
+            active_service = generation_for(workspace.root)
+            return {"archive_path": archive_path}
 
     @app.put("/api/bible/{path:path}")
     def save_bible_entry(path: str, edit: EditBibleEntry, request: Request):

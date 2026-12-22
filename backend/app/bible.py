@@ -1,12 +1,14 @@
 """Structured editing for existing workspace Bible Markdown."""
 
 from hashlib import sha256
+from os.path import normcase, samestat
+from stat import S_ISREG
 from pathlib import PurePosixPath
 from typing import Literal
 from unicodedata import normalize
 from uuid import uuid4
 
-from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown
+from .metadata import Document, WorkspaceError, edit_markdown, new_markdown, parse_markdown, path_list
 from .workspace import Workspace, replace_file
 
 Category = Literal["character", "location", "relationship", "lore"]
@@ -56,6 +58,48 @@ def read_entry(workspace: Workspace, path: str) -> dict:
                   "start": part["start"], "end": part["end"], "authority": authority(workspace)}
     entry = describe_entry(path, document) | {"body": document.body, "sha256": document.sha256}
     return entry | {"source": source} if source is not None else entry
+
+
+def remove_entry(workspace: Workspace, path: str, expected_hash: str) -> str | None:
+    from .workspace_trash import direct_directory, redirected, trash_directory
+
+    if not path.startswith("bible/") or path not in workspace.document_paths():
+        raise WorkspaceError("Select an existing Story Bible entry.")
+    target = workspace.resolve(path)
+    original = target.lstat()
+    if not S_ISREG(original.st_mode) or redirected(original):
+        raise WorkspaceError("The Story Bible file was redirected or is not a regular file.")
+
+    identity = normcase(path)
+    for chapter in workspace.chapters.values():
+        if any(normcase(reference) == identity for reference in path_list(chapter, "context")):
+            raise WorkspaceError(f"Remove this entry from the saved context of '{chapter.metadata['title']}' first.")
+    if any(normcase(reference) == identity for reference in path_list(workspace.project, "shared_directives")):
+        raise WorkspaceError("Remove this entry from the shared directives first.")
+    relationships, linked_lore = workspace.character_connections
+    for reference, characters in relationships.items():
+        if normcase(reference) == identity:
+            raise WorkspaceError(f"Update the character relationships in {next(iter(characters))} first.")
+    for reference, entries in linked_lore.items():
+        if normcase(reference) == identity:
+            raise WorkspaceError(f"Update the dated lore in {entries[0].path} first.")
+
+    if sha256(target.read_bytes()).hexdigest() != expected_hash:
+        return None
+    trash = trash_directory(workspace.root, create=True)
+    archive_root = trash / ("entry-" + uuid4().hex)
+    archive_root.mkdir(mode=0o700)
+    archived = archive_root / path
+    archived.parent.mkdir(parents=True)
+    if direct_directory(archived.parent).st_dev != original.st_dev:
+        raise WorkspaceError("The Story Bible entry and Trash must be on the same filesystem.")
+    target = workspace.resolve(path)
+    current = target.lstat()
+    if (redirected(current) or not samestat(original, current) or original.st_size != current.st_size
+            or original.st_mtime_ns != current.st_mtime_ns):
+        return None
+    target.rename(archived)
+    return archived.relative_to(workspace.root).as_posix()
 
 
 def name_key(value: str) -> str:
