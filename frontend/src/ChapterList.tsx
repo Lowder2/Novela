@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import type { ChapterSummary, Project } from './api';
 import { TrashIcon } from './TrashIcon';
+import { AddIcon } from './SidebarActionIcons';
 
 export function chapterRemovalIssue(chapter: ChapterSummary, count: number) {
   if (chapter.status.trim().toLowerCase() === 'locked') return 'Unlock this chapter first';
@@ -43,10 +44,11 @@ export function ChapterList({ project, selected, disabled, removalDisabled, onSe
   }
 
   return <section className="chapter-list">
-    <div className="chapter-list-heading">
+    <div className="sidebar-section-heading">
       <h3>Chapters</h3>
-      <button type="button" disabled={disabled} onClick={() => onAdd(chapters.findIndex(item => item.id === selected) + 1)}>
-        + Add chapter
+      <button type="button" className="sidebar-action" aria-label="Add chapter" disabled={disabled}
+        onClick={() => onAdd(chapters.findIndex(item => item.id === selected) + 1)}>
+        <AddIcon /> Add
       </button>
     </div>
     <nav ref={list} aria-label="Chapters" className="chapter-scroll" onDragEnd={endDrag}
@@ -92,8 +94,8 @@ export function ChapterList({ project, selected, disabled, removalDisabled, onSe
           </button>
         </div>;
       })}
-      <button type="button" className="chapter-add-last" disabled={disabled} onClick={() => onAdd(chapters.length)}>
-        + Add chapter at end
+      <button type="button" className="chapter-add-last sidebar-action" disabled={disabled} onClick={() => onAdd(chapters.length)}>
+        <AddIcon /> Add at end
       </button>
     </nav>
   </section>;

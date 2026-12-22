@@ -394,9 +394,9 @@ The writing view provides a workspace picker, chapter insertion and ordering, lo
 
 The workspace layout groups the following controls.
 
-The sidebar chapter list scrolls independently. The Add chapter button above it inserts after the selected chapter, and the button at the bottom appends to the novel. Both open a dialog for the title and optional opening notes. Authors can move any chapter one position with its arrow buttons or drag its title to an insertion line. Both gestures submit the new order through the same validated project-order endpoint and keep the current manuscript open.
+The sidebar chapter list scrolls independently. The **Add** button beside **Chapters** inserts after the selected chapter, and **Add at end** appends to the novel. Both open a dialog for the title and optional opening notes. Authors can move any chapter one position with its arrow buttons or drag its title to an insertion line. Both gestures submit the new order through the same validated project-order endpoint and keep the current manuscript open.
 
-The left sidebar groups chapter navigation and manuscript import with the Story Bible. Advanced draft settings on the right provides access to existing workspace Markdown files and shared writing directives when available. The general-purpose New document shortcut has been removed from the writing view.
+The left sidebar groups chapter navigation and manuscript import with the Story Bible. The **Story Bible** heading places **Add** and **Import** above the search field and scrollable entry list. Advanced draft settings on the right provides access to existing workspace Markdown files and shared writing directives when available. The general-purpose New document shortcut has been removed from the writing view.
 
 ```text
 +------------------+----------------------------+-------------------+
