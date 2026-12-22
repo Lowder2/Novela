@@ -1,7 +1,6 @@
 """Versioned character profiles and the field-aware context renderer."""
 
 from hashlib import sha256
-import json
 import re
 from typing import Literal
 

@@ -1,12 +1,12 @@
 import type { BibleSummary, ChapterSummary } from './api';
 
-export type StateKind = 'outfit' | 'presentation' | 'condition' | 'relationship';
+type StateKind = 'outfit' | 'presentation' | 'condition' | 'relationship';
 type Source = { id: string; chapter_id: string; evidence?: string | null; source_body_sha256?: string | null };
-export type StateChange = Source & {
+type StateChange = Source & {
   kind: StateKind; phase: 'opening' | 'ending'; label: string;
   value?: string | null; outfit_id?: string | null; other_path?: string | null;
 };
-export type ReferenceNote = Source & { available_after?: string | null; category: typeof noteCategories[number]; value: string };
+type ReferenceNote = Source & { available_after?: string | null; category: typeof noteCategories[number]; value: string };
 export type CharacterHistory = { changes: StateChange[]; notes: ReferenceNote[] };
 type Incoming = StateChange & { character: string; path: string };
 type LinkedNote = BibleSummary & { body: string; source_chapter?: string | null };

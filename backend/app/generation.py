@@ -598,7 +598,7 @@ class DraftGeneration:
         _require_direct_path(result_path)
         with result_path.open(encoding="utf-8") as stream:
             result = json.load(stream)
-        if result.get("operation") in {"chapter_record", "editorial_review", "character_profile_analysis"}:
+        if result.get("operation", "draft") not in {"draft", "continue", "revise"}:
             raise FileNotFoundError("Draft run not found.")
         candidate = directory / "candidate.md"
         if candidate.exists() or candidate.is_symlink():
@@ -623,7 +623,7 @@ class DraftGeneration:
                 continue
             _require_direct_path(path)
             result = json.loads(path.read_text(encoding="utf-8"))
-            if result["chapter_id"] == chapter_id and result.get("operation") not in {"chapter_record", "editorial_review", "character_profile_analysis"}:
+            if result["chapter_id"] == chapter_id and result.get("operation", "draft") in {"draft", "continue", "revise"}:
                 results.append(result)
         return sorted(results, key=lambda result: result["started_at"], reverse=True)
 
@@ -667,15 +667,22 @@ class DraftGeneration:
                     or result.get("operation", "draft") != operation):
                 raise GenerationError("The draft run records do not agree.")
             workspace = Workspace(self._root)
+            chapter = workspace.chapters.get(chapter_id)
+            project_matches = workspace.project.sha256 == request["source_hashes"].get(workspace.project.path)
+            backup = directory / "previous.md"
+            if project_matches and chapter and chapter.sha256 == result.get("pending_manuscript_sha256"):
+                _require_direct_path(backup)
+                if not backup.is_file():
+                    raise GenerationError("The previous manuscript snapshot is missing.")
+                return self._finish_acceptance(directory, result, chapter.sha256)
             if request.get("editorial_revision"):
                 for path, expected in request["source_hashes"].items():
                     if workspace.read(path).sha256 != expected:
                         raise GenerationError("An editorial revision source changed. Preview a fresh replacement.")
-            if workspace.project.sha256 != request["source_hashes"].get(workspace.project.path):
+            if not project_matches:
                 raise GenerationError("Project metadata changed since the preview. Generate a fresh candidate.")
             if result.get("accepted_at"):
                 raise GenerationError("This candidate has already been accepted.")
-            chapter = workspace.chapters.get(chapter_id)
             if chapter is None:
                 raise GenerationError("The target chapter is no longer in this workspace.")
             if chapter.metadata["status"].strip().casefold() == "locked":
@@ -697,19 +704,28 @@ class DraftGeneration:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
             body = merge_candidate(chapter.body, candidate, request)
             updated = manuscript_bytes(original, chapter, body)
-            backup = directory / "previous.md"
+            updated_hash = sha256(updated).hexdigest()
             if backup.exists() or backup.is_symlink():
                 _require_direct_path(backup)
                 if backup.read_bytes() != original:
                     raise GenerationError("The previous manuscript snapshot does not match the draft base.")
             else:
                 replace_file(backup, original)
+            if updated != original:
+                # Record the intended bytes before replacing the manuscript so a retry can finish the receipt.
+                result["pending_manuscript_sha256"] = updated_hash
+                _write_result(directory, result)
             if workspace.resolve(chapter.path).read_bytes() != original:
                 raise GenerationError("The manuscript changed while preparing acceptance.")
             replace_file(target, updated)
-            result["accepted_at"] = _now()
-            _write_result(directory, result)
-            return {"run_id": run_id, "chapter_id": chapter_id, "sha256": sha256(updated).hexdigest()}
+            return self._finish_acceptance(directory, result, updated_hash)
+
+    @staticmethod
+    def _finish_acceptance(directory: Path, result: dict, manuscript_hash: str) -> dict:
+        result.pop("pending_manuscript_sha256", None)
+        result["accepted_at"] = _now()
+        _write_result(directory, result)
+        return {"run_id": result["run_id"], "chapter_id": result["chapter_id"], "sha256": manuscript_hash}
 
     def recover_interrupted(self) -> int:
         """Mark persisted running records incomplete when opening a workspace after restart."""

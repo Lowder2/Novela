@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { encodeFile } from './BibleImport';
 import { AnalysisRequest, AnalysisUsage, useProfileAnalysis, type AnalysisResult, type VisualImage } from './ProfileAnalysis';
@@ -37,6 +37,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, pro
   const [selected, setSelected] = useState<string[]>([]);
   const [fields, setFields] = useState<string[]>([]);
   const [files, setFiles] = useState<File[]>([]);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [label, setLabel] = useState('');
   const [model, setModel] = useState('');
   const [showAnalysis, setShowAnalysis] = useState(false);
@@ -81,8 +82,9 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, pro
           path, name: file.name, label: label.trim(), encoded: await encodeFile(file),
         }, workspaceId);
       } finally {
-        await refresh();
         setFiles([]);
+        if (fileInput.current) fileInput.current.value = '';
+        await refresh();
       }
       setLabel(''); invalidate(); setNotice('Local visual references saved.');
     });
@@ -93,7 +95,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, pro
     {analysis.issue && <p role="alert" className="notice">{analysis.issue}</p>}
     {notice && <p role="status" className="notice">{notice}</p>}
     <fieldset disabled={analysis.busy}>
-      <label>Reference images <input type="file" accept="image/png,image/jpeg" multiple onChange={event =>
+      <label>Reference images <input ref={fileInput} type="file" accept="image/png,image/jpeg" multiple onChange={event =>
         setFiles(Array.from(event.target.files ?? []))} /></label>
       <label>View label (optional) <input value={label} maxLength={120} placeholder="Front, side, costume"
         onChange={event => setLabel(event.target.value)} /></label>

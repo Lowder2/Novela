@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import Field
 
 from . import bible_import as archive
-from .bible import FOLDERS, check_title, describe_entry, entry_id, name_key
+from .bible import describe_entry, entry_id, name_key
 from .character_profiles import is_character, read_profile, reference_is_approved
 from .context import estimate_tokens
 from .editorial import catalog_models

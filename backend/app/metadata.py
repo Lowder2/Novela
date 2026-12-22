@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 from typing import Any
 
 import yaml
@@ -38,6 +37,16 @@ class Document:
     metadata: dict[str, Any]
     body: str
     sha256: str
+
+
+class FrontMatterDumper(yaml.SafeDumper):
+    def represent_str(self, value):
+        # YAML folds an unescaped next-line character into a space in quoted scalars.
+        style = '"' if "\x85" in value else None
+        return self.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+FrontMatterDumper.add_representer(str, FrontMatterDumper.represent_str)
 
 
 def parse_markdown(text: str, path: str = "<markdown>") -> Document:
@@ -81,7 +90,7 @@ def manuscript_bytes(original: bytes, document: Document, body: str, context: li
 
 
 def new_markdown(metadata: dict, body: str = "") -> bytes:
-    front = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
+    front = yaml.dump(metadata, Dumper=FrontMatterDumper, allow_unicode=True, sort_keys=False)
     return ("---\n" + front + "---\n" + body).encode("utf-8")
 
 
@@ -96,23 +105,23 @@ def edit_markdown(original: bytes, document: Document, body: str, changes: dict)
         for field, value in changes.items():
             mapping = yaml.compose(metadata, Loader=FrontMatterLoader)
             if mapping.flow_style:
-                metadata = yaml.safe_dump(document.metadata | changes, allow_unicode=True, sort_keys=False)
+                metadata = yaml.dump(document.metadata | changes, Dumper=FrontMatterDumper,
+                                     allow_unicode=True, sort_keys=False)
                 metadata = metadata.replace("\n", line_break)
                 break
             pair = next(((key, node) for key, node in mapping.value if key.value == field), None)
             if pair is None:
-                addition = yaml.safe_dump({field: value}, allow_unicode=True)
+                addition = yaml.dump({field: value}, Dumper=FrontMatterDumper, allow_unicode=True)
                 metadata += addition.replace("\n", line_break)
                 continue
             key, node = pair
             start = node.start_mark
             # The end mark for a block sequence can include comments before the next field.
             end = node.value[-1].end_mark if isinstance(node, yaml.SequenceNode) and not node.flow_style else node.end_mark
-            replacement = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=float("inf"))
+            replacement = yaml.dump(value, Dumper=FrontMatterDumper, default_flow_style=True, allow_unicode=True,
+                                    default_style='"' if isinstance(value, str) else None, width=float("inf"))
             # PyYAML terminates a standalone plain scalar with a document end marker.
             replacement = replacement.removesuffix("\n...\n").rstrip("\n")
-            if isinstance(value, str):
-                replacement = json.dumps(value, ensure_ascii=False)
             if start.index == end.index:
                 # An omitted YAML value starts immediately after the colon.
                 replacement = " " + replacement
