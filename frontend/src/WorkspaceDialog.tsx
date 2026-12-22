@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage, type CompletionSettings } from './api';
+import { currentTheme, type Theme } from './theme';
 
 type LocalSettings = CompletionSettings & {
   workspace_home: string;
@@ -46,8 +47,9 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
   busy: boolean;
   error: string;
   onClose: () => void;
-  onSave: (values: SettingsUpdate) => void;
+  onSave: (theme: Theme, values?: SettingsUpdate) => void;
 }) {
+  const [theme, setTheme] = useState(currentTheme);
   const [settings, setSettings] = useState<LocalSettings | null>(null);
   const [loadError, setLoadError] = useState('');
   const [folder, setFolder] = useState('');
@@ -84,9 +86,19 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
         };
         if (removeKey) update.venice_api_key = '';
         else if (key.trim()) update.venice_api_key = key.trim();
-        onSave(update);
+        const serverSettingsChanged = update.workspace_home !== settings.workspace_home ||
+          limitsEnabled !== settings.completion_limits_enabled ||
+          update.default_completion_tokens !== settings.default_completion_tokens ||
+          update.venice_api_key !== undefined;
+        onSave(theme, serverSettingsChanged ? update : undefined);
       }}>
         {settings && <>
+          <label htmlFor="novela-theme">Appearance</label>
+          <select id="novela-theme" value={theme} disabled={busy}
+            onChange={event => setTheme(event.target.value === 'dark' ? 'dark' : 'light')}>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
           <label htmlFor="workspace-home">Workspace folder</label>
           <input id="workspace-home" value={folder} required maxLength={4096} spellCheck={false}
             disabled={busy} onChange={event => setFolder(event.target.value)} />
@@ -114,7 +126,7 @@ export function WorkspaceSettings({ busy, error, onClose, onSave }: {
               value={defaultCeiling} onChange={event => setDefaultCeiling(event.target.value)} />
             <p className="hint">Used when a workflow has no override. Novela checks the selected model's capacity at preview and approval.</p>
           </> : <p className="hint">Provider-managed completion budget. Your saved ceiling is kept for when you enable limits again.</p>}
-          <p className="hint">Settings are saved to the local .env file.</p>
+          <p className="hint">Appearance is saved in this browser. Other settings are saved to the local .env file.</p>
         </>}
         {error && <p role="alert">{error}</p>}
         <div className="actions">

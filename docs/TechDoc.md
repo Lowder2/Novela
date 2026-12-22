@@ -423,6 +423,8 @@ Novela moves the entire folder to `.novela-trash/<workspace-id>` under the same 
 
 Settings saves `NOVELA_WORKSPACE_HOME` and `VENICE_API_KEY` to the ignored root .env file and applies changes immediately. It keeps unrelated entries and exposes only the credential's configured status. The default workspace folder is created on first novel creation. Switching the home directory refreshes workspace discovery.
 
+The **Appearance** setting in **Novela settings** switches the whole interface between Light and Dark. Light is the default. **Save settings** applies the selected appearance and remembers it in the current browser across workspaces and reloads. An appearance-only save requires no server settings write.
+
 The draft panel attempts to load the model catalog after a manual workspace selection. Startup restoration and settings saves stay local. The author can refresh the catalog on demand and type an exact model ID. **Target words** supplies the advisory prose length independently of request limits.
 
 **Enable completion token limits** defaults to off. Settings saves the toggle as `NOVELA_COMPLETION_LIMITS_ENABLED` and the saved global default as `NOVELA_DEFAULT_COMPLETION_TOKENS` in the ignored root .env file. The initial ceiling when enabled is 2,048 tokens. With limits enabled, explicit workflow overrides take precedence over the global default. Editorial passes inherit the shared review ceiling when set and can override it individually. Changing the global policy or ceiling invalidates pending approvals for drafts, summaries, editorial reviews and Story Bible analysis.
