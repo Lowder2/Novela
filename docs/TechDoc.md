@@ -372,7 +372,7 @@ Reordering requires the active workspace ID, a current project hash, an idle wor
 
 Clicking the manuscript opens its Markdown editor in place. Clicking the chapter title makes the heading editable. Saves use the existing manuscript version check. Canon status and saved context are grouped in Chapter details below the prose editor.
 
-The chapter toolbar puts view navigation and manuscript actions under the title. Candidate opens saved runs, and Compare appears once a manuscript and candidate are loaded. Manuscript shows **Review chapter** beside **More chapter actions**, which contains **Finish chapter**, **Copy manuscript**, lock or unlock, and **Delete chapter…**.
+The chapter toolbar puts view navigation and manuscript actions under the title. Candidate opens saved runs, and Compare appears once a manuscript and candidate are loaded. Manuscript shows **Finish chapter** beside **More chapter actions**, which contains **Review chapter**, **Copy manuscript**, lock or unlock, and **Delete chapter…**.
 
 The trash icon beside a chapter and the **Delete chapter** action both open a confirmation dialog before removal through POST /api/chapters/{id}/remove. Removal requires an idle workspace, current project and manuscript hashes, an unlocked chapter and at least one remaining chapter. Saved context, timeline, continuity and profile references must be resolved first. One atomic project edit removes the ID from reading order and review flags and flags the affected successor for review. The chapter folder and runs remain on disk for manual recovery. Pending approvals expire. When the open chapter is removed, the editor selects the following chapter or the preceding one at the end.
 
@@ -394,9 +394,9 @@ The writing view provides a workspace picker, chapter insertion and ordering, lo
 
 The workspace layout groups the following controls.
 
-The sidebar chapter list scrolls independently. The Add chapter button above it inserts after the selected chapter, and the button at the bottom appends to the novel. Both open a dialog for the title and optional opening notes. Authors can move any chapter one position with its arrow buttons or drag its title to an insertion line. Both gestures submit the new order through the same validated project-order endpoint and keep the current manuscript open.
+The sidebar chapter list scrolls independently. The **Add** button beside **Chapters** inserts after the selected chapter, and **Add at end** appends to the novel. Both open a dialog for the title and optional opening notes. Authors can move any chapter one position with its arrow buttons or drag its title to an insertion line. Both gestures submit the new order through the same validated project-order endpoint and keep the current manuscript open.
 
-The left sidebar groups chapter navigation and manuscript import with the Story Bible. Advanced draft settings on the right provides access to existing workspace Markdown files and shared writing directives when available. The general-purpose New document shortcut has been removed from the writing view.
+The left sidebar groups chapter navigation and manuscript import with the Story Bible. The **Story Bible** heading places **Add** and **Import** above the search field and scrollable entry list. Advanced draft settings on the right provides access to existing workspace Markdown files and shared writing directives when available. The general-purpose New document shortcut has been removed from the writing view.
 
 ```text
 +------------------+----------------------------+-------------------+

@@ -19,6 +19,7 @@ import { saveTheme, type Theme } from './theme';
 import { WorkspaceManagement, WorkspaceSwitcher } from './WorkspaceManagement';
 import { ActionPopover } from './ActionPopover';
 import { TrashIcon } from './TrashIcon';
+import { AddIcon, ImportIcon } from './SidebarActionIcons';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Model, type Preview,
@@ -382,6 +383,7 @@ export default function App() {
   const [reviewMode, setReviewMode] = useState(false);
   const [reviewEditing, setReviewEditing] = useState(false);
   const reviewOrigin = useRef<{ position: number; focus: HTMLElement | null } | null>(null);
+  const chapterToolbarActions = useRef<HTMLDivElement>(null);
   const [reviewSource, setReviewSource] = useState<string | null>(null);
   const [manualFinding, setManualFinding] = useState<ManualFinding | null>(null);
   const [continuityChoices, setContinuityChoices] = useState<ContinuityChoice[]>([]);
@@ -443,7 +445,9 @@ export default function App() {
     const { position, focus } = reviewOrigin.current;
     reviewOrigin.current = null;
     window.scrollTo(0, position);
-    focus?.focus({ preventScroll: true });
+    const returnTarget = focus?.isConnected ? focus
+      : chapterToolbarActions.current?.querySelector<HTMLButtonElement>('.chapter-actions-toggle');
+    returnTarget?.focus({ preventScroll: true });
   }, [reviewMode]);
 
   async function perform(label: string, action: () => Promise<void>) {
@@ -1776,18 +1780,27 @@ export default function App() {
               onAdd={position => { setError(''); setAddPosition(position); }} onMove={moveChapter} onRemove={confirmChapterRemoval} />
             <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
             <section className="story-bible" aria-labelledby="story-bible-title">
-              <h3 id="story-bible-title">Story Bible</h3>
-              <button type="button" disabled={!!busy || entryBeingEdited || showBibleImport} onClick={() => startBibleEntry()}>New entry</button>
-              <button type="button" disabled={!!busy || entryBeingEdited || showBibleImport}
-                onClick={() => {
-                  if (reviewMode) closeReview(false);
-                  setShowBibleImport(true);
-                }}>Import Story Bible</button>
+              <div className="sidebar-section-heading">
+                <h3 id="story-bible-title">Story Bible</h3>
+                <div className="sidebar-section-actions">
+                  <button type="button" className="sidebar-action" aria-label="Add Story Bible entry"
+                    disabled={!!busy || entryBeingEdited || showBibleImport} onClick={() => startBibleEntry()}>
+                    <AddIcon /> Add
+                  </button>
+                  <button type="button" className="sidebar-action" aria-label="Import Story Bible"
+                    disabled={!!busy || entryBeingEdited || showBibleImport} onClick={() => {
+                      if (reviewMode) closeReview(false);
+                      setShowBibleImport(true);
+                    }}>
+                    <ImportIcon /> Import
+                  </button>
+                </div>
+              </div>
               {bibleEntries.length > 0 && <>
                 <label htmlFor="bible-search">Search title or alias</label>
                 <input id="bible-search" type="search" value={bibleSearch}
                   onChange={event => setBibleSearch(event.target.value)} />
-                <nav aria-label="Story Bible entries">
+                <nav className="bible-scroll" aria-label="Story Bible entries">
                   {visibleBibleEntries.map(entry => (
                     <div key={entry.path} className="bible-row">
                       <button type="button" className="bible-link" disabled={!!busy || entryBeingEdited}
@@ -1931,13 +1944,14 @@ export default function App() {
                 ))}
               </nav>
               {view === 'Manuscript' && chapter && (
-                <div className="chapter-toolbar-actions">
-                  <button className="primary" type="button" disabled={!!busy || !chapter.word_count}
-                    onClick={() => {
-                      if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
-                    }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
+                <div className="chapter-toolbar-actions" ref={chapterToolbarActions}>
+                  <button className="primary" type="button" disabled={!!busy || !!editor}
+                    onClick={openChapterRecord}>Finish chapter</button>
                   <ChapterActions key={JSON.stringify([project.workspace_id, chapterId])}>
-                    <button type="button" disabled={!!busy || !!editor} onClick={openChapterRecord}>Finish chapter</button>
+                    <button type="button" disabled={!!busy || !chapter.word_count}
+                      onClick={() => {
+                        if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
+                      }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
                     <button type="button" disabled={!manuscriptToCopy}
                       onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}>Copy manuscript</button>
                     <button type="button" disabled={!!busy || !!editor} onClick={toggleLock}>{lockAction}</button>

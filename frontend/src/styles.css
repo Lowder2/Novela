@@ -229,15 +229,17 @@ textarea { display: block; resize: vertical; }
 .chapters button small { color: var(--ink-muted); }
 .chapters button[aria-current='true'] { background: var(--active-chapter); border-color: var(--active-border); color: var(--active-ink); }
 .chapter-list { margin-bottom: 0.6rem; }
-.chapter-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.45rem; }
-.chapter-list-heading h3 { margin: 0; }
-.chapter-list-heading button { border-color: var(--line); background: var(--paper); padding: 0.35rem 0.55rem; }
-.chapters .chapter-scroll { display: block; max-height: min(48vh, 28rem); overflow-y: auto; padding: 4px; border-block: 1px solid var(--line); }
+.sidebar-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.45rem; }
+.sidebar-section-heading h3 { margin: 0; }
+.sidebar-section-actions { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.chapters .sidebar-action { display: inline-flex; align-items: center; gap: 0.35rem; }
+.sidebar-action svg { flex: none; width: 0.95em; height: 0.95em; }
+.sidebar-section-heading .sidebar-action { border-color: var(--line); background: var(--paper); padding: 0.35rem 0.55rem; }
+.chapters .chapter-scroll, .chapters .bible-scroll { display: block; max-height: min(48vh, 28rem); overflow-y: auto; padding: 4px; border-block: 1px solid var(--line); }
 .chapter-row, .bible-row { display: flex; align-items: center; gap: 0.2rem; min-width: 0; }
 .chapter-row { position: relative; }
-.chapter-row + .chapter-row { margin-top: 0.2rem; }
-.chapter-link, .bible-link { flex: 1; min-width: 0; }
-.chapter-link { padding: 0.4rem; }
+.chapter-row + .chapter-row, .bible-row + .bible-row { margin-top: 0.2rem; }
+.chapter-link, .bible-link { flex: 1; min-width: 0; padding: 0.4rem; }
 .chapter-link[draggable='true']:enabled { cursor: grab; }
 .chapter-arrows { display: flex; }
 .chapter-arrows button { width: 1.8rem; min-height: 2rem; padding: 0; text-align: center; }
@@ -442,10 +444,9 @@ dd { margin: 0; font-weight: 600; }
 }
 
 
-.story-bible { margin-block: 1rem; padding-block: 0.75rem; border-block: 1px solid var(--line); }
-.story-bible h3 { margin-bottom: 0.35rem; }
+.story-bible { margin-block: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--line); }
 .story-bible label { margin-block: 0.45rem 0.2rem; }
-.story-bible nav { margin-top: 0.3rem; padding-inline: 4px; }
+.story-bible nav { margin-top: 0.45rem; }
 .story-bible nav small, .bible-status { text-transform: capitalize; }
 
 
@@ -773,7 +774,7 @@ details[open] > .review-setting-row::after { transform: rotate(90deg); }
 @media (max-width: 580px) {
   .review-workspace { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
   .review-workspace > .chapters { grid-row: 1; max-height: 17dvh; padding-block: 0.55rem; }
-  .review-workspace .chapter-scroll { max-height: none; }
+  .review-workspace .chapter-scroll, .review-workspace .bible-scroll { max-height: none; }
   .review-sidebar { grid-column: 1; }
   .review-chapter-heading { padding-top: 0.55rem; }
   .review-chapter-heading h1 { font-size: clamp(1.25rem, 5vw, 1.65rem); }
