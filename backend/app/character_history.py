@@ -26,12 +26,15 @@ class HistoryRecord(BaseModel):
     evidence: str | None = Field(default=None, max_length=600)
     source_body_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     import_evidence: dict | None = None
+    image_evidence: dict | None = None
 
     @model_serializer(mode="wrap")
     def omit_unset_import_evidence(self, serialize):
         data = serialize(self)
         if data.get("import_evidence") is None:
             data.pop("import_evidence", None)
+        if data.get("image_evidence") is None:
+            data.pop("image_evidence", None)
         return data
 
 

@@ -26,8 +26,8 @@ from .bible import (
     update_entry,
 )
 from . import bible_import, bible_migration, migration_review, workspace_trash
-from .character_analysis import AdoptObservations, TextAnalysis, VisualAnalysis, VisualReview
-from .character_images import MAX_IMAGE_BYTES, attach_image, image_bytes, list_images, remove_image
+from .character_analysis import ApplyObservations, TextAnalysis, VisualAnalysis
+from .character_images import MAX_ATTACHMENTS, MAX_ENCODED_IMAGE, attach_image, image_bytes, list_images, remove_image
 from .providers import vision_image_limit
 from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, save_profile
 from .chapter_records import (
@@ -210,7 +210,7 @@ class AttachCharacterImage(BaseModel):
     path: str
     name: str = Field(min_length=1, max_length=240)
     label: str = Field(default="", max_length=120)
-    encoded: str = Field(min_length=1, max_length=MAX_IMAGE_BYTES * 2)
+    encoded: str = Field(min_length=1, max_length=MAX_ENCODED_IMAGE, repr=False)
 
 
 class RemoveCharacterImage(BaseModel):
@@ -1111,23 +1111,25 @@ def create_app(
             require_idle()
             return service.character_analysis.prepare_visual(options)
 
-    @app.post("/api/character-analysis/visual/review/{run_id}")
-    def review_visual_analysis(run_id: str, options: VisualReview, request: Request):
+    @app.get("/api/character-analysis/visual/preview/{approval_id}/images/{index}")
+    def preview_visual_image(approval_id: str, index: int, request: Request, workspace_id: str):
         with guard:
             _, service = require_active(request)
-            writable_workspace(request)
+            if workspace_id != active_id:
+                raise HTTPException(409, "The active workspace changed.")
             try:
-                return service.character_analysis.review_visual(run_id, options)
+                mime, data = service.character_analysis.preview_visual_image(approval_id, index)
             except FileNotFoundError:
-                raise HTTPException(404, "Visual analysis not found.") from None
+                raise HTTPException(404, "Image preview expired.") from None
+            return Response(data, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
 
-    @app.post("/api/character-analysis/visual/adopt/{run_id}")
-    def adopt_visual_analysis(run_id: str, options: AdoptObservations, request: Request):
+    @app.post("/api/character-analysis/visual/apply/{run_id}")
+    def apply_visual_analysis(run_id: str, options: ApplyObservations, request: Request):
         with guard:
             _, service = require_active(request)
             writable_workspace(request)
             try:
-                return service.character_analysis.adopt_visual(run_id, options)
+                return service.character_analysis.apply_visual(run_id, options)
             except FileNotFoundError:
                 raise HTTPException(404, "Visual analysis not found.") from None
 
@@ -1379,7 +1381,7 @@ def create_app(
             require_idle()
             return {"models": [
                 {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline,
-                 **({"vision_image_limit": vision_image_limit(model)} if vision_image_limit(model) else {})}
+                 **({"vision_image_limit": min(vision_image_limit(model), MAX_ATTACHMENTS)} if vision_image_limit(model) else {})}
                 for model in service.refresh_models()
             ]}
 

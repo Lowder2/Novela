@@ -3,17 +3,19 @@ import { api, errorMessage, streamApproval, type Chapter, type ChapterSummary, t
 import { completionBudgetLabel, previewCostLabel } from './CompletionBudget';
 
 export type VisualImage = { id: string; name: string; label: string; mime: string; width: number; height: number;
-  bytes: number; sha256: string; embedded_metadata: boolean };
+  bytes: number; sha256: string; embedded_metadata: boolean; relative_path?: string;
+  sent_sha256?: string; sent_width?: number; sent_height?: number; sent_bytes?: number };
 
 export type AnalysisPreview = { approval_id: string; provider_url: string; model: string; structured?: boolean;
   warning?: string; warnings?: string[]; response_label?: string; images?: VisualImage[];
   request_preview: object; max_completion_tokens: number | null; estimated_cost_usd: number | null;
-  max_cost_usd: number | null; estimated_input_tokens: number };
+  max_cost_usd: number | null; estimated_input_tokens: number; estimated_text_tokens?: number; estimated_image_tokens?: number };
 export type AnalysisResult<T> = { run_id: string; status: string; started_at?: string; proposals: T[]; estimated_cost_usd: number | null;
-  usage?: Record<string, number | null>; error?: { message: string } | null };
+  usage?: Record<string, number | null>; error?: { message: string } | null; format_version?: number; discarded?: number };
 
-export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey: string) {
-  const [models, setModels] = useState<Model[]>([]);
+export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey: string, catalog?: Model[] | null) {
+  const [refreshed, setModels] = useState<Model[]>();
+  const models = refreshed ?? catalog ?? [];
   const [prepared, setPrepared] = useState<{ value: AnalysisPreview; settingsKey: string }>();
   const [result, setResult] = useState<AnalysisResult<T>>();
   const [issue, setIssue] = useState('');
@@ -37,10 +39,10 @@ export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey
       setModels((await api<{ models: Model[] }>('/models/refresh', {}, workspaceId)).models);
     });
   }
-  async function prepare(path: string, options: object) {
+  async function prepare(path: string, options: object | (() => Promise<object>)) {
     await act(async () => {
       setPreview(undefined); setResult(undefined);
-      setPreview(await api<AnalysisPreview>(path, options, workspaceId));
+      setPreview(await api<AnalysisPreview>(path, typeof options === 'function' ? await options() : options, workspaceId));
     });
   }
   async function approve() {
@@ -66,18 +68,21 @@ export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey
   return { models, preview, result, issue, busy, runId, loadModels, prepare, approve, cancel, setPreview, setIssue, act };
 }
 
-export function AnalysisRequest({ value, sendLabel, onSend, onDiscard }: {
-  value: AnalysisPreview; sendLabel: string; onSend: () => void; onDiscard: () => void;
+export function AnalysisRequest({ value, sendLabel, onSend, onDiscard, sendDisabled }: {
+  value: AnalysisPreview; sendLabel: string; onSend: () => void; onDiscard: () => void; sendDisabled?: boolean;
 }) {
   return <div className="notice">
     <p>{value.provider_url} · {value.model} · {value.response_label ?? (value.structured ? 'JSON schema' : 'JSON instructions')}</p>
-    <p>Text estimate {value.estimated_input_tokens.toLocaleString()} tokens · {completionBudgetLabel(value.max_completion_tokens)}</p>
+    <p>Text estimate {(value.estimated_text_tokens ?? value.estimated_input_tokens).toLocaleString()} tokens
+      {value.estimated_image_tokens != null && <> · Image estimate {value.estimated_image_tokens.toLocaleString()} tokens
+        · {value.estimated_input_tokens.toLocaleString()} estimated input tokens total</>}
+      {' · '}{completionBudgetLabel(value.max_completion_tokens)}</p>
     <p className="hint">{previewCostLabel(value.max_completion_tokens, value.estimated_cost_usd, value.max_cost_usd)}</p>
     {value.warnings?.map(warning => <p className="hint" key={warning}>{warning}</p>)}
     <details className="optional" open><summary>Outgoing request</summary>
       <pre className="bible-source-text">{JSON.stringify(value.request_preview, null, 2)}</pre>
     </details>
-    <div className="actions"><button className="primary" onClick={onSend}>{sendLabel}</button>
+    <div className="actions"><button className="primary" disabled={sendDisabled} onClick={onSend}>{sendLabel}</button>
       <button onClick={onDiscard}>Discard preview</button></div>
   </div>;
 }
@@ -88,6 +93,7 @@ type TextProfileProposal = { field: string; value: string; evidence: string; sco
 export function AnalysisUsage({ result }: { result: AnalysisResult<unknown> }) {
   return <>
     {result.usage?.prompt_tokens != null && <> · {result.usage.prompt_tokens.toLocaleString()} reported input tokens</>}
+    {result.usage?.image_tokens != null && <> ({result.usage.image_tokens.toLocaleString()} reported image tokens)</>}
     {result.usage?.completion_tokens != null && <> · {result.usage.completion_tokens.toLocaleString()} output tokens</>}
     {result.usage?.reasoning_tokens != null && <> ({result.usage.reasoning_tokens.toLocaleString()} reasoning)</>}
     {result.estimated_cost_usd != null && <> · Estimated USD {result.estimated_cost_usd.toFixed(8)}</>}

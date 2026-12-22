@@ -19,6 +19,7 @@ from .character_history import (
     resolve_state, state_key, validate_history,
 )
 from .character_profiles import (
+    profile_field_key as _profile_key,
     Outfit, PERSONALITY_GROUPS, PROFILE_GROUPS, Profile, ProfileField, ProfileSection, profile_values_at,
     read_profile, review_digest,
 )
@@ -116,7 +117,6 @@ CharacterDestination = Literal[
 PROFILE_DESTINATIONS = {"profile", "discrepancy"}
 STATE_DESTINATIONS = {"outfit", "presentation", "condition", "relationship"}
 PROFILE_KEYS = {name_key(label): (group, label) for group, labels in PROFILE_GROUPS.items() for label in labels}
-PROFILE_ALIASES = {"eyes": "eye color", "eye colour": "eye color", "hair colour": "hair color"}
 OUTFIT_LABELS = {"clothing", "clothes", "current outfit", "outfit", "wardrobe"}
 RELATIONSHIP_LABELS = {"trust", "friendship", "loyalty", "romance", "rivalry", "hostility", "family", "professional"}
 AttributeName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -700,11 +700,6 @@ def _render_summary(analysis: ChapterAnalysis) -> str:
 
 def _same(first: str | None, second: str) -> bool:
     return first is not None and name_key(first) == name_key(second)
-
-
-def _profile_key(label: str) -> str:
-    key = name_key(re.sub(r"[_\-‐‑]+", " ", label))
-    return PROFILE_ALIASES.get(key, key)
 
 
 def _profile_section(group: str) -> ProfileSection:

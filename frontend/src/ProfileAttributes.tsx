@@ -40,7 +40,7 @@ function AttributeSettings({ attribute, onChange, proposal, chapters }: {
 }
 
 export function ProfileAttributes({ title, attributes, allAttributes, suggestions, historicalFields,
-  requestedField, renderMarkdown, onAdd, onUpdate, onRemove, onMove, renderProposal, availabilityChapters }: {
+  requestedField, renderMarkdown, onAdd, onUpdate, onRemove, onMove, renderProposal, availabilityChapters, headingAction }: {
   title: 'Appearance' | 'Personality';
   attributes: Attribute[];
   allAttributes: Attribute[];
@@ -54,6 +54,7 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
   onMove?: (id: string, neighborId: string) => void;
   renderProposal?: (attribute: Attribute) => ReactNode;
   availabilityChapters?: AvailabilityChapter[];
+  headingAction?: ReactNode;
 }) {
   const newAttribute: AttributeInput = { label: '', value: '', group: title, visibility: 'eligible' };
   const [editing, setEditing] = useState(false);
@@ -79,10 +80,13 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
   return <section className="profile-attributes" aria-label={title + ' attributes'}>
     <div className="profile-attributes-heading">
       <h3>{title}</h3>
-      <button type="button" onClick={() => {
-        setEditing(!editing);
-        setOpenField(undefined);
-      }}>{editing ? 'Done' : 'Edit ' + title.toLowerCase()}</button>
+      <div className="actions">
+        {headingAction}
+        <button type="button" onClick={() => {
+          setEditing(!editing);
+          setOpenField(undefined);
+        }}>{editing ? 'Done' : 'Edit ' + title.toLowerCase()}</button>
+      </div>
     </div>
     {displayed.length > 0 && <dl className="profile-attribute-list">
       {displayed.map((field, index) => {
