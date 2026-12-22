@@ -1,7 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   api, errorMessage, put, type BibleEntry, type BibleSummary, type ChapterSummary, type LibraryEntry,
-  type LoreFact, type ProfileChoice, type ProfileSection,
+  type LoreFact, type Model, type ProfileChoice, type ProfileSection,
 } from './api';
 import { CharacterHistoryEditor, type CharacterHistory, type HistoryDetails } from './CharacterHistory';
 import { ProfileProposal } from './ChapterRecord';
@@ -51,10 +51,11 @@ export function ProfileContextChoices({ file, choice, onChange }: {
 const emptyHistory: CharacterHistory = { changes: [], notes: [] };
 
 export function CharacterProfile({ entry, workspaceId, completionSettingsKey, chapters, chapterId, renderMarkdown,
-  onOpenEntry, onSave, onEditingChange }: {
+  onOpenEntry, onSave, onEditingChange, models, preferredModel }: {
   entry: BibleEntry; workspaceId: string; completionSettingsKey: string; chapters: ChapterSummary[];
   chapterId: string; renderMarkdown: (text: string) => ReactNode; onOpenEntry: (entry: BibleSummary) => void; onSave: () => Promise<void>;
   onEditingChange: (editing: boolean) => void;
+  models: Model[] | null; preferredModel: string;
 }) {
   const [details, setDetails] = useState<ProfileDetails>();
   const [profile, setProfile] = useState<Profile>(empty);
@@ -68,6 +69,9 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
   const [notice, setNotice] = useState('');
   const [stagedFacts, setStagedFacts] = useState<number[]>([]);
   const [requestedField, setRequestedField] = useState<{ id: string }>();
+  const [visualOpened, setVisualOpened] = useState(false);
+  const [visualVisible, setVisualVisible] = useState(false);
+  const visualPanel = useRef<HTMLDivElement>(null);
   const profileDirty = details && (JSON.stringify(details.profile ?? empty) !== JSON.stringify(profile) ||
     details.writing_reference !== reference);
   const historyDirty = !!details && JSON.stringify(details.history) !== JSON.stringify(history);
@@ -82,6 +86,9 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
     onEditingChange(!!dirty || approve || busy);
     return () => onEditingChange(false);
   }, [dirty, approve, busy, onEditingChange]);
+  useEffect(() => {
+    if (visualVisible) visualPanel.current?.querySelector('h3')?.focus();
+  }, [visualVisible]);
 
   function receive(result: ProfileDetails) {
     setDetails(previous => ({ ...result, suggestions: result.suggestions ?? previous?.suggestions }));
@@ -202,12 +209,23 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
           allAttributes={profile.fields} suggestions={suggestions} renderMarkdown={renderMarkdown}
           availabilityChapters={chapters.filter(chapter => chapter.canon_status === 'canonical')}
           requestedField={requestedField}
+          headingAction={profileView === 'Appearance' && <button type="button" aria-expanded={visualVisible}
+            aria-controls={visualOpened ? 'character-visual-analysis' : undefined} onClick={() => {
+              setVisualOpened(true);
+              setVisualVisible(visible => !visible);
+            }}>Analyze image</button>}
           historicalFields={new Set(profile.changes.map(change => change.field_id))}
           onAdd={attribute => {
             setProfile(previous => ({ ...previous, fields: [...previous.fields, { ...attribute, id: id(), section }] }));
             setApprove(false);
           }}
           onUpdate={update} onRemove={removeAttribute} onMove={moveAttribute} />}
+      {visualOpened && <div ref={visualPanel} id="character-visual-analysis"
+        hidden={tab !== 'Profile' || profileView !== 'Appearance' || !visualVisible}>
+        <VisualReferences path={entry.path} workspaceId={workspaceId} completionSettingsKey={completionSettingsKey}
+          models={models} preferredModel={preferredModel} chapters={chapters} chapterId={chapterId}
+          canApply={!dirty && !approve && !busy} onApply={async result => { receive(result); await onSave(); }} />
+      </div>}
       {tab === 'Chapter state' && <details className="optional">
         <summary>Outfit variants</summary>
         {profile.outfits.map((item, index) => {
@@ -295,7 +313,5 @@ export function CharacterProfile({ entry, workspaceId, completionSettingsKey, ch
       <div className="actions"><button className="primary" disabled={invalidAttribute || (!dirty && !approve)} onClick={() => void save()}>
         {!details.profile && (profileDirty || approve) ? 'Convert and save profile' : 'Save character'}</button></div>
     </fieldset>
-    {tab === 'Profile' && profileView === 'Original' && <VisualReferences path={entry.path} workspaceId={workspaceId} completionSettingsKey={completionSettingsKey} profile={details.profile}
-      canAdopt={!!details.profile && !dirty && !busy} onAdopt={async result => { receive(result); await onSave(); }} />}
   </section>;
 }

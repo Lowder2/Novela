@@ -1856,7 +1856,7 @@ export default function App() {
                 {(bibleEntry.category !== 'character' || bibleEntry.body.trim()) &&
                   <MarkdownProse text={bibleEntry.body} empty="This entry has no content." />}
                 {bibleEntry.category === 'character' && <CharacterProfile key={bibleEntry.path} entry={bibleEntry}
-                  completionSettingsKey={completionSettingsKey}
+                  completionSettingsKey={completionSettingsKey} models={models} preferredModel={options.model}
                   onEditingChange={setEditingProfile}
                   workspaceId={project.workspace_id} chapters={project.chapters} chapterId={chapterId}
                   renderMarkdown={text => <MarkdownProse text={text} empty="" />} onOpenEntry={openBible} onSave={async () => {

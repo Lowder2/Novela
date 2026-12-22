@@ -534,9 +534,37 @@ dd { margin: 0; font-weight: 600; }
   object-fit: contain;
 }
 
-.visual-digest {
+.visual-reference figcaption {
+  margin-top: 0.45rem;
   overflow-wrap: anywhere;
 }
+
+.visual-reference figcaption small { display: block; }
+.appearance-digests code { overflow-wrap: anywhere; }
+.appearance-analysis .image-drop {
+  display: grid;
+  justify-items: center;
+  gap: 0.4rem;
+  padding: 1rem;
+  margin: 0.6rem 0;
+  border: 1px dashed var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+  text-align: center;
+}
+.appearance-analysis .image-drop:focus-within,
+.appearance-analysis .image-drop[data-dragging='true'] { border-color: var(--green); background: var(--selected); }
+.appearance-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 0 0.75rem;
+}
+.appearance-observation {
+  border-block-start: 1px solid var(--line);
+  padding-block: 0.75rem;
+}
+.appearance-observation h5 { margin: 0; }
+.appearance-observation p { margin: 0.3rem 0; overflow-wrap: anywhere; }
 
 .bible-editor h1 { margin-bottom: 0.85rem; }
 

@@ -1,210 +1,316 @@
-import { useEffect, useRef, useState } from 'react';
-import { api } from './api';
+import { useEffect, useId, useRef, useState } from 'react';
+import { api, type ChapterSummary, type Model } from './api';
 import { encodeFile } from './BibleImport';
 import { AnalysisRequest, AnalysisUsage, useProfileAnalysis, type AnalysisResult, type VisualImage } from './ProfileAnalysis';
-import type { Profile, ProfileDetails } from './CharacterProfile';
+import type { ProfileDetails } from './CharacterProfile';
 
-type Action = 'keep' | 'proposed' | 'variant' | 'edit' | 'dismiss';
 type Observation = {
-  field: string; value: string; evidence: string; image_id: string; image_label: string; image_sha256: string;
-  visibility: 'visible' | 'uncertain' | 'obscured'; existing: string[]; group: string;
-  review?: { decision: Action; value: string; reviewed_at: string; image_sha256: string; source: string; run_id: string };
+  field: string; value: string; evidence: string; existing: string[];
+  assessment?: 'new' | 'consistent' | 'conflict' | 'uncertain';
+  destination?: 'appearance' | 'outfit' | 'presentation';
+  field_id?: string | null; ambiguous?: boolean; competing_views?: boolean;
+  images?: (VisualImage & { view: number })[];
+  image_label?: string; visibility?: string;
 };
-type Choice = { index: number; action: Action; edited_value: string };
-const actions: Record<Action, string> = {
-  keep: 'Keep existing', proposed: 'Use as proposed change', variant: 'Save as variant', edit: 'Edit', dismiss: 'Dismiss',
+type Choice = { index: number; value: string; chapter_id: string; phase: 'opening' | 'ending'; approve_conflict: boolean };
+type Upload = { id: string; file: File };
+const assessments = {
+  new: 'New field', consistent: 'Consistent information', conflict: 'Conflicting information', uncertain: 'Uncertain observation',
 };
-const imagesRoute = '/character-images';
+const imageRoute = '/character-images';
 const analysisRoute = '/character-analysis/visual';
+const acceptedImages = 'image/png,image/jpeg,image/webp';
+const mib = 1024 * 1024;
 
-function Thumbnail({ path, image, workspaceId }: { path: string; image: VisualImage; workspaceId: string }) {
-  const url = '/api' + imagesRoute + '/content/' + encodeURIComponent(image.id) +
-    '?path=' + encodeURIComponent(path) + '&workspace_id=' + encodeURIComponent(workspaceId) +
-    '&sha256=' + encodeURIComponent(image.sha256);
-  return <figure className="visual-reference">
-    <img src={url} alt={image.label || image.name} />
-    <figcaption>{image.label || image.name} · {image.width} × {image.height}<br />
-      <small>{image.mime} · {image.bytes.toLocaleString()} bytes</small></figcaption>
-  </figure>;
+function UploadThumbnail({ file }: { file: File }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const next = URL.createObjectURL(file);
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [file]);
+  return url && <img src={url} alt={file.name} />;
 }
 
-export function VisualReferences({ path, workspaceId, completionSettingsKey, profile, canAdopt, onAdopt }: {
-  path: string; workspaceId: string; completionSettingsKey: string; profile: Profile | null; canAdopt: boolean;
-  onAdopt: (details: ProfileDetails) => Promise<void>;
+export function VisualReferences({ path, workspaceId, completionSettingsKey, models, preferredModel, chapters,
+  chapterId, canApply, onApply }: {
+  path: string; workspaceId: string; completionSettingsKey: string; models: Model[] | null; preferredModel: string;
+  chapters: ChapterSummary[]; chapterId: string; canApply: boolean; onApply: (result: ProfileDetails) => Promise<void>;
 }) {
-  const analysis = useProfileAnalysis<Observation>(workspaceId, completionSettingsKey);
-  const [images, setImages] = useState<VisualImage[]>([]);
+  const analysis = useProfileAnalysis<Observation>(workspaceId, completionSettingsKey, models);
+  const [retained, setRetained] = useState<VisualImage[]>([]);
+  const [uploads, setUploads] = useState<Upload[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
-  const [fields, setFields] = useState<string[]>([]);
-  const [files, setFiles] = useState<File[]>([]);
-  const fileInput = useRef<HTMLInputElement>(null);
-  const [label, setLabel] = useState('');
-  const [model, setModel] = useState('');
-  const [showAnalysis, setShowAnalysis] = useState(false);
+  const [chosenModel, setChosenModel] = useState<string>();
+  const [instruction, setInstruction] = useState('');
+  const [includeState, setIncludeState] = useState(false);
+  const [resize, setResize] = useState('');
+  const [budget, setBudget] = useState('1024');
+  const [dragging, setDragging] = useState(false);
+  const [notice, setNotice] = useState('');
   const [runs, setRuns] = useState<AnalysisResult<Observation>[]>([]);
   const [run, setRun] = useState<AnalysisResult<Observation>>();
-  const [decisions, setDecisions] = useState<Record<number, Choice>>({});
-  const [notice, setNotice] = useState('');
-  const [adopted, setAdopted] = useState(false);
-  const modelOptions = analysis.models.filter(item => item.offline !== true && !!item.vision_image_limit &&
-    analysis.models.filter(candidate => candidate.id === item.id).length === 1);
-  const imageLimit = modelOptions.find(item => item.id === model)?.vision_image_limit ?? 0;
-  const availableFields = profile?.fields.filter(field => field.visibility !== 'private') ?? [];
-  const options = selected.flatMap(id => images.filter(item => item.id === id));
-  const workspaceQuery = '?path=' + encodeURIComponent(path);
+  const [choices, setChoices] = useState<Record<number, Choice>>({});
+  const [appliedRuns, setAppliedRuns] = useState<string[]>([]);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const heading = useId();
+  const query = '?path=' + encodeURIComponent(path);
+  const workspaceQuery = '&workspace_id=' + encodeURIComponent(workspaceId);
+  const canonical = chapters.filter(chapter => chapter.canon_status === 'canonical');
+  const modelOptions = analysis.models.filter(item => item.offline !== true && !!item.vision_image_limit);
+  const model = modelOptions.find(item => item.id === (chosenModel ?? preferredModel.trim()));
+  const count = selected.length + uploads.length;
+  const tooMany = !!model && count > (model.vision_image_limit ?? 0);
+  const canPrepare = canApply && !!model && count > 0 && !tooMany && /^[0-9]+$/.test(budget)
+    && Number(budget) >= 128 && Number(budget) <= 4000;
+  const decisions = Object.values(choices);
+  const readyToSave = run && decisions.length > 0 && decisions.every(choice => {
+    const item = run.proposals[choice.index];
+    return choice.value.trim() && (!item.field_id || (choice.approve_conflict && choice.chapter_id))
+      && (item.destination === 'appearance' || choice.chapter_id);
+  });
 
-  async function refresh() {
-    const response = await api<{ images: VisualImage[] }>(imagesRoute + workspaceQuery, undefined, workspaceId);
-    setImages(response.images);
-  }
-  async function history() {
-    const response = await api<{ runs: AnalysisResult<Observation>[] }>(analysisRoute + '/history' + workspaceQuery, undefined, workspaceId);
-    setRuns(response.runs);
-  }
-  useEffect(() => { void analysis.act(async () => { await Promise.all([refresh(), history()]); }); }, [path, workspaceId]);
   useEffect(() => {
-    if (analysis.result) {
-      setRun(analysis.result);
-      setRuns(previous => [analysis.result!, ...previous.filter(item => item.run_id !== analysis.result?.run_id)]);
-      setDecisions({});
-    }
-    setAdopted(false);
+    void analysis.act(async () => {
+      const [references, history] = await Promise.all([
+        api<{ images: VisualImage[] }>(imageRoute + query, undefined, workspaceId),
+        api<{ runs: AnalysisResult<Observation>[] }>(analysisRoute + '/history' + query, undefined, workspaceId),
+      ]);
+      setRetained(references.images);
+      setRuns(history.runs);
+    });
+  }, [path, workspaceId]);
+
+  useEffect(() => {
+    if (!analysis.result) return;
+    const result = analysis.result;
+    setRun(result);
+    setRuns(previous => [result, ...previous.filter(item => item.run_id !== result.run_id)]);
+    setChoices({});
   }, [analysis.result]);
 
   function invalidate() { analysis.setPreview(undefined); setNotice(''); }
-  function attach() {
+  function addFiles(files: File[]) {
+    if (analysis.busy || !files.length) return;
+    if (files.some(file => !file.size || file.size > 8 * mib ||
+      (file.type && !acceptedImages.split(',').includes(file.type)))) {
+      analysis.setIssue('Choose PNG, JPEG, or WebP images up to 8 MiB each.');
+      return;
+    }
+    if (count + files.length > 40) {
+      analysis.setIssue('Choose up to 40 images.');
+      return;
+    }
+    analysis.setIssue('');
+    invalidate();
+    setUploads(previous => [...previous, ...files.map(file => ({ id: crypto.randomUUID(), file }))]);
+  }
+
+  function retain(upload: Upload) {
     void analysis.act(async () => {
-      for (const file of files) {
-        if (!file.size || file.size > 8 * 1024 * 1024) throw new Error('Choose PNG or JPEG images of up to 8 MiB.');
-      }
-      try {
-        for (const file of files) await api(imagesRoute, {
-          path, name: file.name, label: label.trim(), encoded: await encodeFile(file),
-        }, workspaceId);
-      } finally {
-        setFiles([]);
-        if (fileInput.current) fileInput.current.value = '';
-        await refresh();
-      }
-      setLabel(''); invalidate(); setNotice('Local visual references saved.');
+      const row = await api<VisualImage>(imageRoute, { path, name: upload.file.name,
+        encoded: await encodeFile(upload.file) }, workspaceId);
+      setUploads(previous => previous.filter(item => item.id !== upload.id));
+      setRetained(previous => [...previous, row]);
+      setSelected(previous => [...previous, row.id]);
+      invalidate();
+      setNotice('Reference image saved in this workspace.');
     });
   }
 
-  return <details className="optional">
-    <summary>Visual references</summary>
+  async function prepare() {
+    if (!canPrepare || !model) return;
+    if (uploads.reduce((total, item) => total + item.file.size, 0) > 12 * mib) {
+      analysis.setIssue('Choose up to 12 MiB of uploaded images per request.');
+      return;
+    }
+    invalidate();
+    setRun(undefined);
+    setChoices({});
+    await analysis.prepare(analysisRoute + '/preview', async () => ({
+      path, model: model.id, images: selected, instruction, include_state: includeState,
+      resize_to: resize ? Number(resize) : null, max_completion_tokens: Number(budget),
+      uploads: await Promise.all(uploads.map(async ({ file }) => ({ name: file.name, encoded: await encodeFile(file) }))),
+    }));
+  }
+
+  function changeChoice(index: number, update: Partial<Choice>) {
+    setChoices(previous => ({ ...previous, [index]: { ...previous[index], ...update } }));
+  }
+
+  return <section className="optional appearance-analysis" aria-labelledby={heading} onPaste={event => {
+    if (!event.clipboardData.files.length || analysis.busy) return;
+    event.preventDefault();
+    addFiles(Array.from(event.clipboardData.files));
+  }}>
+    <h3 id={heading} tabIndex={-1}>Analyze character appearance</h3>
     {analysis.issue && <p role="alert" className="notice">{analysis.issue}</p>}
     {notice && <p role="status" className="notice">{notice}</p>}
     <fieldset disabled={analysis.busy}>
-      <label>Reference images <input ref={fileInput} type="file" accept="image/png,image/jpeg" multiple onChange={event =>
-        setFiles(Array.from(event.target.files ?? []))} /></label>
-      <label>View label (optional) <input value={label} maxLength={120} placeholder="Front, side, costume"
-        onChange={event => setLabel(event.target.value)} /></label>
-      <button disabled={!files.length} onClick={attach}>Attach local images</button>
-      {images.length > 0 && <div className="visual-references">
-        {images.map(image => <div className="optional" key={image.id}>
-          <Thumbnail path={path} image={image} workspaceId={workspaceId} />
-          <label className="context-choice"><input type="checkbox" checked={selected.includes(image.id)}
-            onChange={event => {
-              setSelected(event.target.checked ? [...selected, image.id] : selected.filter(item => item !== image.id));
+      <div className="image-drop" data-dragging={dragging}
+        onDragOver={event => { event.preventDefault(); if (!analysis.busy) setDragging(true); }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={event => {
+          event.preventDefault(); setDragging(false); addFiles(Array.from(event.dataTransfer.files));
+        }}>
+        <input className="visually-hidden" ref={fileInput} type="file" accept={acceptedImages}
+          tabIndex={-1} aria-label="Reference image files" multiple={model?.vision_image_limit !== 1}
+          onChange={event => { addFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
+        <button type="button" onClick={() => fileInput.current?.click()}>Choose reference images</button>
+        <small className="hint">Drop PNG, JPEG, or WebP images here, or paste an image from the clipboard.</small>
+      </div>
+      {uploads.length > 0 && <div className="visual-references">
+        {uploads.map(upload => <figure className="visual-reference optional" key={upload.id}>
+          <UploadThumbnail file={upload.file} />
+          <figcaption>{upload.file.name}</figcaption>
+          <div className="actions">
+            <button type="button" onClick={() => retain(upload)}>Keep locally</button>
+            <button type="button" aria-label={'Remove ' + upload.file.name} onClick={() => {
+              setUploads(uploads.filter(item => item.id !== upload.id)); invalidate();
+            }}>Remove</button>
+          </div>
+        </figure>)}
+      </div>}
+      {retained.length > 0 && <details className="optional" open>
+        <summary>Saved reference images</summary>
+        <div className="visual-references">
+          {retained.map(image => <figure className="visual-reference optional" key={image.id}>
+            <img loading="lazy" alt={image.label || image.name} src={'/api' + imageRoute + '/content/' + image.id +
+              query + workspaceQuery + '&sha256=' + encodeURIComponent(image.sha256)} />
+            <label className="context-choice"><input type="checkbox" checked={selected.includes(image.id)}
+              onChange={event => {
+                setSelected(event.target.checked ? [...selected, image.id] : selected.filter(id => id !== image.id));
+                invalidate();
+              }} />{image.label || image.name}</label>
+            <button type="button" onClick={() => void analysis.act(async () => {
+              await api(imageRoute + '/remove', { path, image_id: image.id }, workspaceId);
+              setRetained(previous => previous.filter(item => item.id !== image.id));
+              setSelected(previous => previous.filter(id => id !== image.id));
               invalidate();
-            }} />Select {image.label || image.name}</label>
-          <button onClick={() => void analysis.act(async () => {
-            await api(imagesRoute + '/remove', { path, image_id: image.id }, workspaceId);
-            setSelected(previous => previous.filter(id => id !== image.id));
-            await refresh(); invalidate();
-          })}>Remove local copy</button>
-        </div>)}
-      </div>}
-      {!showAnalysis && <button disabled={!selected.length} onClick={() => {
-        setShowAnalysis(true); void analysis.loadModels();
-      }}>Analyze selected images</button>}
-      {showAnalysis && <div className="optional">
-        <h3>Image analysis</h3>
-        <p>Choose a model and review the selected views in order. Approving sends the displayed PNG or JPEG copies to the provider.
-          The local copies have embedded source metadata removed.</p>
-        <div className="visual-references">{options.map(image =>
-          <Thumbnail key={image.id} path={path} image={image} workspaceId={workspaceId} />)}</div>
-        <label>Vision model <select value={model} onChange={event => { setModel(event.target.value); invalidate(); }}>
-          <option value="">Select a confirmed vision model</option>
-          {modelOptions.map(item => <option key={item.id} value={item.id}>{item.id} · up to {item.vision_image_limit} selected</option>)}
+            })}>Remove local copy</button>
+          </figure>)}
+        </div>
+      </details>}
+      <div className="appearance-options">
+        <label>Vision model <select value={model?.id ?? ''} onChange={event => { setChosenModel(event.target.value); invalidate(); }}>
+          <option value="">Select a vision model</option>
+          {modelOptions.map(item => <option key={item.id} value={item.id}>{item.id} · up to {item.vision_image_limit} images</option>)}
         </select></label>
-        {!modelOptions.length && <p className="hint">The current catalog has no confirmed vision model.</p>}
-        <button onClick={() => void analysis.loadModels()}>Refresh vision models</button>
-        {availableFields.length > 0 && <details className="optional"><summary>Optional comparison fields</summary>
-          {availableFields.map(field => <label className="context-choice" key={field.id}>
-            <input type="checkbox" checked={fields.includes(field.id)} onChange={event => {
-              setFields(event.target.checked ? [...fields, field.id] : fields.filter(id => id !== field.id)); invalidate();
-            }} />{field.label}
-          </label>)}
-        </details>}
-        <p className="hint">{selected.length} image{selected.length === 1 ? '' : 's'} selected.
-          {imageLimit && selected.length > imageLimit ? ' This model supports fewer selected images.' : ''}</p>
-        <button disabled={!model || !selected.length || selected.length > imageLimit}
-          onClick={() => void analysis.prepare(analysisRoute + '/preview', { path, model, images: selected, compare_fields: fields })}>
-          Preview image analysis</button>
-        {analysis.preview && <>
-          <p className="hint">{analysis.preview.warning}</p>
-          <ol>{analysis.preview.images?.map(image => <li key={image.id}>
-            <Thumbnail path={path} image={image} workspaceId={workspaceId} />
-            <small className="visual-digest">{image.sha256}</small>
-          </li>)}</ol>
-          <AnalysisRequest value={analysis.preview} sendLabel="Approve and send selected images"
-            onSend={() => void analysis.approve()} onDiscard={invalidate} />
-        </>}
-      </div>}
+        <label>Resize for this request <select value={resize} onChange={event => { setResize(event.target.value); invalidate(); }}>
+          <option value="">Original dimensions</option>
+          {[512, 768, 1024, 1536, 2048].map(size => <option key={size} value={size}>{size} px longest side</option>)}
+        </select></label>
+        <label>Completion budget (tokens) <input type="number" min={128} max={4000} value={budget}
+          onChange={event => { setBudget(event.target.value); invalidate(); }} /></label>
+      </div>
+      <div className="actions">
+        <button type="button" onClick={() => void analysis.loadModels()}>{analysis.models.length ? 'Refresh models' : 'Load vision models'}</button>
+        <span className="hint" role="status">{count} selected{model ? ' · up to ' + model.vision_image_limit : ''}</span>
+      </div>
+      {tooMany && <p className="notice">Remove images or choose a model that supports this many views.</p>}
+      {!modelOptions.length && <p className="hint">Load the provider catalog to see available vision models.</p>}
+      <label className="context-choice"><input type="checkbox" checked={includeState} onChange={event => {
+        setIncludeState(event.target.checked); invalidate();
+      }} />Suggest clothing, accessories, and equipment for chapter state</label>
+      <label>Additional instructions (optional) <textarea rows={3} value={instruction} maxLength={2000}
+        onChange={event => { setInstruction(event.target.value); invalidate(); }} /></label>
+      {!canApply && <p className="hint">Save your character edits before preparing an analysis of the saved appearance.</p>}
+      <button type="button" className="primary" disabled={!canPrepare} onClick={() => void prepare()}>Preview analysis request</button>
+      {analysis.preview && <>
+        <div className="visual-references">
+          {analysis.preview.images?.map((image, index) => <figure className="visual-reference" key={image.id}>
+            <img alt={image.label || image.name} src={'/api' + analysisRoute + '/preview/' + analysis.preview?.approval_id +
+              '/images/' + index + '?workspace_id=' + encodeURIComponent(workspaceId)} />
+            <figcaption>View {index + 1} · {image.label || image.name}
+              <small className="hint">{image.sent_width} × {image.sent_height} px sent
+                {image.sent_sha256 !== image.sha256 && ' · resized copy'}</small>
+            </figcaption>
+          </figure>)}
+        </div>
+        <details className="optional appearance-digests">
+          <summary>Outgoing image digests</summary>
+          <ol>{analysis.preview.images?.map(image => <li key={image.id}><code>{image.sent_sha256}</code></li>)}</ol>
+        </details>
+        <AnalysisRequest value={analysis.preview} sendLabel="Approve paid request and analyze images"
+          onSend={() => void analysis.approve()} onDiscard={invalidate} sendDisabled={!canApply} />
+      </>}
     </fieldset>
-    {analysis.runId && <button onClick={() => void analysis.cancel()}>Stop image analysis</button>}
-    {runs.length > 0 && <label>Past image analyses <select value={run?.run_id ?? ''} onChange={event => {
-      setRun(runs.find(item => item.run_id === event.target.value)); setDecisions({}); setAdopted(false);
-    }}>
+    {analysis.runId && <div className="actions">
+      <p role="status">Analyzing reference images…</p>
+      <button type="button" onClick={() => void analysis.cancel()}>Stop image analysis</button>
+    </div>}
+    {runs.length > 0 && <label>Past image analyses <select value={run?.run_id ?? ''} disabled={analysis.busy}
+      onChange={event => { setRun(runs.find(item => item.run_id === event.target.value)); setChoices({}); }}>
       <option value="">Choose a run</option>
       {runs.map(item => <option key={item.run_id} value={item.run_id}>
         {item.started_at?.slice(0, 19).replace('T', ' ')} · {item.status} · {item.run_id.slice(0, 8)}
       </option>)}
     </select></label>}
     {run && <section className="optional">
-      <h3>Compare observations</h3>
+      <h4>Appearance suggestions</h4>
       <p role="status">{run.status} {run.error?.message}<AnalysisUsage result={run} /></p>
-      <fieldset disabled={analysis.busy}>
+      {!!run.discarded && <p className="hint">Skipped {run.discarded} unsupported or malformed observations.</p>}
+      {run.status === 'completed' && !run.proposals.length && <p>No usable features were observed.</p>}
+      <fieldset disabled={analysis.busy || appliedRuns.includes(run.run_id)}>
         {run.proposals.map((item, index) => {
-          const choice = decisions[index];
-          return <details className="optional" open key={index}>
-            <summary>{item.field} · {item.image_label || item.image_id.slice(0, 8)} · {item.visibility}</summary>
-            <div className="bible-comparison visual-comparison">
-              <div><h4>Existing profile</h4><p>{item.existing.length ? item.existing.join(' · ') : 'No saved value'}</p></div>
-              <div><h4>Image observation</h4><p>{item.value || 'Unknown in this view'}</p><p>{item.evidence}</p></div>
+          const choice = choices[index];
+          const state = item.destination !== 'appearance';
+          const canSelect = run.format_version === 2 && !!item.value && !item.ambiguous;
+          return <div className="appearance-observation" key={index}>
+            <div className="actions">
+              <strong>{item.field}</strong>
+              <span className="hint">{state && item.destination ? 'Chapter state' : item.assessment ? assessments[item.assessment] : item.visibility}</span>
             </div>
-            {item.review && <p className="hint">Saved · {actions[item.review.decision]} · {item.review.value}</p>}
-            <label>Review decision <select value={choice?.action ?? ''} onChange={event => {
-              const action = event.target.value as Action;
-              if (action) setDecisions({ ...decisions, [index]: { index, action, edited_value: item.value } });
-              else { const next = { ...decisions }; delete next[index]; setDecisions(next); }
-            }}>
-              <option value="">Leave open</option>
-              {Object.entries(actions).filter(([key]) => item.visibility !== 'obscured' || key === 'keep' || key === 'dismiss')
-                .map(([key, action]) => <option key={key} value={key}>{action}</option>)}
-            </select></label>
-            {choice?.action === 'edit' && <label>Proposed value <textarea rows={3} value={choice.edited_value}
-              onChange={event => setDecisions({ ...decisions, [index]: { ...choice, edited_value: event.target.value } })} /></label>}
-          </details>;
+            <div className="bible-comparison visual-comparison">
+              {item.existing.length > 0 && <div><h5>Saved appearance</h5><p>{item.existing.join(' · ')}</p></div>}
+              <div><h5>Image observation</h5><p>{item.value || 'Obscured in these views'}</p>
+                <small>{item.images?.map(image => 'View ' + image.view + ' · ' + (image.label || image.name)).join(', ') || item.image_label}</small>
+                <p className="hint">{item.evidence}</p></div>
+            </div>
+            {item.ambiguous && <p className="hint">Several saved fields match. Resolve the duplicate labels in Edit appearance.</p>}
+            {item.competing_views && <p className="hint">Other selected views show a different value.</p>}
+            {canSelect && <label className="context-choice"><input type="checkbox" checked={!!choice} onChange={event => {
+              if (event.target.checked) {
+                setChoices({ ...choices, [index]: { index, value: item.value, chapter_id: '', phase: 'opening', approve_conflict: false } });
+              } else {
+                const next = { ...choices };
+                delete next[index];
+                setChoices(next);
+              }
+            }} />{item.field_id ? 'Review change to ' + item.field : 'Include ' + item.field}</label>}
+            {choice && <>
+              <label>Value for {item.field} <textarea rows={2} maxLength={1000} value={choice.value}
+                onChange={event => changeChoice(index, { value: event.target.value })} /></label>
+              {(state || item.field_id) && <label>{state ? 'Available from chapter' : 'Record change after chapter'}
+                <select value={choice.chapter_id} onChange={event => changeChoice(index, { chapter_id: event.target.value })}>
+                  <option value="">Choose a canonical chapter</option>
+                  {canonical.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>)}
+                </select>
+              </label>}
+              {state && <label>Chapter phase <select value={choice.phase}
+                onChange={event => changeChoice(index, { phase: event.target.value as Choice['phase'] })}>
+                <option value="opening">Opening</option><option value="ending">Ending</option>
+              </select></label>}
+              {item.field_id && <label className="context-choice"><input type="checkbox" checked={choice.approve_conflict}
+                onChange={event => changeChoice(index, { approve_conflict: event.target.checked })} />Approve this dated change to {item.field}</label>}
+            </>}
+          </div>;
         })}
-        {run.proposals.length > 0 && <button className="primary" disabled={!Object.keys(decisions).length} onClick={() =>
-          void analysis.act(async () => {
-            const updated = await api<AnalysisResult<Observation>>(analysisRoute + '/review/' + run.run_id,
-              { decisions: Object.values(decisions) }, workspaceId);
-            setRun(updated); setRuns(previous => previous.map(item => item.run_id === updated.run_id ? updated : item));
-            setDecisions({}); setNotice('Review decisions saved with their image sources.');
-          })}>Save selected review decisions</button>}
-        {run.proposals.some(item => item.review && ['proposed', 'variant', 'edit'].includes(item.review.decision)) &&
-          <button disabled={!canAdopt || adopted || Object.keys(decisions).length > 0} onClick={() =>
+        {run.format_version === 2 && run.proposals.length > 0 && <>
+          {!canApply && <p className="hint">Save or discard your character edits before applying suggestions.</p>}
+          <button className="primary" type="button" disabled={!canApply || !readyToSave} onClick={() =>
             void analysis.act(async () => {
-              const indices = run.proposals.flatMap((item, index) =>
-                item.review && ['proposed', 'variant', 'edit'].includes(item.review.decision) ? [index] : []);
-              const detail = await api<ProfileDetails>(analysisRoute + '/adopt/' + run.run_id, { indices }, workspaceId);
-              await onAdopt(detail); setAdopted(true);
-              setNotice('Reviewed observations added as selection-only fields or variants. Review the writing reference before using it.');
-            })}>Add reviewed observations to profile</button>}
+              const result = await api<ProfileDetails>(analysisRoute + '/apply/' + run.run_id, {
+                decisions: decisions.map(choice => ({ ...choice, chapter_id: choice.chapter_id || null })),
+                view_chapter_id: chapterId || null,
+              }, workspaceId);
+              setAppliedRuns(previous => [...previous, run.run_id]);
+              setChoices({});
+              await onApply(result);
+              setNotice('Selected suggestions saved to the character.');
+            })}>Save selected suggestions</button>
+        </>}
       </fieldset>
     </section>}
-  </details>;
+  </section>;
 }

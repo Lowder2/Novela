@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
-from .bible import describe_entry
+from .bible import describe_entry, name_key
 from .bible_import import canonical_json, original_text, provenance, source_file
 from .character_history import CharacterHistory, StateChange, read_history, related_history, resolve_state, validate_history
 from .metadata import Document, WorkspaceError, edit_markdown, parse_markdown
@@ -40,6 +40,14 @@ FIELD_ALIASES = {"build": ("Identity and silhouette", "Frame"), "hair": ("Face a
                  "core": ("Personality and voice", "Core disposition"),
                  "voice": ("Personality and voice", "Speech"), "stress": ("Personality in context", "Under pressure"),
                  "distinctive markings": ("Distinguishing features", "Visual continuity")}
+
+
+PROFILE_LABEL_ALIASES = {"eyes": "eye color", "eye colour": "eye color", "hair colour": "hair color"}
+
+
+def profile_field_key(label: str) -> str:
+    key = name_key(re.sub(r"[_\-‐‑]+", " ", label))
+    return PROFILE_LABEL_ALIASES.get(key, key)
 
 
 class ProfileModel(BaseModel):

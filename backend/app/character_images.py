@@ -5,9 +5,12 @@ import binascii
 from hashlib import sha256
 from io import BytesIO
 import json
+from math import ceil
 from pathlib import Path
 from uuid import uuid4
 import warnings
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from .bible import check_title
 from .bible_import import canonical_json
@@ -21,7 +24,16 @@ MAX_BATCH_BYTES = 12 * 1024 * 1024
 MAX_DIMENSION = 4096
 MAX_PIXELS = 12_000_000
 MAX_ATTACHMENTS = 40
-FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg"}
+FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+MAX_ENCODED_IMAGE = 4 * ceil(MAX_IMAGE_BYTES / 3)
+MAX_ENCODED_BATCH = 4 * ceil(MAX_BATCH_BYTES / 3) + MAX_ATTACHMENTS * 4
+
+
+class UploadedImage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str = Field(min_length=1, max_length=180)
+    encoded: str = Field(min_length=1, max_length=MAX_ENCODED_IMAGE, repr=False)
 
 
 def _workspace_folder(workspace: Workspace, character: str) -> Path:
@@ -68,6 +80,8 @@ def _verified_image(encoded: str) -> tuple[bytes, str, int, int]:
         from PIL import Image, ImageOps, UnidentifiedImageError
     except ImportError:
         raise WorkspaceError("Install the Novela server dependencies to validate visual references.") from None
+    if len(encoded) > MAX_ENCODED_IMAGE:
+        raise WorkspaceError("Choose a visual reference no larger than 8 MiB.")
     try:
         raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, UnicodeError):
@@ -87,19 +101,19 @@ def _verified_image(encoded: str) -> tuple[bytes, str, int, int]:
                 original.verify()
             with Image.open(BytesIO(raw), formats=list(FORMATS)) as original:
                 decoded = ImageOps.exif_transpose(original)
-                mode = "RGBA" if fmt == "PNG" and ("A" in decoded.getbands() or "transparency" in decoded.info) else "RGB"
+                mode = "RGBA" if fmt != "JPEG" and ("A" in decoded.getbands() or "transparency" in decoded.info) else "RGB"
                 pixels = decoded.convert(mode)
                 # Start with a new image so EXIF, comments, ICC profiles and other metadata
                 # from the supplied file are absent from the transmitted representation.
                 stripped = Image.new(mode, pixels.size)
                 stripped.paste(pixels)
-                stripped.save(result, format=fmt)
+                stripped.save(result, format=fmt, **({"lossless": True} if fmt == "WEBP" else {}))
                 width, height = stripped.size
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as error:
         if isinstance(error, WorkspaceError):
             raise
-        raise WorkspaceError("Choose a valid, complete PNG or JPEG. The image could not be decoded.") from None
+        raise WorkspaceError("Choose a valid, complete PNG, JPEG, or WebP. The image could not be decoded.") from None
     data = result.getvalue()
     if len(data) > MAX_IMAGE_BYTES:
         raise WorkspaceError("The metadata-free copy exceeds 8 MiB. Choose a smaller image.")
@@ -107,7 +121,9 @@ def _verified_image(encoded: str) -> tuple[bytes, str, int, int]:
 
 
 def list_images(workspace: Workspace, character: str) -> list[dict]:
-    return _manifest(_workspace_folder(workspace, character))
+    folder = _workspace_folder(workspace, character)
+    return [row | {"relative_path": (folder / (row["id"] + ".bin")).relative_to(workspace.root).as_posix()}
+            for row in _manifest(folder)]
 
 
 def attach_image(workspace: Workspace, character: str, name: str, label: str, encoded: str) -> dict:
@@ -129,7 +145,7 @@ def attach_image(workspace: Workspace, character: str, name: str, label: str, en
     except OSError:
         path.unlink(missing_ok=True)
         raise
-    return row
+    return row | {"relative_path": path.relative_to(workspace.root).as_posix()}
 
 
 def _lookup(workspace: Workspace, character: str, identifier: str) -> tuple[Path, list[dict], dict]:
@@ -149,7 +165,7 @@ def image_bytes(workspace: Workspace, character: str, identifier: str) -> tuple[
     data = _read(path, MAX_IMAGE_BYTES)
     if sha256(data).hexdigest() != row["sha256"] or row["mime"] not in FORMATS.values():
         raise WorkspaceError("The attached visual reference changed. Attach the current file again.")
-    return row, data
+    return row | {"relative_path": path.relative_to(workspace.root).as_posix()}, data
 
 
 def remove_image(workspace: Workspace, character: str, identifier: str) -> None:
@@ -158,10 +174,53 @@ def remove_image(workspace: Workspace, character: str, identifier: str) -> None:
     path.unlink(missing_ok=True)
 
 
-def select_images(workspace: Workspace, character: str, identifiers: list[str]) -> tuple[list[dict], list[ImageInput]]:
+def _resize(data: bytes, mime: str, size: int) -> tuple[bytes, int, int]:
+    from PIL import Image
+
+    with Image.open(BytesIO(data)) as image:
+        image.thumbnail((size, size), Image.Resampling.LANCZOS)
+        output = BytesIO()
+        image.save(output, format=image.format, **({"lossless": True} if mime == "image/webp" else {}))
+        return output.getvalue(), image.width, image.height
+
+
+def estimate_image_tokens(width: int, height: int) -> int:
+    # Planning heuristic. The catalog does not specify each model's image tokenization.
+    return 256 * ceil(width / 512) * ceil(height / 512)
+
+
+def select_images(
+    workspace: Workspace, character: str, identifiers: list[str], uploads: list[UploadedImage], resize_to: int | None,
+) -> tuple[list[dict], list[ImageInput]]:
     if len(identifiers) != len(set(identifiers)):
         raise WorkspaceError("Choose each visual reference only once.")
-    images = [image_bytes(workspace, character, identifier) for identifier in identifiers]
-    if sum(len(data) for _, data in images) > MAX_BATCH_BYTES:
-        raise WorkspaceError("The approved image batch can contain up to 12 MiB.")
-    return [row for row, _ in images], [ImageInput(row["mime"], data) for row, data in images]
+    if sum(len(item.encoded) for item in uploads) > MAX_ENCODED_BATCH:
+        raise WorkspaceError("The uploaded image batch can contain up to 12 MiB.")
+
+    def sources():
+        for identifier in identifiers:
+            yield image_bytes(workspace, character, identifier)
+        for item in uploads:
+            name = check_title(item.name)
+            data, mime, width, height = _verified_image(item.encoded)
+            digest = sha256(data).hexdigest()
+            yield {"id": digest[:32], "name": name, "label": "", "mime": mime, "width": width, "height": height,
+                   "sha256": digest, "bytes": len(data), "embedded_metadata": False}, data
+
+    rows, inputs, seen = [], [], set()
+    source_bytes = sent_bytes = 0
+    for row, data in sources():
+        if row["sha256"] in seen:
+            raise WorkspaceError("Choose each visual reference only once.")
+        seen.add(row["sha256"])
+        source_bytes += len(data)
+        width, height = row["width"], row["height"]
+        if resize_to is not None and max(width, height) > resize_to:
+            data, width, height = _resize(data, row["mime"], resize_to)
+        sent_bytes += len(data)
+        if source_bytes > MAX_BATCH_BYTES or sent_bytes > MAX_BATCH_BYTES or len(data) > MAX_IMAGE_BYTES:
+            raise WorkspaceError("The image batch can contain up to 12 MiB and 8 MiB per image.")
+        inputs.append(ImageInput(row["mime"], data))
+        rows.append(row | {"sent_sha256": sha256(data).hexdigest(), "sent_width": width,
+                           "sent_height": height, "sent_bytes": len(data)})
+    return rows, inputs

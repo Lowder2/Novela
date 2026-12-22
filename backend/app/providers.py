@@ -49,13 +49,18 @@ def vision_image_limit(model: ModelInfo | None) -> int:
     capabilities = _capabilities(model)
     if capabilities.get("supportsVision") is not True:
         return 0
-    # Two is the conservative limit when multiple images are advertised without an exact ceiling.
-    return 2 if capabilities.get("supportsMultipleImages") is True else 1
+    multiple = capabilities.get("supportsMultipleImages")
+    maximum = capabilities.get("maxImages")
+    if multiple is False:
+        return 1
+    if type(maximum) is int and maximum > 0:
+        return maximum
+    return 2 if multiple is True else 1
 
 
 @dataclass(frozen=True)
 class ImageInput:
-    mime: Literal["image/png", "image/jpeg"]
+    mime: Literal["image/png", "image/jpeg", "image/webp"]
     data: bytes = field(repr=False)
 
 
@@ -95,6 +100,7 @@ class TokenUsage:
     cache_write_5m_tokens: int | None = None
     cache_write_1h_tokens: int | None = None
     reasoning_tokens: int | None = None
+    image_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +161,7 @@ def _usage(data: dict) -> TokenUsage:
         cache_write_5m_tokens=_token_count(prompt.get("cache_creation_5m_input_tokens")),
         cache_write_1h_tokens=_token_count(prompt.get("cache_creation_1h_input_tokens")),
         reasoning_tokens=_token_count(completion.get("reasoning_tokens")),
+        image_tokens=_token_count(prompt.get("image_tokens")),
     )
 
 
@@ -266,11 +273,12 @@ class OpenAIProvider:
             {"role": "system", "content": instruction}, {"role": "user", "content": user_text},
         ], max_completion_tokens, response_schema=response_schema)
         parts = [{"type": "text", "text": user_text}]
-        prefixes = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+        prefixes = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff", "image/webp": b"RIFF"}
         for image in images:
             if (not isinstance(image, ImageInput) or image.mime not in prefixes
-                    or not isinstance(image.data, bytes) or not image.data.startswith(prefixes[image.mime])):
-                raise ProviderError("Only validated local PNG and JPEG inputs are supported.")
+                    or not isinstance(image.data, bytes) or not image.data.startswith(prefixes[image.mime])
+                    or image.mime == "image/webp" and image.data[8:12] != b"WEBP"):
+                raise ProviderError("Only validated local PNG, JPEG, and WebP inputs are supported.")
             encoded = base64.b64encode(image.data).decode("ascii")
             parts.append({"type": "image_url", "image_url": {"url": f"data:{image.mime};base64,{encoded}"}})
         payload = prepared.payload()
