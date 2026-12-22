@@ -1631,6 +1631,72 @@ def test_remove_chapter_guards_and_recovery(api, workspace):
     assert "at least one" in remove("arrival")[1]["detail"]
 
 
+@pytest.mark.parametrize("path", ["bible/lore/reed-song.md", "bible/characters/guide.md", "bible/raw-note.md"])
+def test_remove_bible_entry_archives_exact_bytes(api, workspace, path):
+    port, provider = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    original = b"---\r\ntitle: Reed song\r\nstatus: draft\r\n---\r\nA fictional reference.\r\n"
+    if path == "bible/raw-note.md":
+        original = b"---\r\ntitle: [incomplete\r\n---\r\nA fictional raw entry.\r\n"
+    target = workspace / path
+    target.write_bytes(original)
+    project_hash = Workspace(workspace).project.sha256
+    data = {"path": path, "sha256": sha256(original).hexdigest(), "project_sha256": project_hash}
+    route = "/api/bible/remove"
+    listing = "/api/documents?chapter_id=" + CHAPTER
+
+    assert request(port, route, data)[0] == 409
+    assert request(port, route, data | {"sha256": "0" * 64}, headers=headers)[0] == 409
+    assert request(port, route, data | {"project_sha256": "0" * 64}, headers=headers)[0] == 409
+    assert request(port, route, data | {"path": "bible/../project.md"}, headers=headers)[0] == 422
+    assert not (workspace / ".novela-trash").exists()
+    assert any(item["path"] == path for item in request(port, listing)[1]["documents"])
+
+    draft = preview(port)
+    status, result, _ = request(port, route, data, headers=headers)
+    assert status == 200
+    archive = workspace / result["archive_path"]
+    assert archive.is_relative_to(workspace / ".novela-trash")
+    assert archive.as_posix().endswith("/" + path) and archive.read_bytes() == original
+    assert not target.exists()
+    assert all(item["path"] != path for item in request(port, listing)[1]["documents"])
+    assert request(port, route, data, headers=headers)[0] == 422
+    status, stream, _ = request(port, "/api/generations", {"approval_id": draft["approval_id"]}, headers=headers)
+    assert status == 200 and "Approve the current draft preview" in stream and provider.requests == []
+    archive.rename(target)
+    assert any(item["path"] == path for item in request(port, listing)[1]["documents"])
+
+
+def test_remove_bible_entry_requires_resolving_saved_references(api, workspace):
+    port, _ = api
+    request(port, "/api/workspaces", {"workspace_id": "1"})
+    headers = {"X-Novela-Workspace": "1"}
+    path = "bible/characters/guide.md"
+    write_document(workspace, path, {"title": "Guide", "status": "draft"})
+    manuscript = f"chapters/{CHAPTER}/manuscript.md"
+    update_metadata(workspace, manuscript, context=[path])
+
+    def remove():
+        current = Workspace(workspace)
+        data = {"path": path, "sha256": current.read(path).sha256, "project_sha256": current.project.sha256}
+        status, body, _ = request(port, "/api/bible/remove", data, headers=headers)
+        assert status == 422
+        return body["detail"]
+
+    assert "saved context" in remove()
+    update_metadata(workspace, manuscript, context=[])
+    linked = "bible/lore/reed-song.md"
+    write_document(workspace, linked, {"title": "Reed song", "status": "draft", "updates_entry": path})
+    assert "dated lore" in remove()
+    update_metadata(workspace, linked, updates_entry=None)
+    write_document(workspace, "bible/characters/friend.md", {"title": "Friend", "status": "draft",
+        "character_history": {"changes": [{"id": "alliance", "chapter_id": CHAPTER, "kind": "relationship",
+                                           "label": "alliance", "value": "allies", "other_path": path}]}})
+    assert "character relationships" in remove()
+    assert (workspace / path).is_file() and not (workspace / ".novela-trash").exists()
+
+
 def test_remove_inserted_chapter_marks_successor(workspace):
     chapter_id = Workspace(workspace).insert_chapter("Interlude", 2)
     update_metadata(workspace, "project.md", context_review_chapters=[chapter_id])

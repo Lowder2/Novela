@@ -13,20 +13,25 @@ import { ManuscriptImport } from './ManuscriptImport';
 import { BibleImport, ViewOriginal } from './BibleImport';
 import { CharacterProfile } from './CharacterProfile';
 import type { ProfileChoice } from './api';
-import { AddChapterDialog, ChapterList } from './ChapterList';
+import { AddChapterDialog, ChapterList, chapterRemovalIssue } from './ChapterList';
 import { WorkspaceDialog, WorkspaceSettings, type SettingsUpdate } from './WorkspaceDialog';
 import { WorkspaceManagement, WorkspaceSwitcher } from './WorkspaceManagement';
 import { ActionPopover } from './ActionPopover';
+import { TrashIcon } from './TrashIcon';
 import {
   api, documentRoute, errorMessage, put, saveChapter, streamDraft,
   type Candidate, type Chapter, type ChapterEdit, type Document, type DraftOptions, type Model, type Preview,
   type Project, type Result, type WorkspaceList, type CompletionSettings, type LibraryDocument, type LibraryEntry,
+  type ChapterSummary,
   type BibleEntry, type BibleSummary, type BibleChanges, type BibleSeed, type NewBibleEntry, type CreateBibleResult,
   type ChapterRecord, type LoreFact, type LoreSuggestion, type ContextListing, type ContextSuggestion, type PreviousSummary, type ParagraphRhythm,
   type TrashableWorkspace, type WorkspaceManagement as Management,
 } from './api';
 
 type WritingAction = 'draft_new' | 'draft_empty' | 'continue' | 'revise' | 'redraft';
+type RemovalTarget = { title: string; sha256: string } & (
+  { kind: 'chapter'; id: string } | { kind: 'entry'; path: string }
+);
 
 const writingLabels: Record<WritingAction, string> = {
   draft_new: 'Draft new chapter', draft_empty: 'Draft empty chapter', continue: 'Continue chapter',
@@ -352,7 +357,7 @@ export default function App() {
   const [workspaceChoice, setWorkspaceChoice] = useState('');
   const [workspaceListReady, setWorkspaceListReady] = useState(false);
   const [addPosition, setAddPosition] = useState<number | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [removalTarget, setRemovalTarget] = useState<RemovalTarget | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [showBibleImport, setShowBibleImport] = useState(false);
   const [profileChoices, setProfileChoices] = useState<Record<string, ProfileChoice>>({});
@@ -519,7 +524,7 @@ export default function App() {
     resetChapter();
     clearModelCatalog();
     setAddPosition(null);
-    setConfirmDelete(false);
+    setRemovalTarget(null);
     setShowImport(false);
     setShowAuthorPreferences(false);
     setShowDraftingUpdate(false);
@@ -984,18 +989,93 @@ export default function App() {
     });
   }
 
-  function deleteChapter() {
-    if (!project || !chapter || locked || project.chapters.length < 2) return;
-    void perform('Deleting chapter…', async () => {
-      const next = await api<{ chapter_id: string }>('/chapters/' + encodeURIComponent(chapterId) + '/remove', {
-        project_sha256: project.sha256,
-        manuscript_sha256: chapter.manuscript.sha256,
-      }, project.workspace_id);
-      setConfirmDelete(false);
-      setOptions(previous => ({ ...previous, instruction: '' }));
-      await loadProject(project.workspace_id, next.chapter_id);
-      setNotice('Chapter removed. Its files are still in chapters/' + chapterId + '/.');
+  function confirmChapterRemoval(item: ChapterSummary) {
+    if (!project || removalDisabled || chapterRemovalIssue(item, project.chapters.length)) return;
+    setError('');
+    if (item.id === chapterId && chapter) {
+      setRemovalTarget({ kind: 'chapter', id: item.id, title: chapterTitle, sha256: chapter.manuscript.sha256 });
+      return;
+    }
+    void perform('Loading chapter…', async () => {
+      const { manuscript } = await api<Chapter>('/chapters/' + encodeURIComponent(item.id), undefined, project.workspace_id);
+      setRemovalTarget({ kind: 'chapter', id: item.id, title: String(manuscript.metadata.title), sha256: manuscript.sha256 });
     });
+  }
+
+  function confirmBibleRemoval(entry: BibleSummary) {
+    if (!project || removalDisabled) return;
+    setError('');
+    const open = bibleEntry?.path === entry.path ? bibleEntry : file?.path === entry.path ? file : null;
+    if (open) {
+      setRemovalTarget({ kind: 'entry', path: entry.path, title: entry.title, sha256: open.sha256 });
+      return;
+    }
+    void perform('Loading Story Bible entry…', async () => {
+      const current = entry.structured
+        ? await api<BibleEntry>(documentRoute(entry.path, 'bible'), undefined, project.workspace_id)
+        : await api<LibraryDocument>(documentRoute(entry.path), undefined, project.workspace_id);
+      setRemovalTarget({ kind: 'entry', path: entry.path, title: 'title' in current ? current.title : entry.title,
+        sha256: current.sha256 });
+    });
+  }
+
+  function closeRemoval() {
+    setRemovalTarget(null);
+    setError('');
+  }
+
+  function clearRemovedReferences(removed: (path: string) => boolean) {
+    function remaining<T>(choices: Record<string, T>): Record<string, T> {
+      return Object.fromEntries(Object.entries(choices).filter(([path]) => !removed(path)));
+    }
+    setContextChoices(remaining);
+    setPlannedChoices(remaining);
+    setProfileChoices(remaining);
+    setPlannedProfiles(remaining);
+    setPreview(null);
+    setRecordPreview(null);
+  }
+
+  function removeSelectedItem() {
+    if (!project || !removalTarget || removalDisabled) return;
+    const target = removalTarget;
+    const scope = project.workspace_id;
+    if (target.kind === 'chapter') {
+      void perform('Removing chapter…', async () => {
+        const next = await api<{ chapter_id: string }>('/chapters/' + encodeURIComponent(target.id) + '/remove', {
+          project_sha256: project.sha256,
+          manuscript_sha256: target.sha256,
+        }, scope);
+        setRemovalTarget(null);
+        setNotice('Chapter removed. Its files are still in chapters/' + target.id + '/.');
+        if (target.id === chapterId) {
+          setOptions(previous => ({ ...previous, instruction: '' }));
+          await loadProject(scope, next.chapter_id);
+        } else {
+          clearRemovedReferences(path => path.startsWith('chapters/' + target.id + '/'));
+          const [updated] = await Promise.all([api<Project>('/project', undefined, scope), loadFiles(chapterId, scope)]);
+          setProject(updated);
+        }
+      });
+    } else {
+      void perform('Moving Story Bible entry to Trash…', async () => {
+        const result = await api<{ archive_path: string }>('/bible/remove', {
+          path: target.path, sha256: target.sha256, project_sha256: project.sha256,
+        }, scope);
+        setRemovalTarget(null);
+        if (bibleEntry?.path === target.path) setBibleEntry(null);
+        if (file?.path === target.path) setFile(null);
+        setFiles(current => current.filter(entry => entry.path !== target.path));
+        clearRemovedReferences(path => path === target.path);
+        setNotice('Story Bible entry moved to ' + result.archive_path + '.');
+        if (view === 'Record') {
+          const [updated] = await Promise.all([api<ChapterRecord>(recordRoute, undefined, scope), loadFiles(chapterId, scope)]);
+          setRecord(updated);
+        } else {
+          await loadFiles(chapterId, scope);
+        }
+      });
+    }
   }
 
   function toggleLock() {
@@ -1509,6 +1589,8 @@ export default function App() {
   const currentFileEntry = files.find(entry => entry.path === file?.path)?.bible;
   const entryBeingEdited = !!editor || editingBible || fileEdit !== null || recordEdit !== null;
   const workspaceEditing = entryBeingEdited || editingProfile || continuityProposal !== null;
+  const removalDisabled = !!busy || workspaceEditing || showBibleImport;
+  const currentChapterSummary = project?.chapters.find(item => item.id === chapterId);
   const workspaceFiles = files.filter(entry => entry.editable && !entry.bible);
   const directivePaths = project
     ? [...new Set([...project.shared_directives, ...files.filter(entry => entry.path.startsWith('directives/')).map(entry => entry.path)])]
@@ -1656,14 +1738,18 @@ export default function App() {
         </main>
       ) : (
         <div className={reviewMode ? 'workspace-layout review-workspace' : 'workspace-layout'}>
-          {confirmDelete && chapter && <WorkspaceDialog title="Delete chapter?" busy={!!busy}
-            onClose={() => { setConfirmDelete(false); setError(''); }}>
-            <p>Remove <strong>{String(title)}</strong> from this novel?</p>
-            <p className="hint">The chapter files will stay in <code>chapters/{chapterId}/</code> for manual recovery.</p>
+          {removalTarget && <WorkspaceDialog title={removalTarget.kind === 'chapter' ? 'Delete chapter?' : 'Remove Story Bible entry?'}
+            busy={!!busy} onClose={closeRemoval} initialFocus=".cancel-removal">
+            <p>Remove <strong>{removalTarget.title}</strong> from this novel?</p>
+            {removalTarget.kind === 'chapter'
+              ? <p className="hint">The chapter files will stay in <code>chapters/{removalTarget.id}/</code> for manual recovery.</p>
+              : <p className="hint">Novela will move the Markdown file to this novel’s <code>.novela-trash/</code> folder for manual recovery.</p>}
             {error && <p role="alert">{error}</p>}
             <div className="actions">
-              <button type="button" disabled={!!busy} onClick={() => { setConfirmDelete(false); setError(''); }}>Cancel</button>
-              <button type="button" className="delete-chapter" disabled={!!busy} onClick={deleteChapter}>Delete chapter</button>
+              <button type="button" className="cancel-removal" disabled={!!busy} onClick={closeRemoval}>Cancel</button>
+              <button type="button" className="remove-item" disabled={removalDisabled} onClick={removeSelectedItem}>
+                {removalTarget.kind === 'chapter' ? 'Delete chapter' : 'Remove entry'}
+              </button>
             </div>
           </WorkspaceDialog>}
           {addPosition !== null && <AddChapterDialog after={project.chapters[addPosition - 1]?.title}
@@ -1674,12 +1760,12 @@ export default function App() {
             onClose={() => setShowImport(false)} onImported={loadImportedChapters} />}
           <aside className="chapters" aria-label="Chapter navigation">
             <h2>{project.title}</h2>
-            <ChapterList project={project} selected={chapterId} disabled={!!busy || entryBeingEdited}
+            <ChapterList project={project} selected={chapterId} disabled={!!busy || entryBeingEdited} removalDisabled={removalDisabled}
               onSelect={id => {
                 if (reviewMode && id === chapterId) return;
                 void perform('Loading chapter…', () => loadChapter(id, project.workspace_id));
               }}
-              onAdd={position => { setError(''); setAddPosition(position); }} onMove={moveChapter} />
+              onAdd={position => { setError(''); setAddPosition(position); }} onMove={moveChapter} onRemove={confirmChapterRemoval} />
             <button type="button" disabled={!!busy || entryBeingEdited} onClick={() => setShowImport(true)}>Import manuscript</button>
             <section className="story-bible" aria-labelledby="story-bible-title">
               <h3 id="story-bible-title">Story Bible</h3>
@@ -1695,12 +1781,17 @@ export default function App() {
                   onChange={event => setBibleSearch(event.target.value)} />
                 <nav aria-label="Story Bible entries">
                   {visibleBibleEntries.map(entry => (
-                    <button key={entry.path} type="button" disabled={!!busy || entryBeingEdited}
-                      aria-current={bibleEntry?.path === entry.path || file?.path === entry.path ? 'true' : undefined}
-                      onClick={() => openBible(entry)}>
-                      <span>{entry.title}</span>
-                      <small>{categoryLabel(entry.category)} · {entry.status ?? 'Untagged'}</small>
-                    </button>
+                    <div key={entry.path} className="bible-row">
+                      <button type="button" className="bible-link" disabled={!!busy || entryBeingEdited}
+                        aria-current={bibleEntry?.path === entry.path || file?.path === entry.path ? 'true' : undefined}
+                        onClick={() => openBible(entry)}>
+                        <span>{entry.title}</span>
+                        <small>{categoryLabel(entry.category)} · {entry.status ?? 'Untagged'}</small>
+                      </button>
+                      <button type="button" className="remove-row" disabled={removalDisabled}
+                        aria-label={'Remove Story Bible entry: ' + entry.title} title="Remove Story Bible entry"
+                        onClick={() => confirmBibleRemoval(entry)}><TrashIcon /></button>
+                    </div>
                   ))}
                   {!visibleBibleEntries.length && <p className="hint">No matching entries.</p>}
                 </nav>
@@ -1737,6 +1828,8 @@ export default function App() {
                     {view === 'Record' ? 'Back to chapter record' : 'Back to chapter'}
                   </button>
                   <button disabled={!!busy} type="button" onClick={() => { setError(''); setEditingBible(true); }}>Edit entry</button>
+                  <button type="button" className="remove-item" disabled={removalDisabled}
+                    onClick={() => confirmBibleRemoval(bibleEntry)}>Remove entry…</button>
                 </div>
                 {bibleEntry.source && <ViewOriginal origin={bibleEntry.source} workspaceId={project.workspace_id} />}
                 {(bibleEntry.category !== 'character' || bibleEntry.body.trim()) &&
@@ -1769,6 +1862,8 @@ export default function App() {
                       <button disabled={!!busy || project.chapters.some(item => item.status.trim().toLowerCase() === 'locked'
                         && file.path.startsWith('chapters/' + item.id + '/'))}
                         onClick={() => setFileEdit(file.markdown.replace(/\r\n?/g, '\n'))}>Edit Markdown</button>
+                      {currentFileEntry && <button type="button" className="remove-item" disabled={removalDisabled}
+                        onClick={() => confirmBibleRemoval(currentFileEntry)}>Remove entry…</button>}
                     </div>
                     <pre className="prose">{file.markdown}</pre>
                   </>
@@ -1839,9 +1934,10 @@ export default function App() {
                       onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}>Copy manuscript</button>
                     <button type="button" disabled={!!busy || !!editor} onClick={toggleLock}>{lockAction}</button>
                     <hr />
-                    <button className="delete-chapter" type="button" disabled={!!busy || !!editor || locked || project.chapters.length === 1}
-                      title={locked ? 'Unlock this chapter first' : project.chapters.length === 1 ? 'Add another chapter first' : undefined}
-                      onClick={() => { setError(''); setConfirmDelete(true); }}>Delete chapter…</button>
+                    {currentChapterSummary && <button className="remove-item" type="button"
+                      disabled={removalDisabled || !!chapterRemovalIssue(currentChapterSummary, project.chapters.length)}
+                      title={chapterRemovalIssue(currentChapterSummary, project.chapters.length)}
+                      onClick={() => confirmChapterRemoval(currentChapterSummary)}>Delete chapter…</button>}
                   </ChapterActions>
                 </div>
               )}
