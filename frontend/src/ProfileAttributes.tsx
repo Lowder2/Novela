@@ -5,7 +5,7 @@ type AttributeInput = Pick<Attribute, 'group' | 'label' | 'value' | 'visibility'
 type Visibility = Attribute['visibility'];
 type AvailabilityChapter = { id: string; title: string };
 
-export const attributeVisibility: Record<Visibility, string> = {
+const attributeVisibility: Record<Visibility, string> = {
   eligible: 'Eligible for writing and review', selected: 'Only when selected', private: 'Private',
 };
 

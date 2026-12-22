@@ -82,7 +82,7 @@ export function AnalysisRequest({ value, sendLabel, onSend, onDiscard }: {
   </div>;
 }
 
-export type TextProfileProposal = { field: string; value: string; evidence: string; scope: string; group: string;
+type TextProfileProposal = { field: string; value: string; evidence: string; scope: string; group: string;
   source: string; speaker: string };
 
 export function AnalysisUsage({ result }: { result: AnalysisResult<unknown> }) {

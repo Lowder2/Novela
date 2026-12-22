@@ -39,7 +39,7 @@ Detail headings are Alias, Appearance, Personality, Clothing, Equipment, Relatio
 When no relevant entry exists, return No entries found."""
 
 HEADING = re.compile(r"^\s*#{1,6}\s+\**\s*([\w -]+?)\s*\**:\s*(.+?)\s*$")
-PROPERTY = re.compile(r"^\s*(?:[-*+]\s+)?[*_]{0,2}([\w -]+?)[*_]{0,2}:\s*[*_]{0,2}\s*(.*?)\s*$")
+PROPERTY = re.compile(r"^\s*(?:[-*+]\s+)?([*_]{0,2})([\w -]+?)(?:\1:|:\1)\s*(.*?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -71,15 +71,26 @@ class Finding:
     details: list[Detail]
 
 
+def _literal_forms(text):
+    yield text
+    if text.startswith("> "):
+        text = text[2:].strip()
+        yield text
+    for opening, closing in [('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
+                             ("`", "`"), ("**", "**"), ("__", "__"), ("*", "*"), ("_", "_")]:
+        if len(text) > len(opening) + len(closing) and text.startswith(opening) and text.endswith(closing):
+            yield text[len(opening):-len(closing)]
+            return
+
+
 def _evidence(props, units, inherited=""):
     unit_id = props.get("source") or inherited
-    quote = props.get("evidence", "").removeprefix("> ").strip()
-    if not quote or len(quote) > 600:
-        return None, None
-    unquoted = quote[1:-1] if quote[:1] in {'"', "“", "'"} and quote[-1:] in {'"', "”", "'"} else quote
+    quote = props.get("evidence", "")
     candidates = [unit for unit in units if not unit_id or unit["id"].casefold() == unit_id.casefold()]
-    for phrase in dict.fromkeys((quote, unquoted)):
-        hits = [(unit, unit["text"].find(phrase)) for unit in candidates if phrase and phrase in unit["text"]]
+    for phrase in _literal_forms(quote):
+        if not phrase or len(phrase) > 600:
+            continue
+        hits = [(unit, offset) for unit in candidates if (offset := unit["text"].find(phrase)) >= 0]
         if len(hits) == 1:
             unit, offset = hits[0]
             start = unit["start"] + offset
@@ -97,7 +108,9 @@ def _detail(kind, label, props, units, inherited):
     related = props.get("related", "")
     if not evidence or not label or not value.strip() or len(value) > 2400 or max(len(label), len(group), len(related)) > 120:
         return None
-    if name_key(value) not in name_key(evidence.quote):
+    value = next((phrase for phrase in _literal_forms(value)
+                  if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", evidence.quote)), None)
+    if value is None:
         return None
     if chapter and name_key(chapter) not in name_key(evidence.quote):
         chapter = ""
@@ -127,7 +140,8 @@ def parse_findings(raw: str, units: list[dict], match_ids: set[str]) -> tuple[li
                 props = None
                 malformed += 1
         elif props is not None and (field := PROPERTY.fullmatch(line)):
-            props[name_key(field[1])] = field[2].strip().removesuffix("**").strip()
+            key, value = name_key(field[2]), field[3]
+            props[key] = value if key in {"evidence", "value"} else value.strip("*_").strip()
     findings = []
     for title, fields, details in blocks:
         evidence, unit = _evidence(fields, units)

@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from unicodedata import normalize
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .metadata import WorkspaceError, edit_markdown, new_markdown
 from .workspace import Workspace, replace_file, validate_id

@@ -66,8 +66,8 @@ export type Model = {
   vision_image_limit?: number;
 };
 
-export type Operation = 'draft' | 'continue' | 'revise';
-export type DraftMode = 'quick' | 'structured';
+type Operation = 'draft' | 'continue' | 'revise';
+type DraftMode = 'quick' | 'structured';
 
 export type DraftOptions = {
   operation: Operation;
@@ -228,7 +228,7 @@ export type BibleEntry = BibleSummary & {
   sha256: string;
   source?: import('./BibleImport').ImportOrigin | null;
 };
-export type CharacterDestination = 'profile' | 'discrepancy' | 'outfit' | 'presentation' | 'condition' | 'relationship' | 'reference';
+type CharacterDestination = 'profile' | 'discrepancy' | 'outfit' | 'presentation' | 'condition' | 'relationship' | 'reference';
 export type ProfileSection = 'appearance' | 'personality';
 export type LoreFact = {
   index: number;

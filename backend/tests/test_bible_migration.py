@@ -238,10 +238,37 @@ def test_parser_and_http_gate_preserve_offline_manual_import(workspace, api):
     provider.events = finish("This response has no structured findings.")
     status, body, _ = call(base + "/analysis/run", {"approval_id": preview["approval_id"]})
     assert status == 200 and stream_events(body)[-1][1]["status"] == "failed"
+    run_id = stream_events(body)[-1][1]["run_id"]
+    assert call("/api/generations/" + run_id)[0] == 404
+    assert call("/api/generations/" + run_id + "/reject", {})[0] == 404
     assert call(base + "/analysis/" + plan["session"] + "/review")[1]["entries"] == []
     assert len(provider.requests) == 1
     malformed = "## Entry: Avery\n- Category: character\n- Evidence: A made-up line."
     assert parse_findings(malformed, [{"id": "S1", "source": 0, "text": ai["sources"][0]["pasted"]}], set()) == ([], 1)
+
+
+def test_migration_preserves_markdown_in_exact_citations_and_rejects_inside_word_matches():
+    quote = "Solenne is tired and holds **tide glass**"
+    units = [{"id": "S1", "source": 0, "start": 5, "text": quote}]
+    response = packet("Solenne", "character", quote,
+                      ("Equipment", "Tool", "tide glass", quote, "new"),
+                      ("Appearance", "Color", "red", quote, "new"))
+    [entry], rejected = parse_findings(response, units, set())
+    assert rejected == 1
+    assert entry["evidence"] == {"source": 0, "start": 5, "end": 5 + len(quote), "quote": quote}
+    [detail] = entry["details"]
+    assert detail["value"] == "tide glass" and detail["evidence"] == entry["evidence"]
+
+
+def test_migration_accepts_wrapped_quotes_and_values():
+    quote = "Solenne's **tide glass** glows."
+    units = [{"id": "S1", "source": 0, "start": 0, "text": quote}]
+    response = packet("Solenne", "character", f'> "{quote}"',
+                      ("Equipment", "Tool", "_tide glass_", f'**{quote}**', "new"))
+    [entry], rejected = parse_findings(response, units, set())
+    assert rejected == 0
+    assert entry["details"][0]["evidence"]["quote"] == quote
+    assert entry["details"][0]["value"] == "tide glass"
 
 
 def test_manual_matched_update_stays_archived_until_explicit_replacement(workspace):

@@ -7,6 +7,7 @@ from threading import Event
 
 import pytest
 
+from app import generation as generation_module
 from app.generation import DraftGeneration, GenerationError
 from app.metadata import WorkspaceError
 from app.providers import CompletionResult, ModelInfo, ProviderError, TextDelta, TokenUsage
@@ -99,6 +100,51 @@ def test_approval_is_current_and_bound_to_service(generation, workspace):
             target.run(approval["approval_id"])
     assert not provider.requests
     assert provider.catalog_reads == 0
+
+
+@pytest.mark.parametrize("operation", ["draft", "continue"])
+@pytest.mark.parametrize("write_manuscript", [False, True], ids=["before-manuscript-write", "after-manuscript-write"])
+def test_acceptance_retry_recovers_from_interrupted_write(workspace, generation, monkeypatch, operation, write_manuscript):
+    service, provider = generation
+    manuscript = workspace / "chapters" / CHAPTER / "manuscript.md"
+    original = manuscript.read_bytes()
+    preview = service.prepare(CHAPTER, model=MODEL, operation=operation)
+    run_id = service.run(preview["approval_id"])["run_id"]
+    write_result = generation_module._write_result
+    replace_file = generation_module.replace_file
+
+    def fail_acceptance_record(directory, result):
+        if result.get("accepted_at"):
+            raise OSError("simulated interruption")
+        write_result(directory, result)
+
+    def fail_manuscript(path, contents):
+        if path == manuscript:
+            raise OSError("simulated interruption")
+        replace_file(path, contents)
+
+    with monkeypatch.context() as patch:
+        if write_manuscript:
+            patch.setattr(generation_module, "_write_result", fail_acceptance_record)
+        else:
+            patch.setattr(generation_module, "replace_file", fail_manuscript)
+        with pytest.raises(OSError, match="simulated interruption"):
+            service.accept(run_id)
+
+    interrupted = manuscript.read_bytes()
+    assert (interrupted != original) == write_manuscript
+    restarted = DraftGeneration(workspace, provider)
+    accepted = restarted.accept(run_id)
+    saved = manuscript.read_bytes()
+    assert saved != original
+    if write_manuscript:
+        assert saved == interrupted
+    assert accepted["sha256"] == hashlib.sha256(saved).hexdigest()
+    assert saved.count(b"A lantern swung.") == 1
+    assert (workspace / "runs" / run_id / "previous.md").read_bytes() == original
+    assert restarted.read_candidate(run_id)["result"]["accepted_at"]
+    with pytest.raises(GenerationError, match="already been accepted"):
+        restarted.accept(run_id)
 
 
 @pytest.mark.parametrize("outcome", ["failed", "cancelled"])
