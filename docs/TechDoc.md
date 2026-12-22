@@ -372,7 +372,7 @@ Reordering requires the active workspace ID, a current project hash, an idle wor
 
 Clicking the manuscript opens its Markdown editor in place. Clicking the chapter title makes the heading editable. Saves use the existing manuscript version check. Canon status and saved context are grouped in Chapter details below the prose editor.
 
-The chapter toolbar puts view navigation and manuscript actions under the title. Candidate opens saved runs, and Compare appears once a manuscript and candidate are loaded. Manuscript shows **Review chapter** beside **More chapter actions**, which contains **Finish chapter**, **Copy manuscript**, lock or unlock, and **Delete chapter…**.
+The chapter toolbar puts view navigation and manuscript actions under the title. Candidate opens saved runs, and Compare appears once a manuscript and candidate are loaded. Manuscript shows **Finish chapter** beside **More chapter actions**, which contains **Review chapter**, **Copy manuscript**, lock or unlock, and **Delete chapter…**.
 
 The trash icon beside a chapter and the **Delete chapter** action both open a confirmation dialog before removal through POST /api/chapters/{id}/remove. Removal requires an idle workspace, current project and manuscript hashes, an unlocked chapter and at least one remaining chapter. Saved context, timeline, continuity and profile references must be resolved first. One atomic project edit removes the ID from reading order and review flags and flags the affected successor for review. The chapter folder and runs remain on disk for manual recovery. Pending approvals expire. When the open chapter is removed, the editor selects the following chapter or the preceding one at the end.
 

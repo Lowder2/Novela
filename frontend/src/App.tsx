@@ -383,6 +383,7 @@ export default function App() {
   const [reviewMode, setReviewMode] = useState(false);
   const [reviewEditing, setReviewEditing] = useState(false);
   const reviewOrigin = useRef<{ position: number; focus: HTMLElement | null } | null>(null);
+  const chapterToolbarActions = useRef<HTMLDivElement>(null);
   const [reviewSource, setReviewSource] = useState<string | null>(null);
   const [manualFinding, setManualFinding] = useState<ManualFinding | null>(null);
   const [continuityChoices, setContinuityChoices] = useState<ContinuityChoice[]>([]);
@@ -444,7 +445,9 @@ export default function App() {
     const { position, focus } = reviewOrigin.current;
     reviewOrigin.current = null;
     window.scrollTo(0, position);
-    focus?.focus({ preventScroll: true });
+    const returnTarget = focus?.isConnected ? focus
+      : chapterToolbarActions.current?.querySelector<HTMLButtonElement>('.chapter-actions-toggle');
+    returnTarget?.focus({ preventScroll: true });
   }, [reviewMode]);
 
   async function perform(label: string, action: () => Promise<void>) {
@@ -1941,13 +1944,14 @@ export default function App() {
                 ))}
               </nav>
               {view === 'Manuscript' && chapter && (
-                <div className="chapter-toolbar-actions">
-                  <button className="primary" type="button" disabled={!!busy || !chapter.word_count}
-                    onClick={() => {
-                      if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
-                    }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
+                <div className="chapter-toolbar-actions" ref={chapterToolbarActions}>
+                  <button className="primary" type="button" disabled={!!busy || !!editor}
+                    onClick={openChapterRecord}>Finish chapter</button>
                   <ChapterActions key={JSON.stringify([project.workspace_id, chapterId])}>
-                    <button type="button" disabled={!!busy || !!editor} onClick={openChapterRecord}>Finish chapter</button>
+                    <button type="button" disabled={!!busy || !chapter.word_count}
+                      onClick={() => {
+                        if (!hasEdits || window.confirm('Review the saved manuscript? Your current edits will stay in the editor.')) openReview(null);
+                      }}>{editor ? 'Review saved chapter' : 'Review chapter'}</button>
                     <button type="button" disabled={!manuscriptToCopy}
                       onClick={() => void copyAll(manuscriptToCopy, 'Manuscript')}>Copy manuscript</button>
                     <button type="button" disabled={!!busy || !!editor} onClick={toggleLock}>{lockAction}</button>
