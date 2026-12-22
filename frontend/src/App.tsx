@@ -15,6 +15,7 @@ import { CharacterProfile } from './CharacterProfile';
 import type { ProfileChoice } from './api';
 import { AddChapterDialog, ChapterList, chapterRemovalIssue } from './ChapterList';
 import { WorkspaceDialog, WorkspaceSettings, type SettingsUpdate } from './WorkspaceDialog';
+import { saveTheme, type Theme } from './theme';
 import { WorkspaceManagement, WorkspaceSwitcher } from './WorkspaceManagement';
 import { ActionPopover } from './ActionPopover';
 import { TrashIcon } from './TrashIcon';
@@ -735,11 +736,18 @@ export default function App() {
     });
   }
 
-  function saveSettings(values: SettingsUpdate) {
+  function saveSettings(theme: Theme, values?: SettingsUpdate) {
+    if (!values) {
+      saveTheme(theme);
+      setDialog(project ? null : 'pick');
+      setNotice('Settings saved.');
+      return;
+    }
     void perform('Saving settings…', async () => {
       setWorkspaceError('');
       try {
         const listing = await put<WorkspaceList>('/settings', values);
+        saveTheme(theme);
         updateWorkspaceList(listing);
         if (values.venice_api_key !== undefined) {
           clearModelCatalog();
