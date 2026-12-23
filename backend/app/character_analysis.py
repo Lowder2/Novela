@@ -75,7 +75,7 @@ class VisualAnalysis(StrictModel):
     include_state: bool = False
     state_chapter_id: str | None = None
     resize_to: int | None = Field(default=None, ge=256, le=4096)
-    max_completion_tokens: int | None = Field(default=None, ge=128, le=DEFAULT_VISUAL_BUDGET)
+    max_completion_tokens: int | None = Field(default=None, ge=128)
 
 
 class VisualDecision(StrictModel):
@@ -196,10 +196,14 @@ class CharacterAnalysis:
             )
             if options.instruction.strip():
                 user += "\nAuthor instructions:\n" + options.instruction.strip()
-            limit = options.max_completion_tokens or DEFAULT_VISUAL_BUDGET
+            requested_limit = options.max_completion_tokens or DEFAULT_VISUAL_BUDGET
+            limit = requested_limit
             settings = self.service.completion_limits
             if settings.completion_limits_enabled:
                 limit = min(limit, settings.default_completion_tokens)
+            warnings = ["Image token and cost estimates use the dimensions shown. Provider tokenization may differ."]
+            if limit < requested_limit:
+                warnings.append(f"Your global completion ceiling reduces this request to {limit:,} tokens.")
             request = self.service._provider.prepare_image_analysis(model, VISUAL_INSTRUCTION, user, images, limit)
             payload = request.payload()
             parts = payload["messages"][1]["content"]
@@ -221,7 +225,7 @@ class CharacterAnalysis:
                 "state_chapter_id": options.state_chapter_id,
                 "context_capacity": model.context_capacity, "estimated_cost_usd": budget["estimated_cost_usd"],
                 "max_cost_usd": budget["max_cost_usd"],
-                "warnings": ["Image token and cost estimates use the dimensions shown. Provider tokenization may differ."],
+                "warnings": warnings,
             }
 
     def preview_visual_image(self, approval: str, index: int) -> tuple[str, bytes]:

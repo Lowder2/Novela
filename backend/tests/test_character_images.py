@@ -72,7 +72,7 @@ def test_approved_multiple_views_classify_and_apply_without_overwriting(workspac
     ])
     save_profile(Workspace(workspace), EditProfile.model_validate(options))
     provider = MockVenice()
-    provider.catalog = [catalog(maximum=3)]
+    provider.catalog = [catalog(maximum=3, capacity=32000)]
     service = DraftGeneration(workspace, provider, CompletionLimits(limits_enabled, 900))
     front = attach(workspace)
     side = attach(workspace, "green", "JPEG")
@@ -89,13 +89,14 @@ def test_approved_multiple_views_classify_and_apply_without_overwriting(workspac
     service.refresh_models()
     view = service.character_analysis.prepare_visual(VisualAnalysis(
         path=MIRA, model=MODEL, images=[front["id"], side["id"]], uploads=[back],
-        instruction="Focus on the eyes and silhouette.", state_chapter_id="lantern", max_completion_tokens=1200,
+        instruction="Focus on the eyes and silhouette.", state_chapter_id="lantern", max_completion_tokens=20_000,
     ))
     assert view["state_chapter_id"] == "lantern"
     assert view["estimated_image_tokens"] == 768
     assert view["estimated_input_tokens"] == view["estimated_text_tokens"] + 768
-    limit = 900 if limits_enabled else 1200
-    assert view["max_completion_tokens"] == limit
+    limit = 900 if limits_enabled else 20_000
+    assert view["max_completion_tokens"] == view["request_preview"]["max_completion_tokens"] == limit
+    assert any("global completion ceiling" in warning for warning in view["warnings"]) == limits_enabled
     assert view["estimated_cost_usd"] == pytest.approx((view["estimated_input_tokens"] + 2 * limit) / 1_000_000)
     assert view["response_label"] == "Markdown" and "response_format" not in view["request_preview"]
     assert "Focus on the eyes" in str(view) and "Cropped undercut" in str(view) and "Family secret" not in str(view)
@@ -259,6 +260,10 @@ def test_invalid_models_capacity_and_stale_approval(workspace):
         service.character_analysis.prepare_visual(options)
     provider.catalog = [catalog()]
     service.refresh_models()
+    with pytest.raises(GenerationError, match="capacity"):
+        service.character_analysis.prepare_visual(VisualAnalysis(
+            path=MIRA, model=MODEL, images=[front["id"], side["id"]], max_completion_tokens=20_000,
+        ))
     with pytest.raises(WorkspaceError, match="canonical chapter"):
         service.character_analysis.prepare_visual(options.model_copy(update={"state_chapter_id": "crossing"}))
     view = service.character_analysis.prepare_visual(options)

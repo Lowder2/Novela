@@ -22,6 +22,7 @@ const analysisRoute = '/character-analysis/visual';
 const acceptedImages = 'image/png,image/jpeg,image/webp';
 const mib = 1024 * 1024;
 const defaultCompletionBudget = 4096;
+const minCompletionBudget = 128;
 
 function UploadThumbnail({ file }: { file: File }) {
   const [url, setUrl] = useState('');
@@ -108,8 +109,10 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const model = modelOptions.find(item => item.id === (chosenModel ?? preferredModel.trim()));
   const count = selected.length + uploads.length;
   const tooMany = !!model && count > (model.vision_image_limit ?? 0);
-  const canPrepare = canApply && !!model && count > 0 && !tooMany && /^[0-9]+$/.test(budget)
-    && Number(budget) >= 128 && Number(budget) <= defaultCompletionBudget;
+  const completionBudget = Number(budget);
+  const validBudget = /^[0-9]+$/.test(budget) && Number.isSafeInteger(completionBudget)
+    && completionBudget >= minCompletionBudget;
+  const canPrepare = canApply && !!model && count > 0 && !tooMany && validBudget;
   const selectableChoices = run?.format_version === 2 ? run.proposals.flatMap((item, index): Choice[] =>
     item.value && !item.ambiguous ? [{
       index, value: item.value, chapter_id: item.destination !== 'appearance' ? runStateChapter?.id ?? '' : '',
@@ -189,7 +192,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
     setChoices({});
     await analysis.prepare(analysisRoute + '/preview', async () => ({
       path, model: model.id, images: selected, instruction, state_chapter_id: selectedStateChapter?.id ?? null,
-      resize_to: resize ? Number(resize) : null, max_completion_tokens: Number(budget),
+      resize_to: resize ? Number(resize) : null, max_completion_tokens: completionBudget,
       uploads: await Promise.all(uploads.map(async ({ file }) => ({ name: file.name, encoded: await encodeFile(file) }))),
     }));
   }
@@ -260,8 +263,10 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
           <option value="">Original dimensions</option>
           {[512, 768, 1024, 1536, 2048].map(size => <option key={size} value={size}>{size} px longest side</option>)}
         </select></label>
-        <label>Completion budget (tokens) <input type="number" min={128} max={defaultCompletionBudget} value={budget}
-          onChange={event => { setBudget(event.target.value); invalidate(); }} /></label>
+        <label>Completion budget (tokens) <input type="number" min={minCompletionBudget} value={budget} aria-invalid={!validBudget}
+          onChange={event => { setBudget(event.target.value); invalidate(); }} />
+          {!validBudget && <small className="hint">Enter a whole number of at least {minCompletionBudget} tokens.</small>}
+        </label>
       </div>
       <div className="actions">
         <button type="button" onClick={() => void analysis.loadModels()}>{analysis.models.length ? 'Refresh models' : 'Load vision models'}</button>
