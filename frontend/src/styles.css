@@ -566,6 +566,42 @@ dd { margin: 0; font-weight: 600; }
   width: 100%;
   min-width: 0;
 }
+.image-analysis-progress {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-block: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--active-border);
+  border-inline-start: 3px solid var(--green);
+  border-radius: 8px;
+  background: var(--suggestion);
+}
+.image-analysis-progress .record-spinner {
+  flex: 0 0 1.35rem;
+  width: 1.35rem;
+  height: 1.35rem;
+  margin-block-start: 0.12rem;
+}
+.image-analysis-progress-details { flex: 1 1 15rem; min-width: 0; }
+.image-analysis-progress h4 { margin: 0 0 0.25rem; font-size: 1rem; }
+.image-analysis-progress p { margin: 0; overflow-wrap: anywhere; }
+.image-analysis-progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.9rem;
+  padding-top: 0.6rem;
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.image-analysis-progress button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: default;
+  border-color: var(--line);
+}
+.image-analysis-progress .image-analysis-stop-error { margin-top: 0.6rem; color: var(--error); }
 .appearance-observation {
   border-block-start: 1px solid var(--line);
   padding-block: 0.75rem;

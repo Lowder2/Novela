@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, type ChapterSummary, type Model } from './api';
 import { encodeFile } from './BibleImport';
-import { AnalysisRequest, AnalysisUsage, useProfileAnalysis, type AnalysisResult, type VisualImage } from './ProfileAnalysis';
+import { AnalysisRequest, AnalysisUsage, useProfileAnalysis, type AnalysisPreview, type AnalysisResult, type VisualImage } from './ProfileAnalysis';
 import type { ProfileDetails } from './CharacterProfile';
 
 type Observation = {
@@ -33,6 +33,48 @@ function UploadThumbnail({ file }: { file: File }) {
   return url && <img src={url} alt={file.name} />;
 }
 
+function ImageAnalysisProgress({ request, started, stopping, issue, onStop }: {
+  request: AnalysisPreview; started: boolean; stopping: boolean; issue: string; onStop: () => void;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    panel.current?.focus();
+    const start = performance.now();
+    const timer = window.setInterval(() => setElapsed(Math.floor((performance.now() - start) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const views = request.images?.length ?? 0;
+  const duration = Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0');
+  return <div className="image-analysis-progress" role="group" aria-labelledby={titleId} ref={panel} tabIndex={-1}>
+    <span className="record-spinner" aria-hidden="true" />
+    <div className="image-analysis-progress-details">
+      <div role="status">
+        <h4 id={titleId}>{stopping ? 'Stopping image analysis…' : started ? 'Analyzing reference images…' : 'Starting image analysis…'}</h4>
+        <p>{stopping ? 'Waiting for the current provider response to finish.' :
+          started ? 'Appearance suggestions will appear here when the analysis finishes.' :
+          'Preparing to send the approved images to the selected model.'}</p>
+      </div>
+      <p className="image-analysis-progress-meta">
+        {views > 0 && <span>{views} {views === 1 ? 'image' : 'images'}</span>}
+        <span>{request.model}</span>
+        <span>Elapsed {duration}</span>
+      </p>
+      {issue && <p role="alert" className="image-analysis-stop-error">Could not stop the analysis. {issue}</p>}
+    </div>
+    <button type="button" aria-disabled={!started || stopping}
+      onClick={() => { if (started && !stopping) onStop(); }}>Stop image analysis</button>
+  </div>;
+}
+
+const resultStatus: Record<string, string> = {
+  completed: 'Analysis complete',
+  cancelled: 'Analysis stopped',
+  incomplete: 'Analysis incomplete',
+  failed: 'Analysis failed',
+};
+
 export function VisualReferences({ path, workspaceId, completionSettingsKey, models, preferredModel, chapters,
   chapterId, canApply, onApply }: {
   path: string; workspaceId: string; completionSettingsKey: string; models: Model[] | null; preferredModel: string;
@@ -54,6 +96,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const [choices, setChoices] = useState<Record<number, Choice>>({});
   const [appliedRuns, setAppliedRuns] = useState<string[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
+  const resultHeading = useRef<HTMLHeadingElement>(null);
   const heading = useId();
   const query = '?path=' + encodeURIComponent(path);
   const workspaceQuery = '&workspace_id=' + encodeURIComponent(workspaceId);
@@ -67,7 +110,14 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const tooMany = !!model && count > (model.vision_image_limit ?? 0);
   const canPrepare = canApply && !!model && count > 0 && !tooMany && /^[0-9]+$/.test(budget)
     && Number(budget) >= 128 && Number(budget) <= defaultCompletionBudget;
+  const selectableChoices = run?.format_version === 2 ? run.proposals.flatMap((item, index): Choice[] =>
+    item.value && !item.ambiguous ? [{
+      index, value: item.value, chapter_id: item.destination !== 'appearance' ? runStateChapter?.id ?? '' : '',
+      phase: 'opening', approve_conflict: false,
+    }] : []) : [];
+  const defaultChoices = Object.fromEntries(selectableChoices.map(choice => [choice.index, choice]));
   const decisions = Object.values(choices);
+  const allSelected = selectableChoices.length > 0 && decisions.length === selectableChoices.length;
   const readyToSave = run && decisions.length > 0 && decisions.every(choice => {
     const item = run.proposals[choice.index];
     return choice.value.trim() && (!item.field_id || (choice.approve_conflict && choice.chapter_id))
@@ -92,6 +142,12 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
     setRuns(previous => [result, ...previous.filter(item => item.run_id !== result.run_id)]);
     setChoices({});
   }, [analysis.result]);
+
+  useEffect(() => {
+    if (run && run === analysis.result && document.activeElement === document.body) {
+      resultHeading.current?.focus();
+    }
+  }, [run, analysis.result]);
 
   function invalidate() { analysis.setPreview(undefined); setNotice(''); }
   function addFiles(files: File[]) {
@@ -148,7 +204,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
     addFiles(Array.from(event.clipboardData.files));
   }}>
     <h3 id={heading} tabIndex={-1}>Analyze character appearance</h3>
-    {analysis.issue && <p role="alert" className="notice">{analysis.issue}</p>}
+    {analysis.issue && !analysis.activeRequest && <p role="alert" className="notice">{analysis.issue}</p>}
     {notice && <p role="status" className="notice">{notice}</p>}
     <fieldset disabled={analysis.busy}>
       <div className="image-drop" data-dragging={dragging}
@@ -224,7 +280,8 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
       <label>Additional instructions (optional) <textarea rows={3} value={instruction} maxLength={2000}
         onChange={event => { setInstruction(event.target.value); invalidate(); }} /></label>
       {!canApply && <p className="hint">Save your character edits before preparing an analysis of the saved appearance.</p>}
-      <button type="button" className="primary" disabled={!canPrepare} onClick={() => void prepare()}>Preview analysis request</button>
+      {!analysis.activeRequest && <button type="button" className="primary" disabled={!canPrepare}
+        onClick={() => void prepare()}>Preview analysis request</button>}
       {analysis.preview && <>
         {previewStateChapter && <p className="hint">Chapter-state suggestions for {previewStateChapter.title}</p>}
         <div className="visual-references">
@@ -245,11 +302,9 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
           onSend={() => void analysis.approve()} onDiscard={invalidate} sendDisabled={!canApply} />
       </>}
     </fieldset>
-    {analysis.runId && <div className="actions">
-      <p role="status">Analyzing reference images…</p>
-      <button type="button" onClick={() => void analysis.cancel()}>Stop image analysis</button>
-    </div>}
-    {runs.length > 0 && <label>Past image analyses <select value={run?.run_id ?? ''} disabled={analysis.busy}
+    {analysis.activeRequest && <ImageAnalysisProgress request={analysis.activeRequest} started={!!analysis.runId}
+      stopping={analysis.stopping} issue={analysis.issue} onStop={() => void analysis.cancel()} />}
+    {!analysis.activeRequest && runs.length > 0 && <label>Past image analyses <select value={run?.run_id ?? ''} disabled={analysis.busy}
       onChange={event => { setRun(runs.find(item => item.run_id === event.target.value)); setChoices({}); }}>
       <option value="">Choose a run</option>
       {runs.map(item => <option key={item.run_id} value={item.run_id}>
@@ -257,15 +312,24 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
       </option>)}
     </select></label>}
     {run && <section className="optional">
-      <h4>Appearance suggestions</h4>
-      <p role="status">{run.status} {run.error?.message}<AnalysisUsage result={run} /></p>
+      <h4 ref={resultHeading} tabIndex={-1}>Appearance suggestions</h4>
+      <p role="status">{resultStatus[run.status] ?? run.status}{run.error?.message && ' · ' + run.error.message}
+        <AnalysisUsage result={run} /></p>
       {!!run.discarded && <p className="hint">Skipped {run.discarded} unsupported or malformed observations.</p>}
       {run.status === 'completed' && !run.proposals.length && <p>No usable features were observed.</p>}
       <fieldset disabled={analysis.busy || appliedRuns.includes(run.run_id)}>
+        {selectableChoices.length > 0 && <label className="context-choice">
+          <input type="checkbox" checked={allSelected} ref={input => {
+            if (input) input.indeterminate = decisions.length > 0 && !allSelected;
+          }} onChange={event => {
+            const checked = event.target.checked;
+            setChoices(previous => checked ? { ...defaultChoices, ...previous } : {});
+          }} />Select all suggestions
+        </label>}
         {run.proposals.map((item, index) => {
           const choice = choices[index];
           const state = item.destination !== 'appearance';
-          const canSelect = run.format_version === 2 && !!item.value && !item.ambiguous;
+          const defaultChoice = defaultChoices[index];
           return <div className="appearance-observation" key={index}>
             <div className="actions">
               <strong>{item.field}</strong>
@@ -281,15 +345,14 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
             </div>
             {item.ambiguous && <p className="hint">Several saved fields match. Resolve the duplicate labels in Edit appearance.</p>}
             {item.competing_views && <p className="hint">Other selected views show a different value.</p>}
-            {canSelect && <label className="context-choice"><input type="checkbox" checked={!!choice} onChange={event => {
-              if (event.target.checked) {
-                setChoices({ ...choices, [index]: { index, value: item.value,
-                  chapter_id: state ? runStateChapter?.id ?? '' : '', phase: 'opening', approve_conflict: false } });
-              } else {
-                const next = { ...choices };
-                delete next[index];
-                setChoices(next);
-              }
+            {defaultChoice && <label className="context-choice"><input type="checkbox" checked={!!choice} onChange={event => {
+              const checked = event.target.checked;
+              setChoices(previous => {
+                const next = { ...previous };
+                if (checked) next[index] = defaultChoice;
+                else delete next[index];
+                return next;
+              });
             }} />{item.field_id ? 'Review change to ' + item.field : 'Include ' + item.field}</label>}
             {choice && <>
               <label>Value for {item.field} <textarea rows={2} maxLength={1000} value={choice.value}
