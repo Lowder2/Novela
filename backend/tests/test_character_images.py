@@ -89,8 +89,9 @@ def test_approved_multiple_views_classify_and_apply_without_overwriting(workspac
     service.refresh_models()
     view = service.character_analysis.prepare_visual(VisualAnalysis(
         path=MIRA, model=MODEL, images=[front["id"], side["id"]], uploads=[back],
-        instruction="Focus on the eyes and silhouette.", include_state=True, max_completion_tokens=1200,
+        instruction="Focus on the eyes and silhouette.", state_chapter_id="lantern", max_completion_tokens=1200,
     ))
+    assert view["state_chapter_id"] == "lantern"
     assert view["estimated_image_tokens"] == 768
     assert view["estimated_input_tokens"] == view["estimated_text_tokens"] + 768
     limit = 900 if limits_enabled else 1200
@@ -115,6 +116,7 @@ def test_approved_multiple_views_classify_and_apply_without_overwriting(workspac
     result = list(service.character_analysis.stream(view["approval_id"]))[-1][1]
     assert result["status"] == "incomplete" and result["estimated_cost_usd"] == pytest.approx(.000605)
     assert result["usage"]["image_tokens"] == 200
+    assert result["state_chapter_id"] == "lantern"
     assert result["discarded"] == 3
     eyes, scales, freckles, pupils, coat, boots = result["proposals"]
     assert (eyes["field"], eyes["field_id"], eyes["assessment"]) == ("Eye Colour", "eyes", "conflict")
@@ -183,7 +185,11 @@ def test_single_upload_resized_preserves_original_and_populates_empty_profile(wo
     service.refresh_models()
     options = VisualAnalysis(path=MIRA, model=MODEL, uploads=[source])
     original_view = service.character_analysis.prepare_visual(options)
-    view = service.character_analysis.prepare_visual(options.model_copy(update={"resize_to": 512}))
+    assert original_view["request_preview"]["max_completion_tokens"] == 4096
+    view = service.character_analysis.prepare_visual(VisualAnalysis(
+        path=MIRA, model=MODEL, uploads=[source], resize_to=512, max_completion_tokens=4096,
+    ))
+    assert view["max_completion_tokens"] == 4096
     assert view["estimated_image_tokens"] < original_view["estimated_image_tokens"]
     assert view["estimated_cost_usd"] < original_view["estimated_cost_usd"]
     mime, sent = service.character_analysis.preview_visual_image(view["approval_id"], 0)
@@ -253,6 +259,8 @@ def test_invalid_models_capacity_and_stale_approval(workspace):
         service.character_analysis.prepare_visual(options)
     provider.catalog = [catalog()]
     service.refresh_models()
+    with pytest.raises(WorkspaceError, match="canonical chapter"):
+        service.character_analysis.prepare_visual(options.model_copy(update={"state_chapter_id": "crossing"}))
     view = service.character_analysis.prepare_visual(options)
     provider.catalog = [catalog(multiple=False)]
     with pytest.raises(GenerationError, match="capabilities changed"):

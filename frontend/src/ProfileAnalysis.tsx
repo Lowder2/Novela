@@ -7,11 +7,12 @@ export type VisualImage = { id: string; name: string; label: string; mime: strin
   sent_sha256?: string; sent_width?: number; sent_height?: number; sent_bytes?: number };
 
 export type AnalysisPreview = { approval_id: string; provider_url: string; model: string; structured?: boolean;
-  warning?: string; warnings?: string[]; response_label?: string; images?: VisualImage[];
+  warning?: string; warnings?: string[]; response_label?: string; images?: VisualImage[]; state_chapter_id?: string | null;
   request_preview: object; max_completion_tokens: number | null; estimated_cost_usd: number | null;
   max_cost_usd: number | null; estimated_input_tokens: number; estimated_text_tokens?: number; estimated_image_tokens?: number };
 export type AnalysisResult<T> = { run_id: string; status: string; started_at?: string; proposals: T[]; estimated_cost_usd: number | null;
-  usage?: Record<string, number | null>; error?: { message: string } | null; format_version?: number; discarded?: number };
+  usage?: Record<string, number | null>; error?: { message: string } | null; format_version?: number; discarded?: number;
+  state_chapter_id?: string | null };
 
 export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey: string, catalog?: Model[] | null) {
   const [refreshed, setModels] = useState<Model[]>();

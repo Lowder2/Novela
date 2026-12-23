@@ -559,6 +559,13 @@ dd { margin: 0; font-weight: 600; }
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
   gap: 0 0.75rem;
 }
+.appearance-options > label { min-width: 0; }
+.appearance-options > label > :is(select, input),
+.appearance-state-chapter > select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
 .appearance-observation {
   border-block-start: 1px solid var(--line);
   padding-block: 0.75rem;
