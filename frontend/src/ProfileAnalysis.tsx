@@ -22,6 +22,8 @@ export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey
   const [issue, setIssue] = useState('');
   const [busy, setBusy] = useState(false);
   const [runId, setRunId] = useState('');
+  const [activeRequest, setActiveRequest] = useState<AnalysisPreview>();
+  const [stopping, setStopping] = useState(false);
   const controller = useRef<AbortController>(null);
   const preview = prepared?.settingsKey === completionSettingsKey ? prepared.value : undefined;
 
@@ -47,8 +49,9 @@ export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey
     });
   }
   async function approve() {
-    if (!preview) return;
+    if (!preview || controller.current) return;
     const approval = preview.approval_id;
+    setActiveRequest(preview);
     setPreview(undefined);
     const abort = new AbortController();
     controller.current = abort;
@@ -56,17 +59,34 @@ export function useProfileAnalysis<T>(workspaceId: string, completionSettingsKey
       try {
         await streamApproval<AnalysisResult<T>>('/character-analysis', approval, workspaceId, abort.signal, event => {
           if (event.kind === 'start') setRunId(event.data.run_id);
-          if (event.kind === 'done') setResult(event.data);
+          if (event.kind === 'done') {
+            setIssue('');
+            setResult(event.data);
+          }
         });
-      } finally { setRunId(''); controller.current = null; }
+      } finally {
+        setRunId('');
+        setActiveRequest(undefined);
+        setStopping(false);
+        controller.current = null;
+      }
     });
   }
   async function cancel() {
-    if (!runId) return;
-    try { await api('/generations/' + runId + '/cancel', {}, workspaceId); }
-    catch (error) { setIssue(errorMessage(error)); }
+    const activeController = controller.current;
+    if (!activeController || !runId || stopping) return;
+    setStopping(true);
+    setIssue('');
+    try {
+      await api('/generations/' + runId + '/cancel', {}, workspaceId);
+    } catch (error) {
+      if (controller.current !== activeController) return;
+      setStopping(false);
+      setIssue(errorMessage(error));
+    }
   }
-  return { models, preview, result, issue, busy, runId, loadModels, prepare, approve, cancel, setPreview, setIssue, act };
+  return { models, preview, result, issue, busy, runId, activeRequest, stopping,
+    loadModels, prepare, approve, cancel, setPreview, setIssue, act };
 }
 
 export function AnalysisRequest({ value, sendLabel, onSend, onDiscard, sendDisabled }: {
@@ -157,7 +177,9 @@ export function TextProfileAnalysis({ path, original, chapters, workspaceId, com
       {analysis.preview && <AnalysisRequest value={analysis.preview} onSend={() => void analysis.approve()}
         onDiscard={discard} sendLabel="Approve and send selected text" />}
     </fieldset>
-    {analysis.runId && <button onClick={() => void analysis.cancel()}>Stop profile analysis</button>}
+    {analysis.runId && <button type="button" disabled={analysis.stopping} onClick={() => void analysis.cancel()}>
+      {analysis.stopping ? 'Stopping profile analysis…' : 'Stop profile analysis'}
+    </button>}
     {analysis.result && <>
       <p role="status">{analysis.result.status} {analysis.result.error?.message}<AnalysisUsage result={analysis.result} /></p>
       {analysis.result.proposals.map((item, index) => <div className="notice" key={index}>
