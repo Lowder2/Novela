@@ -21,6 +21,7 @@ const imageRoute = '/character-images';
 const analysisRoute = '/character-analysis/visual';
 const acceptedImages = 'image/png,image/jpeg,image/webp';
 const mib = 1024 * 1024;
+const defaultCompletionBudget = 4096;
 
 function UploadThumbnail({ file }: { file: File }) {
   const [url, setUrl] = useState('');
@@ -43,9 +44,9 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const [selected, setSelected] = useState<string[]>([]);
   const [chosenModel, setChosenModel] = useState<string>();
   const [instruction, setInstruction] = useState('');
-  const [includeState, setIncludeState] = useState(false);
+  const [stateChapterId, setStateChapterId] = useState('');
   const [resize, setResize] = useState('');
-  const [budget, setBudget] = useState('1024');
+  const [budget, setBudget] = useState(String(defaultCompletionBudget));
   const [dragging, setDragging] = useState(false);
   const [notice, setNotice] = useState('');
   const [runs, setRuns] = useState<AnalysisResult<Observation>[]>([]);
@@ -57,12 +58,15 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const query = '?path=' + encodeURIComponent(path);
   const workspaceQuery = '&workspace_id=' + encodeURIComponent(workspaceId);
   const canonical = chapters.filter(chapter => chapter.canon_status === 'canonical');
+  const selectedStateChapter = canonical.find(chapter => chapter.id === stateChapterId);
+  const previewStateChapter = canonical.find(chapter => chapter.id === analysis.preview?.state_chapter_id);
+  const runStateChapter = canonical.find(chapter => chapter.id === run?.state_chapter_id);
   const modelOptions = analysis.models.filter(item => item.offline !== true && !!item.vision_image_limit);
   const model = modelOptions.find(item => item.id === (chosenModel ?? preferredModel.trim()));
   const count = selected.length + uploads.length;
   const tooMany = !!model && count > (model.vision_image_limit ?? 0);
   const canPrepare = canApply && !!model && count > 0 && !tooMany && /^[0-9]+$/.test(budget)
-    && Number(budget) >= 128 && Number(budget) <= 4000;
+    && Number(budget) >= 128 && Number(budget) <= defaultCompletionBudget;
   const decisions = Object.values(choices);
   const readyToSave = run && decisions.length > 0 && decisions.every(choice => {
     const item = run.proposals[choice.index];
@@ -128,7 +132,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
     setRun(undefined);
     setChoices({});
     await analysis.prepare(analysisRoute + '/preview', async () => ({
-      path, model: model.id, images: selected, instruction, include_state: includeState,
+      path, model: model.id, images: selected, instruction, state_chapter_id: selectedStateChapter?.id ?? null,
       resize_to: resize ? Number(resize) : null, max_completion_tokens: Number(budget),
       uploads: await Promise.all(uploads.map(async ({ file }) => ({ name: file.name, encoded: await encodeFile(file) }))),
     }));
@@ -200,7 +204,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
           <option value="">Original dimensions</option>
           {[512, 768, 1024, 1536, 2048].map(size => <option key={size} value={size}>{size} px longest side</option>)}
         </select></label>
-        <label>Completion budget (tokens) <input type="number" min={128} max={4000} value={budget}
+        <label>Completion budget (tokens) <input type="number" min={128} max={defaultCompletionBudget} value={budget}
           onChange={event => { setBudget(event.target.value); invalidate(); }} /></label>
       </div>
       <div className="actions">
@@ -209,14 +213,20 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
       </div>
       {tooMany && <p className="notice">Remove images or choose a model that supports this many views.</p>}
       {!modelOptions.length && <p className="hint">Load the provider catalog to see available vision models.</p>}
-      <label className="context-choice"><input type="checkbox" checked={includeState} onChange={event => {
-        setIncludeState(event.target.checked); invalidate();
-      }} />Suggest clothing, accessories, and equipment for chapter state</label>
+      <label className="appearance-state-chapter">Chapter for clothing, accessories, and equipment
+        <select value={selectedStateChapter?.id ?? ''} disabled={!canonical.length} onChange={event => {
+          setStateChapterId(event.target.value); invalidate();
+        }}>
+          <option value="">{canonical.length ? 'Skip chapter-state suggestions' : 'No canonical chapters available'}</option>
+          {canonical.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.title}</option>)}
+        </select>
+      </label>
       <label>Additional instructions (optional) <textarea rows={3} value={instruction} maxLength={2000}
         onChange={event => { setInstruction(event.target.value); invalidate(); }} /></label>
       {!canApply && <p className="hint">Save your character edits before preparing an analysis of the saved appearance.</p>}
       <button type="button" className="primary" disabled={!canPrepare} onClick={() => void prepare()}>Preview analysis request</button>
       {analysis.preview && <>
+        {previewStateChapter && <p className="hint">Chapter-state suggestions for {previewStateChapter.title}</p>}
         <div className="visual-references">
           {analysis.preview.images?.map((image, index) => <figure className="visual-reference" key={image.id}>
             <img alt={image.label || image.name} src={'/api' + analysisRoute + '/preview/' + analysis.preview?.approval_id +
@@ -259,7 +269,9 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
           return <div className="appearance-observation" key={index}>
             <div className="actions">
               <strong>{item.field}</strong>
-              <span className="hint">{state && item.destination ? 'Chapter state' : item.assessment ? assessments[item.assessment] : item.visibility}</span>
+              <span className="hint">{state && item.destination
+                ? 'Chapter state' + (runStateChapter ? ' · ' + runStateChapter.title : '')
+                : item.assessment ? assessments[item.assessment] : item.visibility}</span>
             </div>
             <div className="bible-comparison visual-comparison">
               {item.existing.length > 0 && <div><h5>Saved appearance</h5><p>{item.existing.join(' · ')}</p></div>}
@@ -271,7 +283,8 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
             {item.competing_views && <p className="hint">Other selected views show a different value.</p>}
             {canSelect && <label className="context-choice"><input type="checkbox" checked={!!choice} onChange={event => {
               if (event.target.checked) {
-                setChoices({ ...choices, [index]: { index, value: item.value, chapter_id: '', phase: 'opening', approve_conflict: false } });
+                setChoices({ ...choices, [index]: { index, value: item.value,
+                  chapter_id: state ? runStateChapter?.id ?? '' : '', phase: 'opening', approve_conflict: false } });
               } else {
                 const next = { ...choices };
                 delete next[index];

@@ -37,7 +37,7 @@ from .workspace import Workspace
 FIELDS = {label: group for group, labels in PROFILE_GROUPS.items() for label in labels}
 OPERATION = "character_profile_analysis"
 VISUAL_VERSION = 2
-DEFAULT_VISUAL_BUDGET = 1024
+DEFAULT_VISUAL_BUDGET = 4096
 
 
 class StrictModel(BaseModel):
@@ -73,8 +73,9 @@ class VisualAnalysis(StrictModel):
     uploads: list[UploadedImage] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
     instruction: str = Field(default="", max_length=2000)
     include_state: bool = False
+    state_chapter_id: str | None = None
     resize_to: int | None = Field(default=None, ge=256, le=4096)
-    max_completion_tokens: int | None = Field(default=None, ge=128, le=4000)
+    max_completion_tokens: int | None = Field(default=None, ge=128, le=DEFAULT_VISUAL_BUDGET)
 
 
 class VisualDecision(StrictModel):
@@ -174,9 +175,15 @@ class CharacterAnalysis:
                 raise GenerationError("Select a catalog-confirmed vision model that supports the selected image count.")
             doc = workspace.read(options.path)
             profile = read_profile(doc)
+            if options.state_chapter_id is not None:
+                chapter = workspace.chapters.get(options.state_chapter_id)
+                if chapter is None or chapter.metadata["canon_status"] != "canonical":
+                    raise WorkspaceError("Choose a canonical chapter for clothing and equipment suggestions.")
+            include_state = options.include_state or options.state_chapter_id is not None
             rows, images = select_images(workspace, doc.path, options.images, options.uploads, options.resize_to)
             binding = {"mode": "vision", "format_version": VISUAL_VERSION, "path": doc.path, "entry_sha256": doc.sha256,
-                       "project": workspace.project.sha256, "images": rows, "include_state": options.include_state}
+                       "project": workspace.project.sha256, "images": rows, "include_state": include_state,
+                       "state_chapter_id": options.state_chapter_id}
             comparison = [{key: field[key] for key in ("field", "group", "value")}
                           for field in comparison_fields(workspace, profile) if field["visibility"] != "private"]
             saved = canonical_json(comparison).decode("utf-8")
@@ -184,7 +191,7 @@ class CharacterAnalysis:
                 ensure_free_text(saved + "\n" + options.instruction, blocked_values(profile, private_only=True))
             user = (
                 f"Images follow in order, numbered 1 through {len(images)}.\n"
-                f"Include clothing, accessories, equipment and temporary presentation: {'yes' if options.include_state else 'no'}.\n"
+                f"Include clothing, accessories, equipment and temporary presentation: {'yes' if include_state else 'no'}.\n"
                 f"Saved appearance for comparison (reference data):\n{saved}"
             )
             if options.instruction.strip():
@@ -211,6 +218,7 @@ class CharacterAnalysis:
                 "request_preview": payload, "response_label": "Markdown", "images": rows, "image_limit": image_limit,
                 "estimated_input_tokens": tokens, "estimated_text_tokens": text_tokens,
                 "estimated_image_tokens": image_tokens, "max_completion_tokens": limit,
+                "state_chapter_id": options.state_chapter_id,
                 "context_capacity": model.context_capacity, "estimated_cost_usd": budget["estimated_cost_usd"],
                 "max_cost_usd": budget["max_cost_usd"],
                 "warnings": ["Image token and cost estimates use the dimensions shown. Provider tokenization may differ."],
@@ -407,6 +415,7 @@ class CharacterAnalysis:
         visual = pending.binding["mode"] == "vision"
         if visual:
             result["format_version"] = VISUAL_VERSION
+            result["state_chapter_id"] = pending.binding["state_chapter_id"]
         _write_result(directory, result)
         text = ""
         try:
