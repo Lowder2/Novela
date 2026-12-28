@@ -9,13 +9,15 @@ type Observation = {
   assessment?: 'new' | 'consistent' | 'conflict' | 'uncertain';
   destination?: 'appearance' | 'outfit' | 'presentation';
   field_id?: string | null; ambiguous?: boolean; competing_views?: boolean;
+  legacy?: string[]; legacy_evidence?: string; canon_discrepancy?: boolean;
+  locked?: boolean; private_match?: boolean; manual_review?: boolean; canon_value?: string | null;
   images?: (VisualImage & { view: number })[];
   image_label?: string; visibility?: string;
 };
 type Choice = { index: number; value: string; chapter_id: string; phase: 'opening' | 'ending'; approve_conflict: boolean };
 type Upload = { id: string; file: File };
 const assessments = {
-  new: 'New field', consistent: 'Consistent information', conflict: 'Conflicting information', uncertain: 'Uncertain observation',
+  new: 'New information', consistent: 'Matches existing canon', conflict: 'Conflicting observation', uncertain: 'Uncertain observation',
 };
 const imageRoute = '/character-images';
 const analysisRoute = '/character-analysis/visual';
@@ -23,6 +25,7 @@ const acceptedImages = 'image/png,image/jpeg,image/webp';
 const mib = 1024 * 1024;
 const defaultCompletionBudget = 4096;
 const minCompletionBudget = 128;
+const visualFormatVersion = 3;
 
 function UploadThumbnail({ file }: { file: File }) {
   const [url, setUrl] = useState('');
@@ -86,6 +89,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [chosenModel, setChosenModel] = useState<string>();
+  const [effort, setEffort] = useState('');
   const [instruction, setInstruction] = useState('');
   const [stateChapterId, setStateChapterId] = useState('');
   const [resize, setResize] = useState('');
@@ -107,15 +111,19 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
   const runStateChapter = canonical.find(chapter => chapter.id === run?.state_chapter_id);
   const modelOptions = analysis.models.filter(item => item.offline !== true && !!item.vision_image_limit);
   const model = modelOptions.find(item => item.id === (chosenModel ?? preferredModel.trim()));
+  const effortOptions = model?.reasoning_effort_options ?? [];
+  const selectedEffort = effortOptions.includes(effort) ? effort : '';
   const count = selected.length + uploads.length;
   const tooMany = !!model && count > (model.vision_image_limit ?? 0);
   const completionBudget = Number(budget);
   const validBudget = /^[0-9]+$/.test(budget) && Number.isSafeInteger(completionBudget)
     && completionBudget >= minCompletionBudget;
   const canPrepare = canApply && !!model && count > 0 && !tooMany && validBudget;
-  const selectableChoices = run?.format_version === 2 ? run.proposals.flatMap((item, index): Choice[] =>
-    item.value && !item.ambiguous ? [{
-      index, value: item.value, chapter_id: item.destination !== 'appearance' ? runStateChapter?.id ?? '' : '',
+  const selectableChoices = run?.format_version === visualFormatVersion ? run.proposals.flatMap((item, index): Choice[] =>
+    item.value && !item.ambiguous && !item.locked && !item.private_match && !item.canon_discrepancy
+      && !item.manual_review && !(item.field_id && item.assessment === 'consistent')
+      && !(item.canon_value && item.competing_views) ? [{
+      index, value: item.canon_value ?? item.value, chapter_id: item.destination !== 'appearance' ? runStateChapter?.id ?? '' : '',
       phase: 'opening', approve_conflict: false,
     }] : []) : [];
   const defaultChoices = Object.fromEntries(selectableChoices.map(choice => [choice.index, choice]));
@@ -193,6 +201,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
     await analysis.prepare(analysisRoute + '/preview', async () => ({
       path, model: model.id, images: selected, instruction, state_chapter_id: selectedStateChapter?.id ?? null,
       resize_to: resize ? Number(resize) : null, max_completion_tokens: completionBudget,
+      reasoning_effort: selectedEffort || null,
       uploads: await Promise.all(uploads.map(async ({ file }) => ({ name: file.name, encoded: await encodeFile(file) }))),
     }));
   }
@@ -255,7 +264,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
         </div>
       </details>}
       <div className="appearance-options">
-        <label>Vision model <select value={model?.id ?? ''} onChange={event => { setChosenModel(event.target.value); invalidate(); }}>
+        <label>Vision model <select value={model?.id ?? ''} onChange={event => { setChosenModel(event.target.value); setEffort(''); invalidate(); }}>
           <option value="">Select a vision model</option>
           {modelOptions.map(item => <option key={item.id} value={item.id}>{item.id} · up to {item.vision_image_limit} images</option>)}
         </select></label>
@@ -263,18 +272,28 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
           <option value="">Original dimensions</option>
           {[512, 768, 1024, 1536, 2048].map(size => <option key={size} value={size}>{size} px longest side</option>)}
         </select></label>
-        <label>Completion budget (tokens) <input type="number" min={minCompletionBudget} value={budget} aria-invalid={!validBudget}
-          onChange={event => { setBudget(event.target.value); invalidate(); }} />
-          {!validBudget && <small className="hint">Enter a whole number of at least {minCompletionBudget} tokens.</small>}
-        </label>
       </div>
+      <details className="optional">
+        <summary>Advanced settings</summary>
+        <div className="appearance-options">
+          <label>Completion budget (tokens) <input type="number" min={minCompletionBudget} value={budget} aria-invalid={!validBudget}
+            onChange={event => { setBudget(event.target.value); invalidate(); }} />
+            {!validBudget && <small className="hint">Enter a whole number of at least {minCompletionBudget} tokens.</small>}
+          </label>
+          {effortOptions.length > 0 && <label>Reasoning effort <select value={selectedEffort}
+            onChange={event => { setEffort(event.target.value); invalidate(); }}>
+            <option value="">Model default</option>
+            {effortOptions.map(option => <option key={option} value={option}>{option}</option>)}
+          </select></label>}
+        </div>
+      </details>
       <div className="actions">
         <button type="button" onClick={() => void analysis.loadModels()}>{analysis.models.length ? 'Refresh models' : 'Load vision models'}</button>
         <span className="hint" role="status">{count} selected{model ? ' · up to ' + model.vision_image_limit : ''}</span>
       </div>
       {tooMany && <p className="notice">Remove images or choose a model that supports this many views.</p>}
       {!modelOptions.length && <p className="hint">Load the provider catalog to see available vision models.</p>}
-      <label className="appearance-state-chapter">Chapter for clothing, accessories, and equipment
+      <label className="appearance-state-chapter">Chapter for clothing, accessories, equipment, and presentation
         <select value={selectedStateChapter?.id ?? ''} disabled={!canonical.length} onChange={event => {
           setStateChapterId(event.target.value); invalidate();
         }}>
@@ -320,8 +339,15 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
       <h4 ref={resultHeading} tabIndex={-1}>Appearance suggestions</h4>
       <p role="status">{resultStatus[run.status] ?? run.status}{run.error?.message && ' · ' + run.error.message}
         <AnalysisUsage result={run} /></p>
-      {!!run.discarded && <p className="hint">Skipped {run.discarded} unsupported or malformed observations.</p>}
+      {!!run.rejected?.length ? <details className="optional">
+        <summary>Skipped observations ({run.rejected.length})</summary>
+        <ol>{run.rejected.map(({ reason, original }, index) => <li key={index}>
+          <p>{reason}</p><pre className="bible-source-text">{original}</pre>
+        </li>)}</ol>
+      </details> : !!run.discarded && <p className="hint">Skipped {run.discarded} observations.</p>}
       {run.status === 'completed' && !run.proposals.length && <p>No usable features were observed.</p>}
+      {run.format_version !== visualFormatVersion && run.proposals.length > 0 &&
+        <p className="hint">Prepare a fresh analysis to apply suggestions with current canon checks.</p>}
       <fieldset disabled={analysis.busy || appliedRuns.includes(run.run_id)}>
         {selectableChoices.length > 0 && <label className="context-choice">
           <input type="checkbox" checked={allSelected} ref={input => {
@@ -344,10 +370,19 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
             </div>
             <div className="bible-comparison visual-comparison">
               {item.existing.length > 0 && <div><h5>Saved appearance</h5><p>{item.existing.join(' · ')}</p></div>}
+              {(!!item.legacy?.length || item.legacy_evidence) && <div><h5>Legacy appearance</h5>
+                {item.legacy?.map(value => <p key={value}>{value}</p>)}
+                {item.legacy_evidence && <blockquote>{item.legacy_evidence}</blockquote>}
+              </div>}
               <div><h5>Image observation</h5><p>{item.value || 'Obscured in these views'}</p>
                 <small>{item.images?.map(image => 'View ' + image.view + ' · ' + (image.label || image.name)).join(', ') || item.image_label}</small>
                 <p className="hint">{item.evidence}</p></div>
             </div>
+            {item.canon_discrepancy && <p className="notice">Saved appearance values disagree. Review the saved appearance in the character editor.</p>}
+            {item.locked && <p className="hint">This saved value is locked for image analysis.</p>}
+            {item.private_match && <p className="hint">This observation matches a private field label.</p>}
+            {item.manual_review && !item.canon_discrepancy && <p className="hint">Review this legacy detail in the character editor.</p>}
+            {item.canon_value && !item.competing_views && <p className="hint">Copy existing legacy canon into a new structured field.</p>}
             {item.ambiguous && <p className="hint">Several saved fields match. Resolve the duplicate labels in Edit appearance.</p>}
             {item.competing_views && <p className="hint">Other selected views show a different value.</p>}
             {defaultChoice && <label className="context-choice"><input type="checkbox" checked={!!choice} onChange={event => {
@@ -358,9 +393,9 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
                 else delete next[index];
                 return next;
               });
-            }} />{item.field_id ? 'Review change to ' + item.field : 'Include ' + item.field}</label>}
+            }} />{item.field_id ? 'Review change to ' + item.field : (item.canon_value ? 'Copy saved ' : 'Include ') + item.field}</label>}
             {choice && <>
-              <label>Value for {item.field} <textarea rows={2} maxLength={1000} value={choice.value}
+              <label>Value for {item.field} <textarea rows={2} maxLength={1000} value={choice.value} readOnly={!!item.canon_value}
                 onChange={event => changeChoice(index, { value: event.target.value })} /></label>
               {(state || item.field_id) && <label>{state ? 'Available from chapter' : 'Record change after chapter'}
                 <select value={choice.chapter_id} onChange={event => changeChoice(index, { chapter_id: event.target.value })}>
@@ -377,7 +412,7 @@ export function VisualReferences({ path, workspaceId, completionSettingsKey, mod
             </>}
           </div>;
         })}
-        {run.format_version === 2 && run.proposals.length > 0 && <>
+        {run.format_version === visualFormatVersion && selectableChoices.length > 0 && <>
           {!canApply && <p className="hint">Save or discard your character edits before applying suggestions.</p>}
           <button className="primary" type="button" disabled={!canApply || !readyToSave} onClick={() =>
             void analysis.act(async () => {

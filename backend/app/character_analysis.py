@@ -27,16 +27,18 @@ from .generation import (
     _require_direct_path, _write_result,
 )
 from .metadata import WorkspaceError
-from .providers import PreparedCompletion, ProviderError, TextDelta, supports_response_schema, vision_image_limit
+from .providers import (
+    PreparedCompletion, ProviderError, TextDelta, reasoning_effort_options, supports_response_schema, vision_image_limit,
+)
 from .visual_appearance import (
-    INSTRUCTION as VISUAL_INSTRUCTION, MAX_SUGGESTIONS, comparison_fields, is_temporary, parse_observations, valid_value,
-    visual_field_key,
+    INSTRUCTION as VISUAL_INSTRUCTION, MAX_SUGGESTIONS, canon_discrepancies, comparison_fields, is_temporary,
+    parse_observations, valid_value, visual_field_key,
 )
 from .workspace import Workspace
 
 FIELDS = {label: group for group, labels in PROFILE_GROUPS.items() for label in labels}
 OPERATION = "character_profile_analysis"
-VISUAL_VERSION = 2
+VISUAL_VERSION = 3
 DEFAULT_VISUAL_BUDGET = 4096
 
 
@@ -72,10 +74,11 @@ class VisualAnalysis(StrictModel):
     images: list[str] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
     uploads: list[UploadedImage] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
     instruction: str = Field(default="", max_length=2000)
-    include_state: bool = False
+    include_state: bool = False  # Legacy callers may still send this flag. A chapter enables suggestions.
     state_chapter_id: str | None = None
     resize_to: int | None = Field(default=None, ge=256, le=4096)
     max_completion_tokens: int | None = Field(default=None, ge=128)
+    reasoning_effort: str | None = Field(default=None, min_length=1, max_length=40)
 
 
 class VisualDecision(StrictModel):
@@ -179,21 +182,28 @@ class CharacterAnalysis:
                 chapter = workspace.chapters.get(options.state_chapter_id)
                 if chapter is None or chapter.metadata["canon_status"] != "canonical":
                     raise WorkspaceError("Choose a canonical chapter for clothing and equipment suggestions.")
-            include_state = options.include_state or options.state_chapter_id is not None
+            include_state = options.state_chapter_id is not None
+            if options.reasoning_effort is not None and options.reasoning_effort not in reasoning_effort_options(model):
+                raise GenerationError("Choose a reasoning effort advertised for this vision model.")
             rows, images = select_images(workspace, doc.path, options.images, options.uploads, options.resize_to)
+            comparison, legacy_prose = comparison_fields(workspace, doc, profile)
             binding = {"mode": "vision", "format_version": VISUAL_VERSION, "path": doc.path, "entry_sha256": doc.sha256,
                        "project": workspace.project.sha256, "images": rows, "include_state": include_state,
-                       "state_chapter_id": options.state_chapter_id}
-            comparison = [{key: field[key] for key in ("field", "group", "value")}
-                          for field in comparison_fields(workspace, profile) if field["visibility"] != "private"]
-            saved = canonical_json(comparison).decode("utf-8")
+                       "state_chapter_id": options.state_chapter_id, "reasoning_effort": options.reasoning_effort,
+                       "canon_sha256": sha256(canonical_json([comparison, legacy_prose])).hexdigest()}
+            visible_canon = [{key: field[key] for key in ("field", "group", "value", "source", "locked")}
+                             for field in comparison if field["visibility"] != "private"]
+            saved = canonical_json(visible_canon).decode("utf-8")
             if profile:
-                ensure_free_text(saved + "\n" + options.instruction, blocked_values(profile, private_only=True))
+                ensure_free_text("\n".join((saved, legacy_prose, options.instruction)),
+                                 blocked_values(profile, private_only=True))
             user = (
                 f"Images follow in order, numbered 1 through {len(images)}.\n"
                 f"Include clothing, accessories, equipment and temporary presentation: {'yes' if include_state else 'no'}.\n"
                 f"Saved appearance for comparison (reference data):\n{saved}"
             )
+            if legacy_prose:
+                user += "\nOriginal legacy prose for appearance comparison (reference data):\n" + legacy_prose
             if options.instruction.strip():
                 user += "\nAuthor instructions:\n" + options.instruction.strip()
             requested_limit = options.max_completion_tokens or DEFAULT_VISUAL_BUDGET
@@ -202,9 +212,13 @@ class CharacterAnalysis:
             if settings.completion_limits_enabled:
                 limit = min(limit, settings.default_completion_tokens)
             warnings = ["Image token and cost estimates use the dimensions shown. Provider tokenization may differ."]
+            if discrepancies := canon_discrepancies(comparison):
+                warnings.append("Saved appearance values disagree for: " + ", ".join(discrepancies) + ".")
             if limit < requested_limit:
                 warnings.append(f"Your global completion ceiling reduces this request to {limit:,} tokens.")
-            request = self.service._provider.prepare_image_analysis(model, VISUAL_INSTRUCTION, user, images, limit)
+            request = self.service._provider.prepare_image_analysis(
+                model, VISUAL_INSTRUCTION, user, images, limit, reasoning_effort=options.reasoning_effort,
+            )
             payload = request.payload()
             parts = payload["messages"][1]["content"]
             payload["messages"][1]["content"] = parts[:1]
@@ -247,9 +261,12 @@ class CharacterAnalysis:
         workspace = Workspace(self.service._root)
         try:
             if binding["mode"] == "vision":
-                if (workspace.project.sha256 != binding["project"]
-                        or workspace.read(binding["path"]).sha256 != binding["entry_sha256"]):
+                doc = workspace.read(binding["path"])
+                if (workspace.project.sha256 != binding["project"] or doc.sha256 != binding["entry_sha256"]):
                     raise WorkspaceError("The project or character changed.")
+                comparison = comparison_fields(workspace, doc, read_profile(doc))
+                if sha256(canonical_json(comparison)).hexdigest() != binding["canon_sha256"]:
+                    raise WorkspaceError("The appearance comparison changed.")
                 for image in binding["images"]:
                     if image.get("relative_path"):
                         current, _ = image_bytes(workspace, binding["path"], image["id"])
@@ -279,10 +296,11 @@ class CharacterAnalysis:
         doc = workspace.read(binding["path"])
         if doc.sha256 != binding["entry_sha256"] or workspace.project.sha256 != binding["project"]:
             raise GenerationError("Character analysis sources changed. Prepare a fresh preview.")
-        profile = read_profile(doc)
-        rows, discarded = parse_observations(raw, binding["images"], comparison_fields(workspace, profile),
-                                             binding["include_state"])
-        result.update(proposals=rows, discarded=discarded)
+        comparison, legacy_prose = comparison_fields(workspace, doc, read_profile(doc))
+        if sha256(canonical_json([comparison, legacy_prose])).hexdigest() != binding["canon_sha256"]:
+            raise GenerationError("Character appearance sources changed. Prepare a fresh preview.")
+        rows, rejected = parse_observations(raw, binding["images"], comparison, legacy_prose, binding["include_state"])
+        result.update(proposals=rows, discarded=len(rejected), rejected=rejected)
         explicit_empty = bool(re.fullmatch(r"[.\s*_#]*no observations found[.\s*_]*", raw, re.I))
         if not rows and not explicit_empty and result["status"] == "completed":
             result.update(status="failed", error={"message": "The provider returned no usable Markdown observations."})
@@ -345,14 +363,21 @@ class CharacterAnalysis:
                 value = choice.value.strip()
                 if item["ambiguous"] or not item["value"] or not valid_value(value):
                     raise WorkspaceError("Choose an unambiguous field with a visible observation and a valid value.")
+                if item["locked"] or item["private_match"] or item["canon_discrepancy"] or item["manual_review"]:
+                    raise WorkspaceError("Review this protected or unresolved appearance in Edit appearance.")
+                if item["canon_value"] is not None:
+                    if item.get("competing_views") or value != item["canon_value"]:
+                        raise WorkspaceError("Only the exact saved legacy value can be copied into a structured field.")
                 chapter = workspace.chapters.get(choice.chapter_id)
                 if choice.chapter_id is not None and (chapter is None or chapter.metadata["canon_status"] != "canonical"):
                     raise WorkspaceError("Choose a canonical chapter for availability.")
                 identifier = f"visual-{run_id}-{choice.index}"
                 provenance = {"run_id": run_id, "images": item["images"], "evidence": item["evidence"],
                               "observed_value": item["value"], "assessment": item["assessment"]}
+                if item["canon_value"] is not None:
+                    provenance["legacy_value"] = item["canon_value"]
                 if item["destination"] != "appearance":
-                    if chapter is None:
+                    if not binding["state_chapter_id"] or chapter is None:
                         raise WorkspaceError("Choose the chapter where the clothing or equipment becomes available.")
                     history.changes.append(StateChange(
                         id=identifier, chapter_id=choice.chapter_id, phase=choice.phase, kind=item["destination"],
@@ -365,6 +390,8 @@ class CharacterAnalysis:
                 appearance_keys.add(key)
                 field = fields.get(item["field_id"])
                 if field:
+                    if field.locked or field.visibility == "private" or item["assessment"] == "consistent":
+                        raise WorkspaceError("This saved field is protected or already matches the observation.")
                     if not choice.approve_conflict or chapter is None:
                         raise WorkspaceError("Explicitly approve the existing-field change and choose its chapter.")
                     if (field.available_after is not None
@@ -393,7 +420,9 @@ class CharacterAnalysis:
             excerpt = self._verify_source(pending.binding)
             model = catalog_models(self.service.refresh_models()).get(pending.request.requested_model)
             visual = pending.binding["mode"] == "vision"
+            effort = pending.binding.get("reasoning_effort")
             if (model is None or (visual and len(pending.binding["images"]) > vision_image_limit(model))
+                    or (effort is not None and effort not in reasoning_effort_options(model))
                     or (not visual and supports_response_schema(model) != pending.structured)):
                 raise GenerationError("The model or its capabilities changed. Prepare a fresh preview.")
             self._bound_budget(model, pending.input_tokens, pending.completion_tokens)

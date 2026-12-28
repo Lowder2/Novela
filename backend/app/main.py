@@ -28,7 +28,7 @@ from .bible import (
 from . import bible_import, bible_migration, migration_review, workspace_trash
 from .character_analysis import ApplyObservations, TextAnalysis, VisualAnalysis
 from .character_images import MAX_ATTACHMENTS, MAX_ENCODED_IMAGE, attach_image, image_bytes, list_images, remove_image
-from .providers import vision_image_limit
+from .providers import reasoning_effort_options, vision_image_limit
 from .character_profiles import EditProfile, ProfileChoice, mapping_suggestions, profile_details, read_profile, save_profile
 from .chapter_records import (
     CharacterFactApproval, RecordLoreDraft, approve_character_facts, body_digest, chapter_profile_review, chapter_record,
@@ -1381,7 +1381,8 @@ def create_app(
             require_idle()
             return {"models": [
                 {"id": model.id, "context_capacity": model.context_capacity, "offline": model.offline,
-                 **({"vision_image_limit": min(vision_image_limit(model), MAX_ATTACHMENTS)} if vision_image_limit(model) else {})}
+                 **({"vision_image_limit": min(vision_image_limit(model), MAX_ATTACHMENTS)} if vision_image_limit(model) else {}),
+                 **({"reasoning_effort_options": efforts} if (efforts := reasoning_effort_options(model)) else {})}
                 for model in service.refresh_models()
             ]}
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Attribute } from './CharacterProfile';
 
-type AttributeInput = Pick<Attribute, 'group' | 'label' | 'value' | 'visibility' | 'available_after'>;
+type AttributeInput = Pick<Attribute, 'group' | 'label' | 'value' | 'visibility' | 'available_after' | 'locked'>;
 type Visibility = Attribute['visibility'];
 type AvailabilityChapter = { id: string; title: string };
 
@@ -17,12 +17,13 @@ function matches(first: AttributeInput, second: AttributeInput) {
   return !!first.label.trim() && key(first.label) === key(second.label) && key(first.group) === key(second.group);
 }
 
-function AttributeSettings({ attribute, onChange, proposal, chapters }: {
+function AttributeSettings({ attribute, onChange, proposal, chapters, canLock }: {
   attribute: AttributeInput; onChange: (changes: Partial<AttributeInput>) => void; proposal?: boolean;
   chapters?: AvailabilityChapter[];
+  canLock?: boolean;
 }) {
   return <details className="optional attribute-settings">
-    <summary>{proposal ? 'Group' : 'Group and visibility'}</summary>
+    <summary>{proposal ? 'Group' : canLock ? 'Attribute settings' : 'Group and visibility'}</summary>
     <div className="attribute-settings-fields">
       <label>Group <input value={attribute.group} maxLength={120}
         onChange={event => onChange({ group: event.target.value })} /></label>
@@ -30,6 +31,10 @@ function AttributeSettings({ attribute, onChange, proposal, chapters }: {
         onChange={event => onChange({ visibility: event.target.value as Visibility })}>
         {Object.entries(attributeVisibility).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>}
+      {canLock && <label className="context-choice">
+        <input type="checkbox" checked={attribute.locked ?? false}
+          onChange={event => onChange({ locked: event.target.checked })} />Lock for image analysis
+      </label>}
       {chapters && <label>Available after <select value={attribute.available_after ?? ''} onChange={event =>
         onChange({ available_after: event.target.value || null })}>
         <option value="">From the beginning</option>
@@ -100,6 +105,7 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
           <dd>
             {field.value.trim() ? renderMarkdown(field.value) : <span className="hint">No value</span>}
             {!renderProposal && field.visibility !== 'eligible' && <small className="hint">{attributeVisibility[field.visibility]}</small>}
+            {field.locked && <small className="hint">Locked for image analysis</small>}
             {field.available_after && <small className="hint">Available after {
               availabilityChapters?.find(chapter => chapter.id === field.available_after)?.title ?? field.available_after
             }</small>}
@@ -122,7 +128,7 @@ export function ProfileAttributes({ title, attributes, allAttributes, suggestion
             <label>Value <textarea ref={requestedField?.id === field.id ? requestedValue : undefined}
               rows={3} value={field.value} maxLength={12000}
               onChange={event => onUpdate({ ...field, value: event.target.value })} /></label>
-            <AttributeSettings attribute={field} proposal={!!renderProposal} chapters={availabilityChapters}
+            <AttributeSettings canLock={title === "Appearance" && !renderProposal} attribute={field} proposal={!!renderProposal} chapters={availabilityChapters}
               onChange={changes => onUpdate({ ...field, ...changes })} />
           </dd>}
         </div>;

@@ -2,6 +2,7 @@ import base64
 from hashlib import sha256
 from io import BytesIO
 from threading import Event
+import json
 
 import pytest
 
@@ -317,3 +318,149 @@ def test_invalid_visual_reference_bytes(workspace):
     with pytest.raises(WorkspaceError, match="4096 pixels"):
         attach_image(root, MIRA, label="", **upload(size=(4097, 1)))
     assert list_images(root, MIRA) == []
+
+
+def legacy_body(workspace, body):
+    path = workspace / MIRA
+    with path.open("a", encoding="utf-8") as entry:
+        entry.write("\n" + body)
+
+
+def visual_text(view):
+    return view["request_preview"]["messages"][1]["content"][0]["text"]
+
+
+def test_legacy_canon_is_sent_and_matching_fields_only_copy_saved_values(workspace):
+    legacy_body(workspace, """
+## Appearance
+- **Eyes:** Grey.
+- Tail scales: Silver
+- Height: 160 cm
+Her ears taper to points.
+Her pupils are ringed in copper.
+## Backstory
+Unselected backstory marker.
+""")
+    provider = MockVenice()
+    provider.catalog = [catalog()]
+    service = DraftGeneration(workspace, provider)
+    service.refresh_models()
+    options = VisualAnalysis(path=MIRA, model=MODEL, uploads=[upload()], include_state=True)
+    view = service.character_analysis.prepare_visual(options)
+    outgoing = visual_text(view)
+    assert all(value in outgoing for value in ("Grey.", "Silver", "160 cm", "Her ears taper to points."))
+    assert "Unselected backstory marker." not in outgoing and "presentation: no" in outgoing
+    assert '"source":"legacy"' in outgoing
+    assert provider.requests == []
+
+    provider.events = completed(
+        observation("Eye color", "grey")
+        + observation("Tail scales", "Gold")
+        + observation("Ears", "Tapered", "Tapered outlines visible.")
+          .replace("Assessment: certain", "Assessment: match") + "- Canon evidence: Her ears taper to points.\n"
+        + observation("Pupils", "Round", "The pupil outline seems circular.")
+        + observation("Jacket", "Blue jacket", kind="Clothing")
+        + observation("Height", "165 cm")
+        + "### Appearance: Horns\n- Value: Small\n- Images: 1",
+        status="incomplete",
+    )
+    result = list(service.character_analysis.stream(view["approval_id"]))[-1][1]
+    assert result["status"] == "incomplete" and len(provider.requests) == 1
+    eyes, scales, ears, pupils = result["proposals"]
+    assert (eyes["assessment"], eyes["canon_value"], eyes["field_id"]) == ("consistent", "Grey.", None)
+    assert scales["assessment"] == "conflict" and scales["manual_review"]
+    assert ears["assessment"] == "consistent" and ears["manual_review"]
+    assert ears["legacy_evidence"] == "Her ears taper to points."
+    assert pupils["assessment"] == "uncertain" and pupils["manual_review"]
+    assert ["disabled" in row["reason"] for row in result["rejected"]] == [True, False, False]
+    assert result["rejected"][-1]["original"] == "### Appearance: Horns\n- Value: Small\n- Images: 1"
+    history = service.character_analysis.visual_history(MIRA)
+    assert history[0]["rejected"] == result["rejected"]
+
+    apply = service.character_analysis.apply_visual
+    with pytest.raises(WorkspaceError, match="exact saved legacy value"):
+        apply(result["run_id"], ApplyObservations(decisions=[{"index": 0, "value": "Green"}]))
+    with pytest.raises(WorkspaceError, match="protected or unresolved"):
+        apply(result["run_id"], ApplyObservations(decisions=[{"index": 1, "value": "Gold", "approve_conflict": True}]))
+    saved = apply(result["run_id"], ApplyObservations(decisions=[{"index": 0, "value": "Grey."}]))
+    assert saved["profile"]["fields"][0]["value"] == "Grey."
+    assert "Tail scales: Silver" in saved["original"]
+
+
+def test_archived_legacy_conflicts_and_locks_protect_structured_canon(workspace):
+    legacy_body(workspace, "## Appearance\n### Eyes\nGrey\n- **Hair style:** Cropped undercut.\n"
+                           "- Secret cheek mark: Family secret\n")
+    options = profile_options(workspace)
+    options["profile"]["fields"].extend([
+        {"id": "iris", "label": "Eye color", "group": "Face and hair", "value": "Amber"},
+        {"id": "scales", "label": "Glass scales", "group": "Custom", "value": "Pale blue", "locked": True},
+        {"id": "secret-mark", "label": "Secret cheek mark", "group": "Custom", "visibility": "private", "value": "Family secret"},
+    ])
+    save_profile(Workspace(workspace), EditProfile.model_validate(options))
+    provider = MockVenice()
+    provider.catalog = [catalog()]
+    service = DraftGeneration(workspace, provider)
+    service.refresh_models()
+    view = service.character_analysis.prepare_visual(VisualAnalysis(path=MIRA, model=MODEL, uploads=[upload()]))
+    outgoing = visual_text(view)
+    assert all(value in outgoing for value in ("Grey", "Amber", "Glass scales", '"locked":true'))
+    assert "Family secret" not in outgoing and "Secret cheek mark" not in outgoing
+    assert any("values disagree for: Eye color" in warning for warning in view["warnings"])
+
+    provider.events = completed(
+        observation("Iris colour", "Amber") + observation("Glass scales", "Red")
+        + observation("Secret cheek mark", "Black star") + observation("Hair style", "Cropped undercut.")
+    )
+    result = list(service.character_analysis.stream(view["approval_id"]))[-1][1]
+    eyes, scales, private, hair = result["proposals"]
+    assert eyes["canon_discrepancy"] and eyes["assessment"] == "conflict"
+    assert eyes["existing"] == ["Amber"] and eyes["legacy"] == ["Grey"]
+    assert scales["locked"] and scales["assessment"] == "conflict"
+    assert private["private_match"] and private["existing"] == []
+    assert hair["assessment"] == "consistent"
+    before = (workspace / MIRA).read_bytes()
+    for index, value in enumerate(("Amber", "Red", "Black star", "Cropped undercut.")):
+        with pytest.raises(WorkspaceError, match="protected|already matches"):
+            service.character_analysis.apply_visual(result["run_id"], ApplyObservations(decisions=[
+                {"index": index, "value": value, "chapter_id": "lantern", "approve_conflict": True},
+            ]))
+    assert (workspace / MIRA).read_bytes() == before
+
+
+def test_visual_reasoning_effort_follows_catalog_and_requires_fresh_approval(workspace):
+    provider = MockVenice()
+    model = catalog()
+    capabilities = model.metadata["model_spec"]["capabilities"]
+    capabilities.update(supportsReasoningEffort=True, reasoningEffortOptions=["minimal", "high"])
+    provider.catalog = [model]
+    service = DraftGeneration(workspace, provider)
+    service.refresh_models()
+    options = VisualAnalysis(path=MIRA, model=MODEL, uploads=[upload(), upload("green")])
+    without_effort = service.character_analysis.prepare_visual(options)
+    assert "reasoning_effort" not in without_effort["request_preview"]
+    with pytest.raises(GenerationError, match="reasoning effort advertised"):
+        service.character_analysis.prepare_visual(options.model_copy(update={"reasoning_effort": "medium"}))
+    options = options.model_copy(update={"reasoning_effort": "minimal"})
+    view = service.character_analysis.prepare_visual(options)
+    assert view["request_preview"]["reasoning_effort"] == "minimal"
+    capabilities["reasoningEffortOptions"] = ["high"]
+    with pytest.raises(GenerationError, match="capabilities changed"):
+        list(service.character_analysis.stream(view["approval_id"]))
+    assert provider.requests == []
+
+    options = options.model_copy(update={"reasoning_effort": "high"})
+    view = service.character_analysis.prepare_visual(options)
+    provider.events = completed(
+        observation("Hair style", "Short braid") + observation("Hairstyle", "Short braid", images="2")
+        + observation("Saddle", "Leather saddle", kind="Appearance")
+        + observation("Legs", "56 cm") + observation("Intimate anatomy", "Unsupported")
+    )
+    result = list(service.character_analysis.stream(view["approval_id"]))[-1][1]
+    assert len(result["proposals"]) == len(provider.requests) == 1
+    hair = result["proposals"][0]
+    assert hair["field"] == "Hairstyle"
+    assert [image["view"] for image in hair["images"]] == [1, 2]
+    assert len(result["rejected"]) == 3
+    assert provider.requests[0].payload()["reasoning_effort"] == "high"
+    request = json.loads((workspace / "runs" / result["run_id"] / "request.json").read_bytes())
+    assert request["binding"]["reasoning_effort"] == "high"
