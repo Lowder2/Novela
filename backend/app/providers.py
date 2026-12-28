@@ -45,6 +45,14 @@ def supports_response_schema(model: ModelInfo | None) -> bool:
     return _capabilities(model).get("supportsResponseSchema") is True
 
 
+def reasoning_effort_options(model: ModelInfo | None) -> list[str]:
+    capabilities = _capabilities(model)
+    options = capabilities.get("reasoningEffortOptions")
+    if capabilities.get("supportsReasoningEffort") is False or not isinstance(options, list):
+        return []
+    return list(dict.fromkeys(option for option in options if isinstance(option, str) and option.strip()))
+
+
 def vision_image_limit(model: ModelInfo | None) -> int:
     capabilities = _capabilities(model)
     if capabilities.get("supportsVision") is not True:
@@ -266,7 +274,10 @@ class OpenAIProvider:
     def prepare_image_analysis(
         self, model: ModelInfo, instruction: str, user_text: str, images: Sequence[ImageInput],
         max_completion_tokens: int | None = None, *, response_schema: dict | None = None,
+        reasoning_effort: str | None = None,
     ) -> PreparedCompletion:
+        if reasoning_effort is not None and reasoning_effort not in reasoning_effort_options(model):
+            raise ProviderError("The catalog does not confirm this reasoning effort for the selected model.")
         if not 1 <= len(images) <= vision_image_limit(model):
             raise ProviderError("The catalog does not confirm vision support for this image count.")
         prepared = self.prepare_completion(model.id, [
@@ -282,6 +293,8 @@ class OpenAIProvider:
             encoded = base64.b64encode(image.data).decode("ascii")
             parts.append({"type": "image_url", "image_url": {"url": f"data:{image.mime};base64,{encoded}"}})
         payload = prepared.payload()
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
         payload["messages"][1]["content"] = parts
         return PreparedCompletion(prepared.url, prepared.requested_model,
                                   json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8"))

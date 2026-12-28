@@ -64,6 +64,7 @@ export type Model = {
   context_capacity: number | null;
   offline: boolean | null;
   vision_image_limit?: number;
+  reasoning_effort_options?: string[];
 };
 
 type Operation = 'draft' | 'continue' | 'revise';

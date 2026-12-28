@@ -62,12 +62,15 @@ class ProfileField(ProfileModel):
     visibility: Visibility = "selected"
     section: ProfileSection = "appearance"
     available_after: str | None = None
+    locked: bool = False
 
     @model_serializer(mode="wrap")
     def omit_unset_availability(self, serialize):
         data = serialize(self)
         if data.get("available_after") is None:
             data.pop("available_after", None)
+        if not data.get("locked"):
+            data.pop("locked", None)
         return data
 
 

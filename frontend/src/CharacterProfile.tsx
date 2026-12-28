@@ -12,7 +12,7 @@ import { VisualReferences } from './VisualReferences';
 type Visibility = 'private' | 'selected' | 'eligible';
 type Section = ProfileSection;
 export type Attribute = { id: string; group: string; label: string; value: string; visibility: Visibility; section: Section;
-  provenance?: object; available_after?: string | null };
+  provenance?: object; available_after?: string | null; locked?: boolean };
 type Outfit = { id: string; name: string; description: string; visibility: 'private' | 'selected'; available_after: string | null };
 type Change = { field_id: string; after_chapter: string; value: string };
 export type Profile = { fields: Attribute[]; outfits: Outfit[]; changes: Change[] };
